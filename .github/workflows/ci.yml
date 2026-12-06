@@ -8,12 +8,21 @@ permissions:
 jobs:
   test:
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - run: cargo test --workspace
+  windows:
+    # The engine daemon has no Windows transport yet (named pipe, see engine/src/daemon.rs), so its tests are
+    # Unix-only. On Windows: the CLI crates are tested and the engine must still build.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test -p awaito-sessions -p awaito-card -p awaito-cli
+      - run: cargo build -p awaito-engine
   no-limits:
     # The open-source app never carries limits, seat caps or locked features.
     runs-on: ubuntu-latest

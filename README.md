@@ -32,6 +32,8 @@ awaito stale-check   # mark a posted card stale for a new head commit (the Actio
 | `crates/awaito-cli` | The `awaito` command |
 | `engine` | `awaito-engined`, a daemon that runs agent turns through adapters (Claude Code, Codex, T3). Contract in `engine/ENGINE.md` |
 
+The `awaito` CLI runs on macOS, Linux and Windows. The engine daemon runs on macOS and Linux for now; its Windows transport isn't written yet.
+
 ## Tests
 
 ```sh

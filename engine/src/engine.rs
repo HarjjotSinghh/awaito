@@ -369,6 +369,44 @@ fn round_to(x: f64, places: i32) -> f64 {
     (x * p).round() / p
 }
 
+/// Whether a process with this pid exists, including one owned by another user.
+#[cfg(unix)]
+fn pid_alive(pid: i32) -> bool {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // SAFETY: signal 0 only checks that the process exists; nothing is sent.
+    if unsafe { kill(pid, 0) } == 0 {
+        return true;
+    }
+    const EPERM: i32 = 1;
+    std::io::Error::last_os_error().raw_os_error() == Some(EPERM) // it exists, it is just not ours
+}
+
+/// Whether a process with this pid exists and has not exited, including one owned by another user.
+#[cfg(windows)]
+fn pid_alive(pid: i32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    const STILL_ACTIVE: u32 = 259;
+    let Ok(pid) = u32::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: the handle is checked before use and closed once; the exit code is only read.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED; // it exists, it is just not ours
+        }
+        let mut code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut code) != 0;
+        CloseHandle(handle);
+        ok && code == STILL_ACTIVE
+    }
+}
+
 /// An outside session another live process still drives: a pid that exists, or a lease not yet over.
 pub fn owned_elsewhere(owner: Option<&Value>) -> bool {
     let Some(owner) = owner.and_then(Value::as_object) else {
@@ -378,18 +416,9 @@ pub fn owned_elsewhere(owner: Option<&Value>) -> bool {
         && pid > 0
         && pid != i64::from(std::process::id())
         && let Ok(pid) = i32::try_from(pid)
+        && pid_alive(pid)
     {
-        unsafe extern "C" {
-            fn kill(pid: i32, sig: i32) -> i32;
-        }
-        // SAFETY: signal 0 only checks that the process exists; nothing is sent.
-        if unsafe { kill(pid, 0) } == 0 {
-            return true;
-        }
-        const EPERM: i32 = 1;
-        if std::io::Error::last_os_error().raw_os_error() == Some(EPERM) {
-            return true; // it exists, it is just not ours
-        }
+        return true;
     }
     owner
         .get("lease_until")
