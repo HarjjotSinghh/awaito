@@ -1,0 +1,24 @@
+[package]
+name = "awaito-engine"
+version = "0.1.0"
+edition = "2024"
+description = "Awaito engine (contract v1): thread store, adapter contract and engine, ported from core/*.py"
+license = "MIT"
+publish = false
+
+[lib]
+name = "awaito_engine"
+
+# The engine daemon: JSON lines on $AWAITO_HOME/engine.sock (see src/daemon.rs).
+[[bin]]
+name = "awaito-engined"
+path = "src/bin/awaito_engined.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+
+# Windows only: the Job Object that lets stop kill claude's whole process tree.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }

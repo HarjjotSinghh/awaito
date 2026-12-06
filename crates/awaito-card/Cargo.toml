@@ -1,0 +1,12 @@
+[package]
+name = "awaito-card"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Awaito handoff card: render, stale marking, GitHub posting and author approval."
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"

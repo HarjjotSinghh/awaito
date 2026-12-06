@@ -1,0 +1,1633 @@
+//! The Codex adapter (docs/SPIKE-M2-CODEX.md): `codex app-server`, JSON-RPC 2.0 over stdio, one
+//! JSON object per line.
+//!
+//! One `codex app-server` child per running thread. The child gets `initialize`, then the
+//! `initialized` notification, then `thread/start` (a first turn) or `thread/resume` (a thread
+//! whose child has exited), then `turn/start` with the prompt. Lines the adapter writes before the
+//! `initialize` reply wait in an outbox.
+//!
+//! - Codex picks the session id: `thread/start` returns `thread.id`, sent on as the `session`
+//!   event. The rollout file (`thread.path`) is the session file.
+//! - A reader thread per child turns stdout lines into engine events: `item/completed`
+//!   `agentMessage` to `text`, `item/started` `commandExecution` / `fileChange` to `tool`,
+//!   approval and `requestUserInput` server requests to `request`, `serverRequest/resolved` to
+//!   `request_closed`, `turn/completed` to `finished`. Other server requests get a JSON-RPC error.
+//! - Usage limit: `error {codexErrorInfo: usageLimitExceeded}` (or a `turn/completed` that failed
+//!   with it) becomes a blocked `limit` event with `info.reason: "usage_limit"`, and the turn ends
+//!   `finished {stop_reason: "limit"}`, so the thread pauses until the window resets.
+//! - Steer is `turn/steer`; soft interrupt is `turn/interrupt` (the child stays up); stop
+//!   interrupts, closes stdin, waits the grace window, then kills the process group.
+//! - `sessions()` reads the rollout files under `$CODEX_HOME/sessions` (default `~/.codex`), so
+//!   threads started outside Awaito are listed read-only, like Claude's.
+
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex, Weak};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Map, Value, json};
+
+use crate::adapter::{
+    Adapter, AdapterError, Answer, Availability, Emit, Interrupt, Respond, RunSpec, SessionInfo,
+    Sessions, Steer,
+};
+use crate::store::realpath;
+use crate::sync::{Flag, lock};
+use crate::time::{iso, parse_iso};
+use crate::types::{Access, Decision, InterruptLevel};
+
+/// How to run `codex`. The binary path is a field so tests can point it at a fake.
+#[derive(Debug, Clone)]
+pub struct CodexConfig {
+    /// The `codex` executable (a bare name is looked up on PATH).
+    pub bin: PathBuf,
+    /// Extra environment for every child.
+    pub env: Vec<(String, String)>,
+    /// Extra arguments after `app-server`.
+    pub extra_args: Vec<String>,
+    /// Seconds between closing stdin and killing the process group on stop.
+    pub stop_grace: f64,
+    /// Codex's home folder (rollout files live in `<dir>/sessions`). None reads `CODEX_HOME` from
+    /// `env` or the process, then falls back to `~/.codex`.
+    pub codex_home: Option<PathBuf>,
+}
+
+impl Default for CodexConfig {
+    fn default() -> Self {
+        CodexConfig {
+            bin: "codex".into(),
+            env: vec![],
+            extra_args: vec![],
+            stop_grace: 5.0,
+            codex_home: None,
+        }
+    }
+}
+
+/// The models `model/list` returned for a ChatGPT plan on 0.172.0 (the picker's list; Codex
+/// itself refuses one the plan does not allow, and the turn fails with its message).
+pub const MODELS: [&str; 10] = [
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
+    "gpt-6.1-terra",
+    "gpt-6.1-sol",
+    "gpt-6-astra",
+    "gpt-6-sol",
+    "gpt-6-luna",
+    "gpt-5.6-sol",
+    "gpt-5.6-terra",
+    "gpt-5.6-luna",
+];
+
+/// Reasoning efforts on 0.172.0.
+pub const EFFORTS: [&str; 6] = ["low", "medium", "high", "xhigh", "max", "ultra"];
+
+/// `thread/start` sandbox and approval policy for an access ceiling. Approvals always go to the
+/// user (`approvalsReviewer: "user"`), never to Codex's own reviewer.
+pub fn policy_for(access: Access) -> (&'static str, &'static str) {
+    match access {
+        Access::ReadOnly => ("read-only", "never"),
+        Access::Supervised => ("workspace-write", "untrusted"),
+        Access::AcceptEdits | Access::Auto => ("workspace-write", "on-request"),
+        Access::Full => ("danger-full-access", "never"),
+    }
+}
+
+fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key).and_then(Value::as_str)
+}
+
+fn cut(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(n.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// `codexErrorInfo` is a bare string (`"usageLimitExceeded"`) or a one-key object
+/// (`{"httpConnectionFailed": {...}}`). Its name either way.
+fn error_kind(err: &Value) -> Option<String> {
+    match err.get("codexErrorInfo")? {
+        Value::String(s) => Some(s.clone()),
+        Value::Object(m) => m.keys().next().cloned(),
+        _ => None,
+    }
+}
+
+/// A window's scope name from its length: `five_hour`, `seven_day`, else `<n>m`.
+fn scope_for(mins: Option<i64>) -> String {
+    match mins {
+        Some(300) => "five_hour".into(),
+        Some(10080) => "seven_day".into(),
+        Some(n) => format!("{n}m"),
+        None => "unknown".into(),
+    }
+}
+
+/// The windows of an `account/rateLimits/updated` payload, primary first.
+fn windows(limits: &Value) -> Vec<(String, f64, Option<f64>)> {
+    ["primary", "secondary"]
+        .iter()
+        .filter_map(|k| limits.get(*k).filter(|w| w.is_object()))
+        .map(|w| {
+            let mins = w.get("windowDurationMins").and_then(Value::as_i64);
+            let used = w.get("usedPercent").and_then(Value::as_f64).unwrap_or(0.0);
+            let reset = w.get("resetsAt").and_then(Value::as_f64);
+            (scope_for(mins), used, reset)
+        })
+        .collect()
+}
+
+/// The blocked `limit` event for a usage-limit error. `scope` and `reset_at` come from the window
+/// that is full (else the fullest one) of the last rate limits Codex reported.
+pub fn usage_limit_event(limits: &Value, message: &str) -> Value {
+    let ws = windows(limits);
+    let full = ws
+        .iter()
+        .filter(|w| w.1 >= 100.0)
+        .max_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
+        .or_else(|| {
+            ws.iter()
+                .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        });
+    let (scope, reset) = full
+        .map(|w| (w.0.clone(), w.2))
+        .unwrap_or_else(|| ("unknown".into(), None));
+    let mut info = json!({"reason": "usage_limit", "message": message});
+    if let Some(t) = limits.get("rateLimitReachedType").filter(|t| !t.is_null()) {
+        info["type"] = t.clone();
+    }
+    json!({
+        "kind": "limit",
+        "scope": scope,
+        "reset_at": reset.map(iso),
+        "verified": reset.is_some(),
+        "source": "structured",
+        "state": "blocked",
+        "info": info,
+    })
+}
+
+/// What an open server request asked, kept until it is answered or resolved.
+#[derive(Debug, Clone)]
+struct Ask {
+    /// The JSON-RPC id, echoed back in the answer (a number or a string).
+    rpc_id: Value,
+    question: bool,
+    /// `requestUserInput`: the question ids, in order.
+    qids: Vec<String>,
+}
+
+/// What a JSON-RPC request of ours is waiting for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Call {
+    Init,
+    Thread,
+    Turn,
+    Other,
+}
+
+#[derive(Default)]
+struct ProcState {
+    /// `initialize` answered: lines are written at once instead of queued.
+    ready: bool,
+    outbox: Vec<String>,
+    next_id: u64,
+    calls: HashMap<u64, Call>,
+    /// `thread/start` or `thread/resume`, written once `initialize` is answered.
+    opener: Option<(String, Value)>,
+    /// Codex's thread id (the session id) once known.
+    thread: Option<String>,
+    /// The prompt (and model, effort) for the turn to start once the thread is open.
+    queued: Option<(String, Option<String>, Option<String>)>,
+    turn_id: Option<String>,
+    /// A turn is in flight.
+    turn: bool,
+    emit: Option<Emit>,
+    stopping: bool,
+    interrupting: bool,
+    /// A usage-limit error was seen this turn.
+    blocked: bool,
+    limit_told: bool,
+    /// Open server requests by the request id the engine sees.
+    asks: HashMap<String, Ask>,
+    /// The last final-answer (else commentary) text of this turn.
+    text: Option<String>,
+    usage: Option<Value>,
+    error: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    access: Access,
+}
+
+impl ProcState {
+    fn rpc(&mut self, method: &str, params: Value, call: Call) -> String {
+        self.next_id += 1;
+        self.calls.insert(self.next_id, call);
+        json!({"id": self.next_id, "method": method, "params": params}).to_string()
+    }
+
+    /// Per-turn state back to idle; the `finished` event for `status`.
+    fn finished(&mut self, status: &str, err: Option<&Value>) -> Value {
+        let mut ev = json!({"kind": "finished"});
+        if let Some(u) = &self.usage {
+            ev["usage"] = u.clone();
+        }
+        let blocked = self.blocked || err.and_then(error_kind).as_deref() == Some(USAGE_LIMIT);
+        match status {
+            "completed" => {
+                ev["ok"] = json!(true);
+                ev["stop_reason"] = json!("end_turn");
+                if let Some(t) = &self.text {
+                    ev["text"] = json!(t);
+                }
+            }
+            "interrupted" => {
+                ev["ok"] = json!(false);
+                ev["stopped"] = json!(true);
+                ev["stop_reason"] = json!(if self.stopping {
+                    "stopped"
+                } else {
+                    "interrupted"
+                });
+            }
+            _ => {
+                let msg = err
+                    .and_then(|e| str_of(e, "message"))
+                    .map(String::from)
+                    .or_else(|| self.error.clone())
+                    .unwrap_or_else(|| format!("codex turn ended {status}"));
+                ev["ok"] = json!(false);
+                ev["error"] = json!(msg);
+                ev["stop_reason"] = json!(if blocked { "limit" } else { "error" });
+            }
+        }
+        let mut open: Vec<&String> = self.asks.keys().collect();
+        open.sort();
+        ev["open_requests"] = json!(open);
+        ev["background_pending"] = json!(false);
+        self.turn = false;
+        self.turn_id = None;
+        self.interrupting = false;
+        self.blocked = false;
+        self.limit_told = false;
+        self.text = None;
+        self.usage = None;
+        self.error = None;
+        ev
+    }
+}
+
+const USAGE_LIMIT: &str = "usageLimitExceeded";
+
+/// One running `codex app-server` child.
+struct Proc {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pid: u32,
+    child: Mutex<Option<Child>>,
+    stdin: Mutex<Option<ChildStdin>>,
+    st: Mutex<ProcState>,
+    stderr: Mutex<VecDeque<String>>,
+    exited: Flag,
+}
+
+impl Proc {
+    /// Write one line. The caller holds `st` when order matters (lock order: `st`, then `stdin`).
+    fn write(&self, line: &str) -> Result<(), AdapterError> {
+        let mut g = lock(&self.stdin);
+        let Some(w) = g.as_mut() else {
+            return Err(AdapterError::failed("codex's stdin is closed"));
+        };
+        let res = w
+            .write_all(line.as_bytes())
+            .and_then(|_| w.write_all(b"\n"))
+            .and_then(|_| w.flush());
+        res.map_err(|e| AdapterError::failed(format!("cannot write to codex: {e}")))
+    }
+
+    /// Write now, or hold until `initialize` is answered.
+    fn send(&self, st: &mut ProcState, line: String) -> Result<(), AdapterError> {
+        if st.ready {
+            self.write(&line)
+        } else {
+            st.outbox.push(line);
+            Ok(())
+        }
+    }
+
+    fn start_turn(
+        &self,
+        st: &mut ProcState,
+        prompt: &str,
+        model: Option<String>,
+        effort: Option<String>,
+    ) -> Result<(), AdapterError> {
+        let Some(tid) = st.thread.clone() else {
+            st.queued = Some((prompt.to_string(), model, effort));
+            return Ok(());
+        };
+        let mut params = json!({"threadId": tid, "input": [{"type": "text", "text": prompt}]});
+        if let Some(m) = &model {
+            params["model"] = json!(m);
+            st.model = Some(m.clone());
+        }
+        if let Some(e) = &effort {
+            params["effort"] = json!(e);
+            st.effort = Some(e.clone());
+        }
+        let line = st.rpc("turn/start", params, Call::Turn);
+        self.send(st, line)
+    }
+
+    fn interrupt(&self, st: &mut ProcState) -> Result<(), AdapterError> {
+        if let (Some(tid), Some(turn)) = (st.thread.clone(), st.turn_id.clone()) {
+            let line = st.rpc(
+                "turn/interrupt",
+                json!({"threadId": tid, "turnId": turn}),
+                Call::Other,
+            );
+            self.send(st, line)?;
+        }
+        // no turn id yet: sent when `turn/start` answers
+        st.interrupting = true;
+        Ok(())
+    }
+
+    fn close_stdin(&self) {
+        lock(&self.stdin).take();
+    }
+
+    fn alive(&self) -> bool {
+        if self.exited.is_set() || lock(&self.st).stopping {
+            return false;
+        }
+        lock(&self.stdin).is_some()
+    }
+
+    fn stderr_tail(&self) -> String {
+        let g = lock(&self.stderr);
+        let joined: Vec<&str> = g.iter().map(String::as_str).collect();
+        cut(joined.join(" | ").trim(), 300)
+    }
+
+    /// Kill the child and everything it started.
+    fn kill(&self) {
+        #[cfg(unix)]
+        {
+            unsafe extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            const SIGKILL: i32 = 9;
+            if let Ok(pid) = i32::try_from(self.pid)
+                && pid > 0
+            {
+                // SAFETY: the child leads its own process group, so -pid names that group only.
+                unsafe {
+                    kill(-pid, SIGKILL);
+                }
+            }
+        }
+        if let Some(c) = lock(&self.child).as_mut() {
+            let _ = c.kill();
+        }
+    }
+}
+
+/// What `read_rollout` gives for one file.
+type SessionRead = Option<SessionInfo>;
+type SeenKey = (Option<std::time::SystemTime>, u64);
+const SEEN_MAX: usize = 512;
+
+struct Shared {
+    cfg: CodexConfig,
+    procs: Mutex<HashMap<String, Arc<Proc>>>,
+    avail: Mutex<Option<(Instant, Availability)>>,
+    /// The last `rateLimits` Codex reported.
+    limits: Mutex<Value>,
+    seen: Mutex<HashMap<PathBuf, (SeenKey, SessionRead)>>,
+}
+
+impl Shared {
+    fn codex_home(&self) -> PathBuf {
+        if let Some(d) = &self.cfg.codex_home {
+            return d.clone();
+        }
+        let from_env = self
+            .cfg
+            .env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "CODEX_HOME")
+            .map(|(_, v)| v.clone())
+            .or_else(|| std::env::var("CODEX_HOME").ok())
+            .filter(|v| !v.is_empty());
+        match from_env {
+            Some(d) => PathBuf::from(d),
+            None => {
+                let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+                Path::new(&home).join(".codex")
+            }
+        }
+    }
+
+    fn read_cached(&self, path: &Path) -> SessionRead {
+        let meta = fs::metadata(path).ok()?;
+        let key: SeenKey = (meta.modified().ok(), meta.len());
+        if let Some((k, v)) = lock(&self.seen).get(path)
+            && *k == key
+        {
+            return v.clone();
+        }
+        let v = read_rollout(path);
+        let mut seen = lock(&self.seen);
+        if seen.len() >= SEEN_MAX {
+            seen.clear();
+        }
+        seen.insert(path.to_path_buf(), (key, v.clone()));
+        v
+    }
+}
+
+/// The Codex adapter. Cheap to share: clones of the inner state go to reader threads.
+pub struct CodexAdapter {
+    name: String,
+    inner: Arc<Shared>,
+}
+
+impl CodexAdapter {
+    pub fn new(cfg: CodexConfig) -> Self {
+        CodexAdapter::named("codex", cfg)
+    }
+
+    /// The same adapter under another name (tests register several).
+    pub fn named(name: &str, cfg: CodexConfig) -> Self {
+        CodexAdapter {
+            name: name.into(),
+            inner: Arc::new(Shared {
+                cfg,
+                procs: Mutex::new(HashMap::new()),
+                avail: Mutex::new(None),
+                limits: Mutex::new(json!({})),
+                seen: Mutex::new(HashMap::new()),
+            }),
+        }
+    }
+
+    fn proc(&self, tid: &str) -> Option<Arc<Proc>> {
+        lock(&self.inner.procs).get(tid).cloned()
+    }
+
+    /// Start a child for `spec` and register it, with a turn in flight for `spec.prompt`. With
+    /// `resume`, the child reopens `spec.session` from disk.
+    fn spawn(&self, spec: &RunSpec, emit: Emit, resume: bool) -> Result<(), AdapterError> {
+        let cfg = &self.inner.cfg;
+        let session = spec.session.as_deref().filter(|s| !s.is_empty());
+        if resume && session.is_none() {
+            return Err(AdapterError::failed("no codex thread to resume"));
+        }
+        let (sandbox, approval) = policy_for(spec.access);
+        let model = spec.model.clone().filter(|m| !m.is_empty());
+        let effort = spec.effort.clone().filter(|e| !e.is_empty());
+        let mut params = json!({"cwd": spec.project_path, "approvalPolicy": approval,
+                                "sandbox": sandbox, "approvalsReviewer": "user"});
+        if let Some(m) = &model {
+            params["model"] = json!(m);
+        }
+        let opener = match session {
+            Some(s) if resume => {
+                params["threadId"] = json!(s);
+                ("thread/resume".to_string(), params)
+            }
+            _ => ("thread/start".to_string(), params),
+        };
+        let mut cmd = Command::new(&cfg.bin);
+        cmd.arg("app-server")
+            .args(&cfg.extra_args)
+            .current_dir(&spec.project_path)
+            .envs(cfg.env.iter().map(|(k, v)| (k, v)))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0); // stop kills the whole group, tools included
+        }
+        let mut child = cmd.spawn().map_err(|e| {
+            AdapterError::failed(format!("cannot start {}: {e}", cfg.bin.display()))
+        })?;
+        let (Some(stdin), Some(stdout), Some(stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            let _ = child.kill();
+            return Err(AdapterError::failed("codex started without pipes"));
+        };
+        let proc = Arc::new(Proc {
+            pid: child.id(),
+            child: Mutex::new(Some(child)),
+            stdin: Mutex::new(Some(stdin)),
+            st: Mutex::new(ProcState::default()),
+            stderr: Mutex::new(VecDeque::new()),
+            exited: Flag::default(),
+        });
+        {
+            let mut st = lock(&proc.st);
+            st.turn = true;
+            st.emit = Some(emit);
+            st.access = spec.access;
+            st.opener = Some(opener);
+            st.queued = Some((spec.prompt.clone(), model, effort));
+            let init = st.rpc(
+                "initialize",
+                json!({"clientInfo": {"name": "awaito", "title": "Awaito",
+                                      "version": env!("CARGO_PKG_VERSION")}}),
+                Call::Init,
+            );
+            if let Err(e) = proc.write(&init) {
+                st.turn = false;
+                drop(st);
+                proc.close_stdin();
+                proc.kill();
+                return Err(e);
+            }
+        }
+        lock(&self.inner.procs).insert(spec.thread_id.clone(), proc.clone());
+        let tid = spec.thread_id.clone();
+        let (p2, sh2) = (proc.clone(), Arc::downgrade(&self.inner));
+        thread::spawn(move || read_stdout(p2, sh2, tid, stdout));
+        let p3 = proc.clone();
+        thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                let mut g = lock(&p3.stderr);
+                g.push_back(cut(&line, 200));
+                if g.len() > 5 {
+                    g.pop_front();
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// Wait for a child that is on its way out; kill it after the grace window.
+    fn reap(&self, p: &Proc) {
+        lock(&p.st).stopping = true;
+        p.close_stdin();
+        if !p.exited.wait(self.inner.cfg.stop_grace) {
+            p.kill();
+            p.exited.wait(2.0);
+        }
+    }
+}
+
+/// The reader thread: one per child, until stdout closes.
+fn read_stdout(p: Arc<Proc>, sh: Weak<Shared>, tid: String, stdout: std::process::ChildStdout) {
+    for line in BufReader::new(stdout).lines() {
+        let Ok(line) = line else { break };
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue; // not a protocol line
+        };
+        let Some(sh) = sh.upgrade() else { break };
+        let (emit, events) = on_line(&p, &sh, &v);
+        if let Some(emit) = emit {
+            for ev in events {
+                emit(ev);
+            }
+        }
+    }
+    // stdout closed: the process is ending
+    let code = {
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            let status = lock(&p.child)
+                .as_mut()
+                .and_then(|c| c.try_wait().ok().flatten());
+            if let Some(s) = status {
+                break s.code();
+            }
+            if Instant::now() > end {
+                break None;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let (emit, evs) = {
+        let mut st = lock(&p.st);
+        let mut closed: Vec<String> = st.asks.drain().map(|(rid, _)| rid).collect();
+        closed.sort();
+        let mut evs: Vec<Value> = closed
+            .into_iter()
+            .map(|rid| json!({"kind": "request_closed", "id": rid, "state": "cancelled"}))
+            .collect();
+        if st.turn {
+            if st.stopping || st.interrupting {
+                evs.push(json!({"kind": "finished", "ok": false, "stopped": true,
+                                "stop_reason": if st.stopping { "stopped" } else { "interrupted" }}));
+            } else {
+                let code = code.map_or_else(|| "?".to_string(), |c| c.to_string());
+                let mut msg = st
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| format!("codex exited (code {code}) before the turn ended"));
+                let tail = p.stderr_tail();
+                if st.error.is_none() && !tail.is_empty() {
+                    msg.push_str(": ");
+                    msg.push_str(&tail);
+                }
+                evs.push(json!({"kind": "error", "message": msg}));
+            }
+        }
+        st.turn = false;
+        st.calls.clear();
+        (st.emit.clone(), evs)
+    };
+    p.close_stdin();
+    p.exited.set();
+    if let Some(sh) = sh.upgrade() {
+        let mut procs = lock(&sh.procs);
+        if procs.get(&tid).is_some_and(|q| Arc::ptr_eq(q, &p)) {
+            procs.remove(&tid);
+        }
+    }
+    if let Some(emit) = emit {
+        for e in evs {
+            emit(e);
+        }
+    }
+}
+
+/// A short label for a server request, for the Inbox.
+fn approval_summary(method: &str, params: &Value) -> String {
+    let reason = str_of(params, "reason").filter(|r| !r.is_empty());
+    let what = if method.contains("commandExecution") {
+        let cmd = str_of(params, "command").unwrap_or("a command");
+        format!("Run: {}", unwrap_shell(cmd))
+    } else if method.contains("fileChange") {
+        "Edit files".to_string()
+    } else {
+        "Allow access".to_string()
+    };
+    match reason {
+        Some(r) => cut(&format!("{what} ({r})"), 160),
+        None => cut(&what, 160),
+    }
+}
+
+/// `/bin/zsh -lc 'touch x'` to `touch x`: the shell wrapper says nothing to a person.
+fn unwrap_shell(cmd: &str) -> String {
+    for pre in [
+        "/bin/zsh -lc ",
+        "/bin/bash -lc ",
+        "bash -lc ",
+        "zsh -lc ",
+        "/bin/sh -c ",
+    ] {
+        if let Some(rest) = cmd.strip_prefix(pre) {
+            let rest = rest.trim();
+            if rest.len() >= 2 && rest.starts_with('\'') && rest.ends_with('\'') {
+                return rest[1..rest.len() - 1].to_string();
+            }
+            return rest.to_string();
+        }
+    }
+    cmd.to_string()
+}
+
+/// The `request` event for a server request, and what to keep to answer it. None for a request
+/// Awaito does not answer.
+fn request_event(method: &str, params: &Value, rpc_id: &Value) -> Option<(String, Ask, Value)> {
+    let rid = match rpc_id {
+        Value::String(s) => format!("codex_{s}"),
+        other => format!("codex_{other}"),
+    };
+    match method {
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+            let mut payload = Map::new();
+            payload.insert("method".into(), json!(method));
+            for k in ["command", "cwd", "reason", "itemId", "grantRoot"] {
+                if let Some(x) = params.get(k).filter(|x| !x.is_null()) {
+                    payload.insert(k.into(), x.clone());
+                }
+            }
+            let ev = json!({"kind": "request", "id": rid, "type": "permission",
+                            "response_capability": "live",
+                            "summary": approval_summary(method, params),
+                            "payload": payload, "options": []});
+            let ask = Ask {
+                rpc_id: rpc_id.clone(),
+                question: false,
+                qids: vec![],
+            };
+            Some((rid, ask, ev))
+        }
+        "item/tool/requestUserInput" => {
+            let questions = params.get("questions").cloned().unwrap_or(json!([]));
+            let list = questions.as_array().cloned().unwrap_or_default();
+            let first = list.first().cloned().unwrap_or(json!({}));
+            let qtext = str_of(&first, "question").unwrap_or("Question").to_string();
+            let summary = if list.len() > 1 {
+                format!("{qtext} (+{} more)", list.len() - 1)
+            } else {
+                qtext.clone()
+            };
+            let options: Vec<Value> = first
+                .get("options")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|o| {
+                    let label = str_of(o, "label")?;
+                    let mut opt = json!({"id": label, "label": label});
+                    if let Some(d) = str_of(o, "description") {
+                        opt["description"] = json!(d);
+                    }
+                    Some(opt)
+                })
+                .collect();
+            let qids = list
+                .iter()
+                .filter_map(|q| str_of(q, "id").map(String::from))
+                .collect();
+            let ev = json!({"kind": "request", "id": rid, "type": "question",
+                            "response_capability": "live", "summary": summary,
+                            "payload": {"method": method, "question": qtext,
+                                        "questions": questions},
+                            "options": options});
+            let ask = Ask {
+                rpc_id: rpc_id.clone(),
+                question: true,
+                qids,
+            };
+            Some((rid, ask, ev))
+        }
+        _ => None,
+    }
+}
+
+/// The JSON-RPC result that answers `ask` with `d`.
+fn answer_result(ask: &Ask, d: &Answer) -> Value {
+    if ask.question {
+        let text = match d.decision {
+            Decision::ChooseOption => d.option.clone(),
+            Decision::Answer => d.text.clone(),
+            _ => None,
+        };
+        let answers: Map<String, Value> = match text {
+            Some(t) => ask
+                .qids
+                .iter()
+                .map(|q| (q.clone(), json!({"answers": [t]})))
+                .collect(),
+            None => Map::new(),
+        };
+        return json!({"answers": answers});
+    }
+    let decision = match d.decision {
+        Decision::Accept => "accept",
+        Decision::AcceptForSession => "acceptForSession",
+        Decision::Cancel => "cancel",
+        _ => "decline",
+    };
+    json!({"decision": decision})
+}
+
+/// A `tool` event for an item that starts running, if it is one.
+fn tool_event(item: &Value) -> Option<Value> {
+    match str_of(item, "type")? {
+        "commandExecution" => {
+            let cmd = unwrap_shell(str_of(item, "command").unwrap_or(""));
+            Some(json!({"kind": "tool", "name": "Bash", "summary": cut(&cmd, 160)}))
+        }
+        "fileChange" => {
+            let paths: Vec<&str> = item
+                .get("changes")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|c| str_of(c, "path"))
+                .collect();
+            let summary = if paths.is_empty() {
+                "files".to_string()
+            } else {
+                paths.join(", ")
+            };
+            Some(json!({"kind": "tool", "name": "Edit", "summary": cut(&summary, 160)}))
+        }
+        "mcpToolCall" => {
+            let server = str_of(item, "server").unwrap_or("mcp");
+            let tool = str_of(item, "tool").unwrap_or("tool");
+            Some(json!({"kind": "tool", "name": format!("mcp__{server}__{tool}"), "summary": tool}))
+        }
+        "webSearch" => {
+            let q = str_of(item, "query").unwrap_or("");
+            Some(json!({"kind": "tool", "name": "WebSearch", "summary": cut(q, 160)}))
+        }
+        _ => None,
+    }
+}
+
+/// Map one stdout line to engine events. Returns the emitter to use and the events, so they are
+/// sent after the state lock is released.
+fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
+    let mut st = lock(&p.st);
+    let mut out = vec![];
+    let method = str_of(v, "method");
+    let id = v.get("id").filter(|i| !i.is_null());
+    match (method, id) {
+        // a reply to one of our requests
+        (None, Some(id)) => {
+            let call = id
+                .as_u64()
+                .and_then(|n| st.calls.remove(&n))
+                .unwrap_or(Call::Other);
+            let err = v.get("error").filter(|e| !e.is_null());
+            match call {
+                Call::Init => {
+                    st.ready = true;
+                    let mut lines = vec![json!({"method": "initialized"}).to_string()];
+                    if let Some((m, params)) = st.opener.take() {
+                        lines.push(st.rpc(&m, params, Call::Thread));
+                    }
+                    lines.append(&mut st.outbox);
+                    for l in lines {
+                        if p.write(&l).is_err() {
+                            break; // the reader sees stdout close next
+                        }
+                    }
+                }
+                Call::Thread => {
+                    if let Some(e) = err {
+                        let msg = str_of(e, "message").unwrap_or("thread/start failed");
+                        st.error = Some(format!("codex could not open the thread: {msg}"));
+                        if st.turn {
+                            st.turn = false;
+                            st.queued = None;
+                            out.push(json!({"kind": "error",
+                                            "message": st.error.clone().unwrap_or_default()}));
+                        }
+                    } else {
+                        let r = v.get("result").cloned().unwrap_or(json!({}));
+                        let th = r.get("thread").cloned().unwrap_or(json!({}));
+                        let sid = str_of(&th, "id").unwrap_or("").to_string();
+                        st.thread = Some(sid.clone());
+                        let model = str_of(&r, "model").map(String::from);
+                        let mut ev =
+                            json!({"kind": "session", "session": sid, "provider": "codex"});
+                        if let Some(m) = &model {
+                            ev["model"] = json!(m);
+                        }
+                        if let Some(e) = str_of(&r, "reasoningEffort") {
+                            ev["effort"] = json!(e);
+                        }
+                        if let Some(ver) = str_of(&th, "cliVersion") {
+                            ev["provider_version"] = json!(format!("codex-cli {ver}"));
+                        }
+                        if let Some(path) = str_of(&th, "path").filter(|x| !x.is_empty()) {
+                            ev["session_file"] = json!(path);
+                        }
+                        out.push(ev);
+                        if let Some((prompt, m, e)) = st.queued.take()
+                            && let Err(e) = p.start_turn(&mut st, &prompt, m, e)
+                        {
+                            st.turn = false;
+                            out.push(json!({"kind": "error", "message": e.to_string()}));
+                        }
+                    }
+                }
+                Call::Turn => {
+                    if let Some(e) = err {
+                        let msg = str_of(e, "message").unwrap_or("turn/start failed");
+                        if st.turn {
+                            st.error = Some(format!("codex refused the turn: {msg}"));
+                            let ev = st.finished("failed", None);
+                            out.push(ev);
+                        }
+                    } else if let Some(turn) = v
+                        .get("result")
+                        .and_then(|r| r.get("turn"))
+                        .and_then(|t| str_of(t, "id"))
+                    {
+                        st.turn_id = Some(turn.to_string());
+                        if st.interrupting {
+                            let _ = p.interrupt(&mut st);
+                        }
+                    }
+                }
+                Call::Other => {}
+            }
+        }
+        // a request from the server
+        (Some(m), Some(id)) => match request_event(m, v.get("params").unwrap_or(&json!({})), id) {
+            Some((rid, ask, ev)) => {
+                st.asks.insert(rid, ask);
+                out.push(ev);
+            }
+            None => {
+                let line = json!({"id": id, "error": {"code": -32601,
+                                  "message": format!("{m} is not supported by Awaito")}});
+                let _ = p.write(&line.to_string());
+            }
+        },
+        // a notification
+        (Some(m), None) => {
+            let params = v.get("params").cloned().unwrap_or(json!({}));
+            match m {
+                "turn/started" => {
+                    if let Some(t) = params.get("turn").and_then(|t| str_of(t, "id")) {
+                        st.turn_id = Some(t.to_string());
+                    }
+                }
+                "item/started" => {
+                    if let Some(ev) = params.get("item").and_then(tool_event) {
+                        out.push(ev);
+                    }
+                }
+                "item/completed" => {
+                    let item = params.get("item").cloned().unwrap_or(json!({}));
+                    if str_of(&item, "type") == Some("agentMessage")
+                        && let Some(t) = str_of(&item, "text").filter(|t| !t.is_empty())
+                    {
+                        out.push(json!({"kind": "text", "text": t}));
+                        let final_answer = str_of(&item, "phase") != Some("commentary");
+                        if final_answer || st.text.is_none() {
+                            st.text = Some(t.to_string());
+                        }
+                    }
+                }
+                "thread/tokenUsage/updated" => {
+                    if let Some(last) = params.get("tokenUsage").and_then(|u| u.get("last")) {
+                        let n = |k: &str| last.get(k).and_then(Value::as_u64).unwrap_or(0);
+                        st.usage = Some(json!({
+                            "input_tokens": n("inputTokens").saturating_sub(n("cachedInputTokens")),
+                            "cache_read_input_tokens": n("cachedInputTokens"),
+                            "output_tokens": n("outputTokens"),
+                        }));
+                    }
+                }
+                "account/rateLimits/updated" => {
+                    if let Some(rl) = params.get("rateLimits").filter(|r| r.is_object()) {
+                        *lock(&sh.limits) = rl.clone();
+                    }
+                }
+                "error" => {
+                    let err = params.get("error").cloned().unwrap_or(json!({}));
+                    let retry = params
+                        .get("willRetry")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let msg = str_of(&err, "message").unwrap_or("").to_string();
+                    if !retry {
+                        if !msg.is_empty() {
+                            st.error = Some(msg.clone());
+                        }
+                        if error_kind(&err).as_deref() == Some(USAGE_LIMIT) {
+                            st.blocked = true;
+                            if !st.limit_told {
+                                st.limit_told = true;
+                                out.push(usage_limit_event(&lock(&sh.limits), &msg));
+                            }
+                        }
+                    }
+                }
+                "serverRequest/resolved" => {
+                    let rid = match params.get("requestId") {
+                        Some(Value::String(s)) => Some(format!("codex_{s}")),
+                        Some(x) if !x.is_null() => Some(format!("codex_{x}")),
+                        _ => None,
+                    };
+                    if let Some(rid) = rid
+                        && st.asks.remove(&rid).is_some()
+                    {
+                        out.push(json!({"kind": "request_closed", "id": rid, "state": "resolved"}));
+                    }
+                }
+                "turn/completed" => {
+                    let turn = params.get("turn").cloned().unwrap_or(json!({}));
+                    let status = str_of(&turn, "status").unwrap_or("completed").to_string();
+                    let err = turn.get("error").filter(|e| !e.is_null()).cloned();
+                    if err.as_ref().and_then(error_kind).as_deref() == Some(USAGE_LIMIT)
+                        && !st.limit_told
+                    {
+                        let msg = err
+                            .as_ref()
+                            .and_then(|e| str_of(e, "message"))
+                            .unwrap_or("");
+                        out.push(usage_limit_event(&lock(&sh.limits), msg));
+                    }
+                    if st.turn {
+                        // asks of the ended turn: Codex no longer waits on them
+                        let mut closed: Vec<String> = st.asks.drain().map(|(r, _)| r).collect();
+                        closed.sort();
+                        for rid in closed {
+                            out.push(json!({"kind": "request_closed", "id": rid,
+                                            "state": "cancelled"}));
+                        }
+                        let ev = st.finished(&status, err.as_ref());
+                        out.push(ev);
+                    }
+                }
+                _ => {} // status changes, deltas, MCP startup, hooks: nothing for the record
+            }
+        }
+        (None, None) => {}
+    }
+    (st.emit.clone(), out)
+}
+
+impl Adapter for CodexAdapter {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> Value {
+        json!({
+            "version": 1,
+            "send_modes": ["steer"],
+            "interrupt": ["soft", "hard"],
+            "fork": "none",
+            "resume": "cold",
+            "approvals": "protocol",
+            "questions": "protocol",
+            "usage_events": "structured",
+            "status_authority": "protocol",
+            "deterministic_turn_end": true,
+            "sessions": true,
+            "preset_session": false,
+            "models": MODELS,
+            "efforts": EFFORTS,
+            "options": [],
+            "access": ["read-only", "supervised", "accept-edits", "full"],
+        })
+    }
+
+    /// `codex --version`, cached for 30 s. No model call.
+    fn available(&self) -> Result<Availability, AdapterError> {
+        if let Some((at, a)) = lock(&self.inner.avail).as_ref()
+            && at.elapsed() < Duration::from_secs(30)
+        {
+            return Ok(a.clone());
+        }
+        let cfg = &self.inner.cfg;
+        let out = Command::new(&cfg.bin)
+            .arg("--version")
+            .envs(cfg.env.iter().map(|(k, v)| (k, v)))
+            .stdin(Stdio::null())
+            .output();
+        let a = match out {
+            Ok(o) if o.status.success() => {
+                // `codex-cli 0.172.0`
+                let s = String::from_utf8_lossy(&o.stdout);
+                Availability::ok(s.split_whitespace().last().unwrap_or(""))
+            }
+            Ok(o) => Availability {
+                ok: false,
+                version: String::new(),
+                reason: format!("codex --version failed ({})", o.status),
+            },
+            Err(e) => Availability {
+                ok: false,
+                version: String::new(),
+                reason: format!("cannot run {}: {e}", cfg.bin.display()),
+            },
+        };
+        *lock(&self.inner.avail) = Some((Instant::now(), a.clone()));
+        Ok(a)
+    }
+
+    fn start(&self, spec: RunSpec, emit: Emit) -> Result<(), AdapterError> {
+        if let Some(old) = self.proc(&spec.thread_id) {
+            self.reap(&old);
+        }
+        self.spawn(&spec, emit, false)
+    }
+
+    /// The next turn: `turn/start` on the live child (model and effort may change per turn), or a
+    /// new child that reopens the thread with `thread/resume`.
+    fn send(&self, spec: RunSpec, emit: Emit) -> Result<(), AdapterError> {
+        if let Some(p) = self.proc(&spec.thread_id) {
+            if p.alive() {
+                let mut st = lock(&p.st);
+                if st.turn {
+                    return Err(AdapterError::failed("codex is still running a turn"));
+                }
+                st.turn = true;
+                st.emit = Some(emit);
+                st.access = spec.access;
+                let model = spec.model.clone().filter(|m| !m.is_empty());
+                let effort = spec.effort.clone().filter(|e| !e.is_empty());
+                if let Err(e) = p.start_turn(&mut st, &spec.prompt, model, effort) {
+                    st.turn = false;
+                    return Err(e);
+                }
+                return Ok(());
+            }
+            self.reap(&p); // on its way out; one writer per rollout file
+        }
+        self.spawn(&spec, emit, true)
+    }
+
+    fn stop(&self, thread_id: &str, _session: Option<&str>) -> Result<bool, AdapterError> {
+        let Some(p) = self.proc(thread_id) else {
+            return Ok(false);
+        };
+        let was_turn = {
+            let mut st = lock(&p.st);
+            st.stopping = true;
+            if st.turn {
+                let _ = p.interrupt(&mut st); // best effort: ends the turn at once
+            }
+            st.turn
+        };
+        p.close_stdin();
+        let grace = self.inner.cfg.stop_grace;
+        thread::spawn(move || {
+            if !p.exited.wait(grace) {
+                p.kill();
+            }
+        });
+        Ok(was_turn)
+    }
+
+    fn is_running(&self, thread_id: &str) -> bool {
+        self.proc(thread_id).is_some_and(|p| !p.exited.is_set())
+    }
+
+    /// The last rate-limit windows Codex reported.
+    fn usage(&self) -> Value {
+        let limits = lock(&self.inner.limits).clone();
+        let ws: Vec<Value> = windows(&limits)
+            .into_iter()
+            .map(|(scope, used, reset)| {
+                json!({"scope": scope, "used": used / 100.0, "resetAt": reset.map(iso),
+                       "status": if used >= 100.0 { "rejected" } else { "allowed" }})
+            })
+            .collect();
+        if ws.is_empty() {
+            json!({})
+        } else {
+            json!({"windows": ws})
+        }
+    }
+
+    fn health(&self) -> Value {
+        let procs: Vec<Arc<Proc>> = lock(&self.inner.procs).values().cloned().collect();
+        let turns = procs.iter().filter(|p| lock(&p.st).turn).count();
+        json!({"ok": true, "processes": procs.len(), "turns": turns})
+    }
+
+    fn shutdown(&self) {
+        let procs: Vec<Arc<Proc>> = lock(&self.inner.procs).values().cloned().collect();
+        for p in &procs {
+            lock(&p.st).stopping = true;
+            p.close_stdin();
+        }
+        let end = Instant::now() + Duration::from_secs_f64(self.inner.cfg.stop_grace.max(0.0));
+        for p in &procs {
+            let left = end.saturating_duration_since(Instant::now()).as_secs_f64();
+            if !p.exited.wait(left) {
+                p.kill();
+            }
+        }
+    }
+
+    fn steerer(&self) -> Option<&dyn Steer> {
+        Some(self)
+    }
+
+    fn interrupter(&self) -> Option<&dyn Interrupt> {
+        Some(self)
+    }
+
+    fn responder(&self) -> Option<&dyn Respond> {
+        Some(self)
+    }
+
+    fn lister(&self) -> Option<&dyn Sessions> {
+        Some(self)
+    }
+}
+
+impl Steer for CodexAdapter {
+    /// `turn/steer` folds the text into the running turn (no new turn, no extra `finished`).
+    fn steer(&self, spec: RunSpec, _emit: Emit) -> Result<(), AdapterError> {
+        let p = self
+            .proc(&spec.thread_id)
+            .filter(|p| p.alive())
+            .ok_or_else(|| AdapterError::failed("no running codex turn to steer"))?;
+        let mut st = lock(&p.st);
+        let (Some(tid), Some(turn), true) = (st.thread.clone(), st.turn_id.clone(), st.turn) else {
+            return Err(AdapterError::failed("no running codex turn to steer"));
+        };
+        let line = st.rpc(
+            "turn/steer",
+            json!({"threadId": tid, "expectedTurnId": turn,
+                   "input": [{"type": "text", "text": spec.prompt}]}),
+            Call::Other,
+        );
+        p.send(&mut st, line)
+    }
+}
+
+impl Interrupt for CodexAdapter {
+    fn interrupt(&self, thread_id: &str, level: InterruptLevel) -> Result<bool, AdapterError> {
+        if level == InterruptLevel::Hard {
+            return self.stop(thread_id, None);
+        }
+        let Some(p) = self.proc(thread_id).filter(|p| p.alive()) else {
+            return Ok(false);
+        };
+        let mut st = lock(&p.st);
+        if !st.turn {
+            return Ok(false);
+        }
+        if !st.interrupting {
+            p.interrupt(&mut st)?;
+        }
+        Ok(true)
+    }
+}
+
+impl Respond for CodexAdapter {
+    /// Answer an open server request. False when Codex no longer waits on it.
+    fn respond(
+        &self,
+        thread_id: &str,
+        request_id: &str,
+        decision: &Answer,
+    ) -> Result<bool, AdapterError> {
+        let Some(p) = self.proc(thread_id) else {
+            return Ok(false);
+        };
+        let st = lock(&p.st);
+        let Some(ask) = st.asks.get(request_id).cloned() else {
+            return Ok(false);
+        };
+        let line = json!({"id": ask.rpc_id, "result": answer_result(&ask, decision)});
+        p.write(&line.to_string())?;
+        drop(st);
+        lock(&p.st).asks.remove(request_id);
+        Ok(true)
+    }
+}
+
+/// Text of a rollout `content` array (`input_text` / `output_text` blocks).
+fn content_text(content: Option<&Value>) -> Option<String> {
+    let parts: Vec<&str> = content?
+        .as_array()?
+        .iter()
+        .filter_map(|b| str_of(b, "text"))
+        .collect();
+    let t = parts.join("\n");
+    (!t.trim().is_empty()).then_some(t)
+}
+
+/// User text Codex adds itself (AGENTS.md, environment context), not typed by a person.
+fn injected(text: &str) -> bool {
+    let t = text.trim_start();
+    t.starts_with('<') || t.starts_with("# AGENTS.md")
+}
+
+/// One rollout file (`rollout-<time>-<id>.jsonl`) to a session item. None when it has no
+/// `session_meta` line with an id and a folder.
+pub fn read_rollout(path: &Path) -> Option<SessionInfo> {
+    let f = fs::File::open(path).ok()?;
+    let mut info = SessionInfo {
+        status_source: Some("files".into()),
+        ..SessionInfo::default()
+    };
+    let mut last_at: Option<String> = None;
+    for line in BufReader::new(f).lines().map_while(Result::ok) {
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if let Some(t) = str_of(&v, "timestamp") {
+            last_at = Some(t.to_string());
+        }
+        let payload = v.get("payload").cloned().unwrap_or(json!({}));
+        match str_of(&v, "type") {
+            Some("session_meta") => {
+                info.session = str_of(&payload, "id").unwrap_or("").to_string();
+                info.project_path = str_of(&payload, "cwd").unwrap_or("").to_string();
+                info.created_at = str_of(&payload, "timestamp")
+                    .and_then(parse_iso)
+                    .map(iso)
+                    .or_else(|| str_of(&v, "timestamp").and_then(parse_iso).map(iso));
+            }
+            Some("event_msg") => match str_of(&payload, "type") {
+                Some("thread_settings_applied") => {
+                    if let Some(m) = payload
+                        .get("thread_settings")
+                        .and_then(|s| str_of(s, "model"))
+                    {
+                        info.model = Some(m.to_string());
+                    }
+                }
+                Some("item_completed") => {
+                    let item = payload.get("item").cloned().unwrap_or(json!({}));
+                    let text = content_text(item.get("content"))
+                        .or_else(|| str_of(&item, "text").map(String::from));
+                    match (str_of(&item, "type"), text) {
+                        (Some("UserMessage"), Some(t)) if !injected(&t) => {
+                            if info.title.is_none() {
+                                info.title = Some(cut(t.trim(), 80));
+                            }
+                            info.last_user = Some(cut(&t, 500));
+                        }
+                        (Some("AgentMessage"), Some(t)) => info.last_agent = Some(cut(&t, 500)),
+                        _ => {}
+                    }
+                }
+                Some("task_complete") => {
+                    if let Some(t) = str_of(&payload, "last_agent_message") {
+                        info.last_agent = Some(cut(t, 500));
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    info.updated_at = last_at.as_deref().and_then(parse_iso).map(iso);
+    if info.updated_at.is_none()
+        && let Ok(t) = fs::metadata(path).and_then(|m| m.modified())
+        && let Ok(d) = t.duration_since(std::time::UNIX_EPOCH)
+    {
+        info.updated_at = Some(iso(d.as_secs_f64()));
+    }
+    (!info.session.is_empty() && !info.project_path.is_empty()).then_some(info)
+}
+
+/// Every `rollout-*.jsonl` under `dir` (Codex files them by `YYYY/MM/DD`).
+fn rollouts(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.filter_map(Result::ok) {
+        let path = e.path();
+        if path.is_dir() {
+            if depth < 4 {
+                rollouts(&path, out, depth + 1);
+            }
+        } else if path.extension().and_then(|x| x.to_str()) == Some("jsonl")
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("rollout-"))
+        {
+            out.push(path);
+        }
+    }
+}
+
+impl Sessions for CodexAdapter {
+    /// Codex threads from the rollout files, started anywhere (terminal, IDE, Awaito). `running`
+    /// is known only for threads this adapter runs; others are left unknown.
+    fn sessions(&self, project_path: Option<&str>) -> Vec<SessionInfo> {
+        let mut files = vec![];
+        rollouts(&self.inner.codex_home().join("sessions"), &mut files, 0);
+        let want = project_path.map(realpath);
+        let ours: HashMap<String, bool> = lock(&self.inner.procs)
+            .values()
+            .filter_map(|p| {
+                let st = lock(&p.st);
+                st.thread.clone().map(|t| (t, st.turn))
+            })
+            .collect();
+        let mut out = vec![];
+        for path in files {
+            if let Some(mut info) = self.inner.read_cached(&path)
+                && want
+                    .as_ref()
+                    .is_none_or(|w| realpath(&info.project_path) == *w)
+            {
+                if let Some(turn) = ours.get(&info.session) {
+                    info.running = Some(*turn);
+                }
+                out.push(info);
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex as M;
+
+    const FIX: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/codex/0.172.0");
+
+    fn lines(name: &str) -> Vec<Value> {
+        fs::read_to_string(format!("{FIX}/{name}.jsonl"))
+            .unwrap()
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect()
+    }
+
+    /// A proc with no child: writes go nowhere (stdin None), so only events are checked.
+    fn bare() -> (Proc, Shared) {
+        let p = Proc {
+            pid: 0,
+            child: M::new(None),
+            stdin: M::new(None),
+            st: M::new(ProcState {
+                turn: true,
+                ready: true,
+                thread: Some("01a22f66-0bc7-75e0-b180-7482547e584d".into()),
+                ..ProcState::default()
+            }),
+            stderr: M::new(VecDeque::new()),
+            exited: Flag::default(),
+        };
+        let sh = Shared {
+            cfg: CodexConfig::default(),
+            procs: M::new(HashMap::new()),
+            avail: M::new(None),
+            limits: M::new(json!({})),
+            seen: M::new(HashMap::new()),
+        };
+        (p, sh)
+    }
+
+    fn replay(name: &str) -> (Vec<Value>, Shared) {
+        let (p, sh) = bare();
+        let mut evs = vec![];
+        for v in lines(name) {
+            evs.extend(on_line(&p, &sh, &v).1);
+        }
+        (evs, sh)
+    }
+
+    fn kinds(evs: &[Value]) -> Vec<&str> {
+        evs.iter().filter_map(|e| str_of(e, "kind")).collect()
+    }
+
+    #[test]
+    fn ok_turn_is_text_then_finished() {
+        let (evs, sh) = replay("app_ok");
+        assert_eq!(kinds(&evs), ["text", "finished"]);
+        let f = &evs[1];
+        assert_eq!(f["ok"], true);
+        assert_eq!(f["stop_reason"], "end_turn");
+        assert_eq!(f["text"], "OK");
+        assert!(f["usage"]["output_tokens"].as_u64().is_some());
+        assert_eq!(lock(&sh.limits)["primary"]["usedPercent"], 4);
+    }
+
+    #[test]
+    fn approval_is_a_permission_request_then_resolved() {
+        let (evs, _) = replay("app_approval");
+        let k = kinds(&evs);
+        assert_eq!(
+            k,
+            [
+                "text",
+                "tool",
+                "request",
+                "request_closed",
+                "text",
+                "finished"
+            ]
+        );
+        let r = &evs[2];
+        assert_eq!(r["type"], "permission");
+        assert_eq!(r["id"], "codex_0");
+        assert_eq!(r["summary"], "Run: touch spike.txt");
+        assert_eq!(r["payload"]["cwd"], "/tmp/awaito-codex-proj");
+        assert_eq!(evs[1]["name"], "Bash");
+        assert_eq!(evs[5]["text"], "DONE");
+    }
+
+    #[test]
+    fn interrupted_turn_ends_interrupted() {
+        let (evs, _) = replay("app_interrupt");
+        let f = evs.last().unwrap();
+        assert_eq!(f["kind"], "finished");
+        assert_eq!(f["stop_reason"], "interrupted");
+        assert_eq!(f["stopped"], true);
+    }
+
+    #[test]
+    fn usage_limit_blocks_with_reason() {
+        let (evs, sh) = replay("app_usage_limit");
+        assert_eq!(kinds(&evs), ["limit", "finished"]);
+        let l = &evs[0];
+        assert_eq!(l["state"], "blocked");
+        assert_eq!(l["scope"], "five_hour");
+        assert_eq!(l["verified"], true);
+        assert_eq!(l["info"]["reason"], "usage_limit");
+        assert_eq!(l["info"]["type"], "rate_limit_reached");
+        assert_eq!(l["reset_at"], iso(1796107831.0));
+        assert_eq!(evs[1]["stop_reason"], "limit");
+        assert_eq!(evs[1]["ok"], false);
+        let a = CodexAdapter {
+            name: "codex".into(),
+            inner: Arc::new(sh),
+        };
+        assert_eq!(a.usage()["windows"][0]["status"], "rejected");
+    }
+
+    #[test]
+    fn answers_have_the_wire_shape() {
+        let perm = Ask {
+            rpc_id: json!(0),
+            question: false,
+            qids: vec![],
+        };
+        assert_eq!(
+            answer_result(&perm, &Answer::new(Decision::AcceptForSession)),
+            json!({"decision": "acceptForSession"})
+        );
+        assert_eq!(
+            answer_result(&perm, &Answer::new(Decision::Decline)),
+            json!({"decision": "decline"})
+        );
+        let q = Ask {
+            rpc_id: json!(7),
+            question: true,
+            qids: vec!["q1".into()],
+        };
+        assert_eq!(
+            answer_result(&q, &Answer::option("Yes")),
+            json!({"answers": {"q1": {"answers": ["Yes"]}}})
+        );
+        assert_eq!(
+            answer_result(&q, &Answer::new(Decision::Cancel)),
+            json!({"answers": {}})
+        );
+    }
+
+    #[test]
+    fn question_request_lists_first_options() {
+        let params = json!({"questions": [{"id": "q1", "header": "Pick", "question": "Which?",
+                            "options": [{"label": "A", "description": "first"}, {"label": "B"}]},
+                           {"id": "q2", "question": "And?"}]});
+        let (rid, ask, ev) =
+            request_event("item/tool/requestUserInput", &params, &json!("r9")).unwrap();
+        assert_eq!(rid, "codex_r9");
+        assert_eq!(ask.qids, ["q1", "q2"]);
+        assert_eq!(ev["type"], "question");
+        assert_eq!(ev["summary"], "Which? (+1 more)");
+        assert_eq!(
+            ev["options"][0],
+            json!({"id": "A", "label": "A", "description": "first"})
+        );
+        assert!(request_event("mcpServer/elicitation/request", &params, &json!(1)).is_none());
+    }
+
+    #[test]
+    fn reads_a_rollout_file() {
+        let path = Path::new(FIX).join(
+            "sessions/2026/12/01/rollout-2026-12-01T07-47-41-01a22f64-bfa9-7941-a4a7-a9bce18c161c.jsonl",
+        );
+        let info = read_rollout(&path).unwrap();
+        assert_eq!(info.session, "01a22f64-bfa9-7941-a4a7-a9bce18c161c");
+        assert_eq!(info.project_path, "/tmp/awaito-codex-proj");
+        assert_eq!(info.title.as_deref(), Some("Reply with OK only."));
+        assert_eq!(info.last_user.as_deref(), Some("Now reply with TWO only."));
+        assert_eq!(info.last_agent.as_deref(), Some("TWO"));
+        assert_eq!(info.model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(info.created_at.as_deref(), Some("2026-12-01T02:17:41Z"));
+        assert_eq!(info.status_source.as_deref(), Some("files"));
+    }
+
+    #[test]
+    fn access_maps_to_sandbox_and_policy() {
+        assert_eq!(policy_for(Access::ReadOnly), ("read-only", "never"));
+        assert_eq!(
+            policy_for(Access::Supervised),
+            ("workspace-write", "untrusted")
+        );
+        assert_eq!(
+            policy_for(Access::AcceptEdits),
+            ("workspace-write", "on-request")
+        );
+        assert_eq!(policy_for(Access::Full), ("danger-full-access", "never"));
+    }
+
+    #[test]
+    fn shell_wrapper_is_dropped() {
+        assert_eq!(
+            unwrap_shell("/bin/zsh -lc 'touch spike.txt'"),
+            "touch spike.txt"
+        );
+        assert_eq!(unwrap_shell("ls -la"), "ls -la");
+    }
+
+    #[test]
+    fn error_kind_reads_string_and_object() {
+        assert_eq!(
+            error_kind(&json!({"codexErrorInfo": "usageLimitExceeded"})).as_deref(),
+            Some("usageLimitExceeded")
+        );
+        assert_eq!(
+            error_kind(&json!({"codexErrorInfo": {"httpConnectionFailed": {}}})).as_deref(),
+            Some("httpConnectionFailed")
+        );
+        assert_eq!(error_kind(&json!({"codexErrorInfo": null})), None);
+    }
+}

@@ -1,0 +1,27 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --workspace
+  no-limits:
+    # The open-source app never carries limits, seat caps or locked features.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fail on licence gates in source
+        run: |
+          if grep -rnEi 'license_key|licence_key|seat_(limit|cap|count)|entitlement|plan_tier|is_pro\b|require_pro' crates engine --include='*.rs'; then
+            echo "Licence gating code found. Paid features live in the hosted team server, not here."
+            exit 1
+          fi

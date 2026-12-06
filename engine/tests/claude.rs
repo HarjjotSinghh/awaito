@@ -1,0 +1,1956 @@
+//! The Claude Code adapter against the fake claude binary (src/bin/fake_claude.rs): every recorded
+//! wire fixture in tests/fixtures/claude/2.1.323 is replayed through the engine, and the fake checks
+//! that what the adapter writes has the recorded shape. Plus resume, expiry and a live smoke test
+//! (`AWAITO_LIVE_CLAUDE=1 cargo test --test claude -- --ignored`).
+mod common;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use awaito_engine::{
+    Adapter, Answer, AskTool, ClaudeAdapter, ClaudeConfig, Decision, Engine, EngineConfig, Record,
+    RequestType, SendArgs, SendMode, Source, StartArgs, Status,
+};
+use common::{Base, until};
+use serde_json::Value;
+
+const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/claude/2.1.323");
+
+struct C {
+    b: Base,
+    a: Arc<ClaudeAdapter>,
+    eng: Engine,
+    log: PathBuf,
+}
+
+impl C {
+    /// Replay `fixture` (None: script mode only).
+    fn new(fixture: Option<&str>, idle_exit: Option<f64>) -> C {
+        C::with_env(fixture, idle_exit, &[])
+    }
+
+    fn with_env(fixture: Option<&str>, idle_exit: Option<f64>, extra: &[(&str, &str)]) -> C {
+        C::build(fixture, idle_exit, extra, |_| {})
+    }
+
+    fn build(
+        fixture: Option<&str>,
+        idle_exit: Option<f64>,
+        extra: &[(&str, &str)],
+        tweak: impl FnOnce(&mut ClaudeConfig),
+    ) -> C {
+        let b = Base::new();
+        let log = b.root.path().join("fake-claude.log");
+        let mut env = vec![
+            ("CLAUDE_CONFIG_DIR".to_string(), b.root_str()),
+            (
+                "FAKE_CLAUDE_LOG".to_string(),
+                log.to_string_lossy().into_owned(),
+            ),
+        ];
+        env.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        if let Some(f) = fixture {
+            env.push((
+                "FAKE_CLAUDE_FIXTURE".into(),
+                format!("{FIXTURES}/{f}.jsonl"),
+            ));
+        }
+        let mut cfg = ClaudeConfig {
+            bin: env!("CARGO_BIN_EXE_fake_claude").into(),
+            env,
+            stop_grace: 1.0,
+            idle_exit,
+            ..ClaudeConfig::default()
+        };
+        tweak(&mut cfg);
+        let a = Arc::new(ClaudeAdapter::new(cfg));
+        let config = EngineConfig {
+            stop_grace: 2.0,
+            ..EngineConfig::default()
+        };
+        let dyn_a: Arc<dyn Adapter> = a.clone();
+        let eng = Engine::with_config(b.store.clone(), vec![dyn_a], config).unwrap();
+        C { b, a, eng, log }
+    }
+
+    fn start(&self, prompt: &str) -> Record {
+        self.eng
+            .start("claude", &self.b.proj, prompt, StartArgs::default())
+            .unwrap()
+    }
+
+    fn get(&self, tid: &str) -> Record {
+        self.b.store.get(tid).unwrap().unwrap()
+    }
+
+    fn events(&self, tid: &str) -> Vec<Value> {
+        self.b.store.events(tid, None, None).unwrap()
+    }
+
+    fn kinds(&self, tid: &str) -> Vec<String> {
+        self.events(tid)
+            .iter()
+            .map(|e| e["kind"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    fn fake_log(&self) -> Vec<Value> {
+        std::fs::read_to_string(&self.log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect()
+    }
+
+    /// The fake replayed every fixture row and every "out" row matched.
+    fn assert_replayed(&self) {
+        let log = self.fake_log();
+        let bad: Vec<&Value> = log.iter().filter(|e| e["what"] == "mismatch").collect();
+        assert!(bad.is_empty(), "fixture mismatch: {bad:?}");
+        assert!(
+            log.iter().any(|e| e["what"] == "replay_ok"),
+            "fixture not replayed to the end: {log:?}"
+        );
+    }
+
+    fn argvs(&self) -> Vec<Vec<String>> {
+        self.fake_log()
+            .iter()
+            .filter(|e| e["what"] == "argv")
+            .map(|e| serde_json::from_value(e["v"].clone()).unwrap_or_default())
+            .collect()
+    }
+
+    fn wait(&self, tid: &str) -> Record {
+        assert!(self.eng.wait(tid, 30.0), "turn did not end");
+        self.get(tid)
+    }
+
+    fn waiting(&self, tid: &str) -> Record {
+        assert!(
+            until(|| self.get(tid).status == Status::Waiting, 10.0),
+            "no request arrived: {:?}",
+            self.kinds(tid)
+        );
+        self.get(tid)
+    }
+}
+
+fn close(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-9
+}
+
+fn arg_after<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
+    let i = argv.iter().position(|a| a == flag)?;
+    argv.get(i + 1).map(String::as_str)
+}
+
+#[test]
+fn test_fixture_handshake() {
+    let c = C::new(Some("handshake"), None);
+    let r = c.start("Reply with exactly PONG.");
+    let preset = r.session.clone().expect("preset session id");
+    let r = c.wait(&r.id);
+    c.assert_replayed();
+    assert_eq!(
+        (r.status, r.turns, r.last_agent.as_str()),
+        (Status::Idle, 1, "PONG")
+    );
+    assert_eq!(r.session.as_deref(), Some(preset.as_str()));
+    assert!(close(r.cost_usd, 0.001964));
+    assert_eq!(r.agent_version, "claude-code 2.1.323");
+    assert!(
+        r.session_file
+            .ends_with(&format!("/projects/{}/{preset}.jsonl", slug(&c.b.proj)))
+    );
+    assert!(r.limit.is_none(), "an allowed rate limit is not a limit");
+    // the command line: one stream-json process on the stdio permission channel
+    let argv = &c.argvs()[0];
+    for flag in [
+        "-p",
+        "--verbose",
+        "--permission-prompt-tool",
+        "--input-format",
+    ] {
+        assert!(argv.iter().any(|a| a == flag), "{flag} missing in {argv:?}");
+    }
+    assert_eq!(arg_after(argv, "--permission-prompt-tool"), Some("stdio"));
+    assert_eq!(arg_after(argv, "--permission-mode"), Some("default"));
+    assert_eq!(arg_after(argv, "--session-id"), Some(preset.as_str()));
+    assert!(!argv.iter().any(|a| a == "--strict-mcp-config"));
+    // the initialize reply carries an email; it must never reach the store
+    for e in std::fs::read_dir(c.b.store_root()).unwrap() {
+        let body = std::fs::read_to_string(e.unwrap().path()).unwrap_or_default();
+        assert!(!body.contains("user@example.com"));
+    }
+}
+
+fn slug(p: &str) -> String {
+    awaito_engine::store::realpath(p)
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+#[test]
+fn test_fixture_permission_allow() {
+    let c = C::new(Some("permission_allow"), None);
+    let r = c.start(
+        "Use the Write tool to create the file allow.txt containing the word ok. Then reply DONE.",
+    );
+    let w = c.waiting(&r.id);
+    let req = &w.requests[0];
+    assert_eq!(req.kind, RequestType::Permission);
+    assert_eq!(req.payload["tool"], "Write");
+    assert_eq!(req.id, "9d427b4f-105f-4bbf-bdcb-49b0903df803"); // claude's id, unchanged
+    assert!(c.kinds(&r.id).iter().any(|k| k == "tool"));
+    c.eng
+        .respond(
+            &r.id,
+            &req.id,
+            &Answer::new(Decision::Accept),
+            Source::Human,
+            None,
+        )
+        .unwrap();
+    let r = c.wait(&r.id);
+    c.assert_replayed();
+    assert_eq!((r.status, r.last_agent.as_str()), (Status::Idle, "DONE"));
+    assert!(r.requests.is_empty());
+}
+
+#[test]
+fn test_fixture_permission_deny() {
+    let c = C::new(Some("permission_deny"), None);
+    let r = c.start("Use the Write tool to create the file deny.txt containing the word no.");
+    let w = c.waiting(&r.id);
+    let rid = w.requests[0].id.clone();
+    c.eng
+        .respond(
+            &r.id,
+            &rid,
+            &Answer::new(Decision::Decline),
+            Source::Human,
+            None,
+        )
+        .unwrap();
+    let r = c.wait(&r.id);
+    c.assert_replayed();
+    assert_eq!((r.status, r.last_agent.as_str()), (Status::Idle, "REFUSED"));
+}
+
+#[test]
+fn test_fixture_question() {
+    let c = C::new(Some("question"), None);
+    let r = c.start("Use the AskUserQuestion tool once to ask me whether to use tabs or spaces.");
+    let w = c.waiting(&r.id);
+    let req = &w.requests[0];
+    assert_eq!(req.kind, RequestType::Question);
+    assert_eq!(req.summary, "Tabs or spaces for indentation?");
+    let ids: Vec<&str> = req
+        .options
+        .iter()
+        .filter_map(|o| o["id"].as_str())
+        .collect();
+    assert_eq!(ids, ["Tabs", "Spaces"]);
+    c.eng
+        .respond(
+            &r.id,
+            &req.id,
+            &Answer::option("Spaces"),
+            Source::Human,
+            None,
+        )
+        .unwrap();
+    let r = c.wait(&r.id);
+    c.assert_replayed(); // the fake checked updatedInput.answers keyed by the question text
+    assert_eq!((r.status, r.last_agent.as_str()), (Status::Idle, "Spaces"));
+}
+
+#[test]
+fn test_fixture_interrupt_pending() {
+    let c = C::new(Some("interrupt_pending"), None);
+    let r = c.start("Use the Write tool to create the file wait.txt containing the word wait.");
+    let w = c.waiting(&r.id);
+    let rid = w.requests[0].id.clone();
+    c.eng
+        .interrupt(&r.id, awaito_engine::InterruptLevel::Soft, None)
+        .unwrap();
+    let r = c.wait(&r.id);
+    c.assert_replayed();
+    assert_eq!(r.status, Status::Stopped);
+    assert!(r.requests.is_empty());
+    let evs = c.events(&r.id);
+    assert!(
+        evs.iter()
+            .any(|e| e["kind"] == "request_closed" && e["state"] == "cancelled")
+    );
+    let fin = evs.iter().rfind(|e| e["kind"] == "finished").unwrap();
+    assert_eq!(fin["stop_reason"], "interrupted");
+    // claude has moved on: a late answer is refused and never written
+    let late = c.eng.respond(
+        &r.id,
+        &rid,
+        &Answer::new(Decision::Accept),
+        Source::Human,
+        None,
+    );
+    assert!(late.is_err());
+    assert!(
+        !c.a.responder()
+            .unwrap()
+            .respond(&r.id, &rid, &Answer::new(Decision::Accept))
+            .unwrap()
+    );
+}
+
+#[test]
+fn test_fixture_interrupt_running() {
+    let c = C::new(Some("interrupt_running"), None);
+    let r = c.start("Use the Bash tool to run exactly: ping -c 30 127.0.0.1 . Then reply DONE.");
+    let w = c.waiting(&r.id);
+    c.eng
+        .respond(
+            &r.id,
+            &w.requests[0].id,
+            &Answer::new(Decision::Accept),
+            Source::Human,
+            None,
+        )
+        .unwrap();
+    assert_eq!(c.get(&r.id).status, Status::Running);
+    c.eng
+        .interrupt(&r.id, awaito_engine::InterruptLevel::Soft, None)
+        .unwrap();
+    let r = c.wait(&r.id);
+    assert_eq!(r.status, Status::Stopped);
+    assert!(c.a.is_running(&r.id), "a soft interrupt keeps the process");
+    c.eng
+        .send(&r.id, "Reply with exactly AFTER.", SendArgs::default())
+        .unwrap();
+    let r = c.wait(&r.id);
+    c.assert_replayed();
+    assert_eq!(
+        (r.status, r.turns, r.last_agent.as_str()),
+        (Status::Idle, 2, "AFTER")
+    );
+    assert!(close(r.cost_usd, 0.002438));
+    assert_eq!(c.argvs().len(), 1, "no respawn after a soft interrupt");
+}
+
+#[test]
+fn test_fixture_two_turns_steer() {
+    let c = C::new(Some("two_turns_steer"), None);
+    let r = c.start("Reply with exactly ONE.");
+    let r = c.wait(&r.id);
+    assert_eq!(r.status, Status::Idle);
+    c.eng
+        .send(
+            &r.id,
+            "Use the Bash tool to run exactly: sleep 15 . Then reply TWO.",
+            SendArgs::default(),
+        )
+        .unwrap();
+    assert!(until(
+        || c.kinds(&r.id).iter().filter(|k| *k == "tool").count() == 1,
+        10.0
+    ));
+    let steer = SendArgs::default().mode(SendMode::Steer);
+    c.eng
+        .send(&r.id, "Also add the word EXTRA to your final reply.", steer)
+        .unwrap();
+    let r = c.wait(&r.id);
+    c.assert_replayed();
+    assert_eq!(
+        (r.status, r.turns, r.last_agent.as_str()),
+        (Status::Idle, 2, "TWO EXTRA")
+    );
+    let ends = c.kinds(&r.id).iter().filter(|k| *k == "finished").count();
+    assert_eq!(ends, 2, "the steer joined the running turn");
+    assert!(
+        c.events(&r.id)
+            .iter()
+            .any(|e| e["kind"] == "user" && e["mode"] == "steer")
+    );
+}
+
+#[test]
+fn test_resume_after_the_process_exits() {
+    let c = C::new(None, Some(0.2));
+    let r = c.start("hello");
+    let r = c.wait(&r.id);
+    assert!(
+        until(|| !c.a.is_running(&r.id), 10.0),
+        "idle child did not exit"
+    );
+    c.eng.send(&r.id, "again", SendArgs::default()).unwrap();
+    let r2 = c.wait(&r.id);
+    assert_eq!(
+        (r2.status, r2.turns, r2.last_agent.as_str()),
+        (Status::Idle, 2, "echo: again")
+    );
+    assert_eq!(r2.session, r.session);
+    let argvs = c.argvs();
+    assert_eq!(argvs.len(), 2);
+    assert_eq!(arg_after(&argvs[1], "--resume"), r.session.as_deref());
+    assert!(arg_after(&argvs[1], "--session-id").is_none());
+}
+
+/// The stdin lines the fake got, in order: `user:<text>` or `<control subtype>:<model or effort>`.
+fn wire(c: &C) -> Vec<String> {
+    c.fake_log()
+        .iter()
+        .filter(|e| e["what"] == "got")
+        .filter_map(|e| {
+            let v = &e["v"];
+            match v["type"].as_str()? {
+                "user" => Some(format!("user:{}", v["message"]["content"].as_str()?)),
+                "control_request" => {
+                    let r = &v["request"];
+                    let val = r["model"]
+                        .as_str()
+                        .or_else(|| r["settings"]["effortLevel"].as_str())
+                        .unwrap_or("");
+                    Some(format!("{}:{val}", r["subtype"].as_str()?))
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// Start a thread on opus and let its first turn end; the child stays up.
+fn on_opus(c: &C) -> Record {
+    let args = StartArgs {
+        model: Some("opus".into()),
+        ..StartArgs::default()
+    };
+    let r = c.eng.start("claude", &c.b.proj, "hello", args).unwrap();
+    let r = c.wait(&r.id);
+    assert!(
+        c.a.is_running(&r.id),
+        "the idle child stays up with no idle exit"
+    );
+    r
+}
+
+/// DECK model switch, like `/model` and `/effort` in the CLI: a send that picks another model or
+/// effort switches the live child in place with `set_model` and `apply_flag_settings`, then sends
+/// the user line. No new child.
+#[test]
+fn test_model_change_switches_the_live_child() {
+    let c = C::new(None, None);
+    let r = on_opus(&c);
+    let args = SendArgs::default().model("sonnet").effort("high");
+    let sent = c.eng.send(&r.id, "again", args).unwrap();
+    assert_eq!(sent.effort.as_deref(), Some("high"));
+    let r2 = c.wait(&r.id);
+    assert_eq!(
+        (r2.status, r2.turns, r2.last_agent.as_str()),
+        (Status::Idle, 2, "echo: again")
+    );
+    assert_eq!(c.argvs().len(), 1, "the same child takes the turn");
+    assert_eq!(
+        wire(&c)[2..],
+        ["set_model:sonnet", "apply_flag_settings:high", "user:again"],
+        "the switch goes before the user line"
+    );
+    assert_eq!(
+        r2.model.as_deref(),
+        Some("claude-sonnet-fake"),
+        "system/init names the new model"
+    );
+    assert_eq!(r2.effort.as_deref(), Some("high"));
+    assert!(!c.kinds(&r.id).iter().any(|k| k == "error"));
+    let user = c
+        .events(&r.id)
+        .into_iter()
+        .rfind(|e| e["kind"] == "user")
+        .unwrap();
+    assert_eq!(
+        (user["model"].as_str(), user["effort"].as_str()),
+        (Some("sonnet"), Some("high"))
+    );
+    // the same picks again: nothing to switch
+    c.eng
+        .send(&r.id, "third", SendArgs::default().effort("high"))
+        .unwrap();
+    assert_eq!(c.wait(&r.id).turns, 3);
+    assert_eq!(c.argvs().len(), 1);
+    assert_eq!(wire(&c).len(), 6, "no second switch: {:?}", wire(&c));
+}
+
+/// A model picked with a steer mid-turn is switched at once: the control requests go before the
+/// steer line, so claude's next model call (the steer's) runs on it. The next send needs nothing.
+#[test]
+fn test_model_picked_mid_turn_switches_at_once() {
+    let c = C::new(None, None);
+    let r = c.start("sleep:1.5");
+    assert!(until(|| c.kinds(&r.id).iter().any(|k| k == "tool"), 10.0));
+    let steer = SendArgs::default()
+        .mode(SendMode::Steer)
+        .model("haiku")
+        .effort("low");
+    c.eng.send(&r.id, "keep it short", steer).unwrap();
+    assert!(until(|| wire(&c).len() == 5, 10.0), "{:?}", wire(&c));
+    assert_eq!(
+        wire(&c)[2..],
+        [
+            "set_model:haiku",
+            "apply_flag_settings:low",
+            "user:keep it short"
+        ]
+    );
+    let r = c.wait(&r.id);
+    assert_eq!(
+        (r.model.as_deref(), r.effort.as_deref()),
+        (Some("haiku"), Some("low"))
+    );
+    c.eng.send(&r.id, "next", SendArgs::default()).unwrap();
+    let r2 = c.wait(&r.id);
+    assert_eq!(r2.last_agent, "echo: next");
+    assert_eq!(c.argvs().len(), 1, "no new child");
+    assert_eq!(r2.model.as_deref(), Some("claude-haiku-fake"));
+}
+
+/// A CLI that refuses the switch (an error `control_response`): the idle child is ended cleanly
+/// and the session resumes in a new child with the new `--model` and `--effort`.
+#[test]
+fn test_refused_switch_falls_back_to_a_new_child() {
+    let c = C::with_env(None, None, &[("FAKE_CLAUDE_SWITCH", "error")]);
+    let r = on_opus(&c);
+    let args = SendArgs::default().model("sonnet").effort("high");
+    c.eng.send(&r.id, "again", args).unwrap();
+    let r2 = c.wait(&r.id);
+    assert_eq!((r2.turns, r2.last_agent.as_str()), (2, "echo: again"));
+    assert_eq!(r2.session, r.session);
+    let argvs = c.argvs();
+    assert_eq!(argvs.len(), 2, "a new child for the new model");
+    assert_eq!(arg_after(&argvs[0], "--model"), Some("opus"));
+    assert_eq!(arg_after(&argvs[1], "--model"), Some("sonnet"));
+    assert_eq!(arg_after(&argvs[1], "--effort"), Some("high"));
+    assert_eq!(arg_after(&argvs[1], "--resume"), r.session.as_deref());
+    let fresh = c
+        .fake_log()
+        .iter()
+        .filter(|e| e["what"] == "got" && e["v"]["type"] == "user")
+        .map(|e| (e["pid"].clone(), e["v"]["message"]["content"].clone()))
+        .collect::<Vec<_>>();
+    assert_ne!(
+        fresh[0].0, fresh[1].0,
+        "the user line went to the new child"
+    );
+    assert!(
+        !c.kinds(&r.id).iter().any(|k| k == "error"),
+        "closing the old child is not a crash"
+    );
+    assert_eq!(c.get(&r.id).effort.as_deref(), Some("high"));
+}
+
+/// A CLI that never answers (one that predates `set_model`): after `control_timeout` the idle
+/// child is replaced, as with a refusal.
+#[test]
+fn test_unanswered_switch_falls_back_to_a_new_child() {
+    let c = C::build(None, None, &[("FAKE_CLAUDE_SWITCH", "silent")], |cfg| {
+        cfg.control_timeout = 0.3
+    });
+    let r = on_opus(&c);
+    c.eng
+        .send(&r.id, "again", SendArgs::default().model("haiku"))
+        .unwrap();
+    let r2 = c.wait(&r.id);
+    assert_eq!(r2.last_agent, "echo: again");
+    let argvs = c.argvs();
+    assert_eq!(argvs.len(), 2);
+    assert_eq!(arg_after(&argvs[1], "--model"), Some("haiku"));
+    assert_eq!(arg_after(&argvs[1], "--resume"), r.session.as_deref());
+}
+
+/// A refused switch mid-turn leaves the running turn on its model; the next send starts the new
+/// child.
+#[test]
+fn test_refused_switch_mid_turn_applies_from_the_next_child() {
+    let c = C::with_env(None, None, &[("FAKE_CLAUDE_SWITCH", "error")]);
+    let r = c.start("sleep:1.5");
+    assert!(until(|| c.kinds(&r.id).iter().any(|k| k == "tool"), 10.0));
+    let steer = SendArgs::default()
+        .mode(SendMode::Steer)
+        .model("haiku")
+        .effort("low");
+    c.eng.send(&r.id, "keep it short", steer).unwrap();
+    let r = c.wait(&r.id);
+    assert_eq!(c.argvs().len(), 1, "the steer joins the running child");
+    assert_eq!(
+        (r.model.as_deref(), r.effort.as_deref()),
+        (Some("haiku"), Some("low")),
+        "the record shows the new pick, not the model the old child reports"
+    );
+    c.eng.send(&r.id, "next", SendArgs::default()).unwrap();
+    let r2 = c.wait(&r.id);
+    assert_eq!(r2.last_agent, "echo: next");
+    let argvs = c.argvs();
+    assert_eq!(argvs.len(), 2);
+    assert_eq!(arg_after(&argvs[1], "--model"), Some("haiku"));
+    assert_eq!(arg_after(&argvs[1], "--effort"), Some("low"));
+    assert_eq!(arg_after(&argvs[1], "--resume"), r.session.as_deref());
+}
+
+/// A refused switch while background work runs (an ask still open after the turn): the child is
+/// not closed under the task. The turn runs on it and the change waits for the next child.
+#[test]
+fn test_refused_switch_with_background_work_keeps_the_child() {
+    let c = C::with_env(None, None, &[("FAKE_CLAUDE_SWITCH", "error")]);
+    let r = c.start("bg:0");
+    assert!(
+        until(|| c.kinds(&r.id).iter().any(|k| k == "finished"), 10.0),
+        "turn did not end"
+    );
+    let w = c.waiting(&r.id);
+    assert_eq!(w.requests.len(), 1);
+    c.eng
+        .send(&r.id, "hello", SendArgs::default().model("sonnet"))
+        .unwrap();
+    assert!(
+        until(|| c.get(&r.id).last_agent == "echo: hello", 10.0),
+        "{:?}",
+        c.kinds(&r.id)
+    );
+    assert_eq!(c.argvs().len(), 1, "the child with background work stays");
+    assert!(!c.fake_log().iter().any(|e| e["what"] == "stream_closed"));
+    assert_eq!(c.get(&r.id).model.as_deref(), Some("sonnet"));
+}
+
+#[test]
+fn test_unknown_effort_is_refused() {
+    let c = C::new(None, None);
+    let r = c.start("hello");
+    let r = c.wait(&r.id);
+    let e = c
+        .eng
+        .send(&r.id, "again", SendArgs::default().effort("turbo"))
+        .unwrap_err();
+    assert_eq!(e.code, awaito_engine::ErrorCode::BadRequest);
+    let e = c
+        .eng
+        .send(
+            &r.id,
+            "again",
+            SendArgs::default().model("--dangerously-skip-permissions"),
+        )
+        .unwrap_err();
+    assert_eq!(e.code, awaito_engine::ErrorCode::BadRequest);
+    assert_eq!(c.get(&r.id).turns, 1);
+    assert_eq!(c.argvs().len(), 1);
+}
+
+/// thr-ea1cf61f072d, 30 Nov: a turn started background subagents and ended; 900 s later idle exit
+/// closed claude's stdin while a subagent still ran, and its Bash asks failed with "Tool permission
+/// request failed: AbortError: Stream closed". A background ask after `finished` must surface as a
+/// request, keep the channel open until it is answered, and reach claude.
+#[test]
+fn test_background_ask_after_the_turn_ended_is_answered() {
+    let c = C::new(None, Some(0.3));
+    let r = c.start("bg:1.0");
+    let r = c.wait(&r.id);
+    assert_eq!(r.last_agent, "started a background worker");
+    let w = c.waiting(&r.id); // idle, then waiting: the subagent asks after the turn ended
+    assert_eq!(w.requests.len(), 1, "{:?}", c.kinds(&r.id));
+    assert!(
+        c.a.is_running(&r.id),
+        "idle exit closed stdin under a running background task"
+    );
+    let rid = w.requests[0].id.clone();
+    c.eng
+        .respond(
+            &r.id,
+            &rid,
+            &Answer::new(Decision::Accept),
+            Source::Human,
+            None,
+        )
+        .unwrap();
+    // claude got the answer, the task reported back, and claude ran its own turn
+    assert!(
+        until(|| c.get(&r.id).last_agent == "background: allow", 10.0),
+        "{:?}",
+        c.kinds(&r.id)
+    );
+    let done = c.get(&r.id);
+    assert_eq!(done.status, Status::Idle);
+    assert!(done.requests.is_empty());
+    assert!(!c.fake_log().iter().any(|e| e["what"] == "stream_closed"));
+    assert!(!c.kinds(&r.id).iter().any(|k| k == "request_stale"));
+    // with nothing left running, idle exit still closes the child
+    assert!(
+        until(|| !c.a.is_running(&r.id), 10.0),
+        "idle child did not exit"
+    );
+}
+
+/// The same thread: a subagent's ask was open when the turn's `result` came. It stayed open, so
+/// the thread waits on it instead of marking it stale.
+#[test]
+fn test_ask_open_at_the_turn_end_stays_open() {
+    let c = C::new(None, Some(0.3));
+    let r = c.start("bg:0");
+    assert!(
+        until(|| c.kinds(&r.id).iter().any(|k| k == "finished"), 10.0),
+        "turn did not end"
+    );
+    let w = c.waiting(&r.id);
+    assert_eq!(w.turns, 1);
+    assert_eq!(w.requests.len(), 1);
+    assert!(w.background_pending);
+    assert!(!c.kinds(&r.id).iter().any(|k| k == "request_stale"));
+    let fin = c
+        .events(&r.id)
+        .into_iter()
+        .find(|e| e["kind"] == "finished")
+        .unwrap();
+    assert_eq!(fin["open_requests"], serde_json::json!([w.requests[0].id]));
+    // a message to a thread that waits only on background work starts the next turn
+    let sent = c.eng.send(&r.id, "hello", SendArgs::default()).unwrap();
+    assert_eq!(sent.status, Status::Waiting); // still waiting on the subagent's ask
+    assert!(
+        until(|| c.get(&r.id).last_agent == "echo: hello", 10.0),
+        "{:?}",
+        c.kinds(&r.id)
+    );
+    let rid = w.requests[0].id.clone();
+    c.eng
+        .respond(
+            &r.id,
+            &rid,
+            &Answer::new(Decision::Accept),
+            Source::Human,
+            None,
+        )
+        .unwrap();
+    assert!(
+        until(|| c.get(&r.id).last_agent == "background: allow", 10.0),
+        "{:?}",
+        c.kinds(&r.id)
+    );
+    let done = c.get(&r.id);
+    assert_eq!((done.status, done.requests.len()), (Status::Idle, 0));
+    assert!(!done.background_pending);
+    assert!(!c.fake_log().iter().any(|e| e["what"] == "stream_closed"));
+}
+
+/// 30 Nov: a taken-over thread showed "Done" while its background subagent still read files.
+/// The turn ends with the subagent running: the record keeps `background_pending` and the
+/// subagent's tool line as its now line, until claude's own turn after the task reports back.
+#[test]
+fn test_background_work_keeps_the_thread_pending_until_its_own_turn() {
+    let c = C::new(None, None);
+    let r = c.start("bgwork:1.0:turn");
+    let r = c.wait(&r.id);
+    assert_eq!(r.last_agent, "visual QA still running");
+    assert!(
+        until(|| c.get(&r.id).activity.contains("d1280_02.png"), 10.0),
+        "{:?}",
+        c.kinds(&r.id)
+    );
+    let mid = c.get(&r.id);
+    assert_eq!(mid.status, Status::Idle);
+    assert!(mid.background_pending, "{:?}", c.kinds(&r.id));
+    assert!(c.eng.view(&r.id).unwrap().record.background_pending);
+    assert!(
+        until(|| c.get(&r.id).last_agent == "background: done", 10.0),
+        "{:?}",
+        c.kinds(&r.id)
+    );
+    assert!(until(|| !c.get(&r.id).background_pending, 10.0));
+    let done = c.get(&r.id);
+    assert_eq!(done.status, Status::Idle);
+    assert!(done.activity.is_empty(), "{:?}", done.activity);
+}
+
+/// A task that ends with no turn after it (completed quietly, failed or killed) still clears the
+/// flag, and the thread leaves "working" while claude stays warm.
+#[test]
+fn test_background_flag_clears_when_the_task_ends_without_a_turn() {
+    for end in ["quiet", "failed", "killed"] {
+        let c = C::new(None, None);
+        let r = c.start(&format!("bgwork:0.5:{end}"));
+        let r = c.wait(&r.id);
+        assert!(
+            c.get(&r.id).background_pending || c.kinds(&r.id).iter().any(|k| k == "background"),
+            "{end}: {:?}",
+            c.kinds(&r.id)
+        );
+        assert!(
+            until(|| !c.get(&r.id).background_pending, 10.0),
+            "{end}: stuck pending: {:?}",
+            c.kinds(&r.id)
+        );
+        let done = c.get(&r.id);
+        assert_eq!(done.status, Status::Idle, "{end}");
+        assert!(done.activity.is_empty(), "{end}: {:?}", done.activity);
+        assert!(c.a.is_running(&r.id), "{end}: the process should stay warm");
+        // no Done flicker: the flag went down once and never came back
+        let flips: Vec<bool> = c
+            .events(&r.id)
+            .iter()
+            .filter(|e| e["kind"] == "background")
+            .map(|e| e["background_pending"].as_bool().unwrap_or(true))
+            .collect();
+        assert_eq!(flips, vec![false], "{end}");
+    }
+}
+
+/// `record.subagents` as (name, state) pairs, oldest first.
+fn subs(r: &Record) -> Vec<(String, String)> {
+    r.subagents
+        .as_ref()
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .map(|s| {
+                    (
+                        s["name"].as_str().unwrap_or("").to_string(),
+                        s["state"].as_str().unwrap_or("").to_string(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {
+    v.iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect()
+}
+
+/// BUILD-LIST item 1 (30 Nov): a thread that splits one request into three subagents shows each
+/// one by name, running until its own end: the foreground one by its tool_result inside the turn,
+/// the background ones by `task_notification` after it. A subagent's own tool calls add none.
+#[test]
+fn test_subagents_are_tracked_from_start_to_end() {
+    let c = C::new(None, None);
+    let r = c.start("workers:0.4");
+    let r = c.wait(&r.id);
+    assert_eq!(
+        subs(&r),
+        pairs(&[
+            ("chat routing", "done"),
+            ("marketing", "running"),
+            ("season page", "running")
+        ]),
+        "{:?}",
+        c.kinds(&r.id)
+    );
+    let first = &r.subagents.as_ref().unwrap()[0];
+    assert_eq!(first["type"], "general-purpose");
+    assert_eq!(first["id"], "toolu_w1");
+    assert!(first["startedAt"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(first["endedAt"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(r.subagents.as_ref().unwrap()[1].get("endedAt").is_none());
+    assert!(r.background_pending);
+    assert!(
+        until(|| subs(&c.get(&r.id))[2].1 == "failed", 10.0),
+        "{:?}",
+        subs(&c.get(&r.id))
+    );
+    assert_eq!(
+        subs(&c.get(&r.id)),
+        pairs(&[
+            ("chat routing", "done"),
+            ("marketing", "done"),
+            ("season page", "failed")
+        ])
+    );
+    // the tool events carry the tool_use id, so the Activity feed can match them
+    let ids: Vec<String> = c
+        .events(&r.id)
+        .iter()
+        .filter(|e| e["kind"] == "tool" && e["name"] == "Agent")
+        .filter_map(|e| e["id"].as_str().map(String::from))
+        .collect();
+    assert_eq!(ids, vec!["toolu_w1", "toolu_w2"]);
+}
+
+/// claude exits while a subagent runs: the subagent is marked stopped, never left running.
+#[test]
+fn test_subagent_stops_when_claude_exits() {
+    let c = C::new(None, None);
+    let r = c.start("bgwork:0.5:die");
+    let r = c.wait(&r.id);
+    assert_eq!(subs(&r), pairs(&[("visual QA", "running")]));
+    assert!(
+        until(
+            || subs(&c.get(&r.id)) == pairs(&[("visual QA", "stopped")]),
+            10.0
+        ),
+        "{:?}",
+        subs(&c.get(&r.id))
+    );
+}
+
+/// claude dies while a background task runs: nothing is pending any more.
+#[test]
+fn test_background_flag_clears_when_claude_exits() {
+    let c = C::new(None, None);
+    let r = c.start("bgwork:0.5:die");
+    let r = c.wait(&r.id);
+    assert!(
+        until(|| !c.a.is_running(&r.id), 10.0),
+        "the fake did not exit"
+    );
+    assert!(
+        until(|| !c.get(&r.id).background_pending, 10.0),
+        "stuck pending after exit: {:?}",
+        c.kinds(&r.id)
+    );
+    assert!(c.get(&r.id).activity.is_empty());
+}
+
+/// Stop on a thread whose turn ended but whose background work runs stops the process, and the
+/// flag clears.
+#[test]
+fn test_stop_ends_background_work() {
+    let c = C::new(None, None);
+    let r = c.start("bgwork:30:quiet");
+    let r = c.wait(&r.id);
+    assert!(until(|| c.get(&r.id).background_pending, 10.0));
+    c.eng.stop(&r.id, None).unwrap();
+    assert!(
+        until(|| !c.a.is_running(&r.id), 10.0),
+        "stop left claude running"
+    );
+    assert!(
+        until(|| !c.get(&r.id).background_pending, 10.0),
+        "stuck pending after stop: {:?}",
+        c.kinds(&r.id)
+    );
+    assert!(c.kinds(&r.id).iter().any(|k| k == "stop_background"));
+}
+
+/// Safety: a record that says background work is pending while no claude process runs (a crash,
+/// an old record) reads as not pending, and the ticker writes that back.
+#[test]
+fn test_stale_background_flag_clears_with_no_process() {
+    let c = C::new(None, Some(0.1));
+    let r = c.start("hello");
+    let r = c.wait(&r.id);
+    assert!(
+        until(|| !c.a.is_running(&r.id), 10.0),
+        "idle child did not exit"
+    );
+    c.b.store
+        .update(
+            &r.id,
+            awaito_engine::Patch {
+                background_pending: Some(true),
+                activity: Some("Read: /WORK/fullres_duo2.png".into()),
+                ..awaito_engine::Patch::default()
+            },
+        )
+        .unwrap();
+    assert!(!c.eng.view(&r.id).unwrap().record.background_pending);
+    c.eng.tick(None, None);
+    let rec = c.get(&r.id);
+    assert!(!rec.background_pending);
+    assert!(rec.activity.is_empty());
+}
+
+#[test]
+fn test_expired_request_is_declined() {
+    let c = C::new(None, None);
+    let r = c.start("ask:permission x");
+    c.waiting(&r.id);
+    c.eng
+        .tick(Some(awaito_engine::time::now() + 7200.0), Some(&r.id));
+    let r = c.wait(&r.id);
+    assert_eq!((r.status, r.last_agent.as_str()), (Status::Idle, "denied"));
+    assert!(r.requests.is_empty());
+    assert!(c.kinds(&r.id).iter().any(|k| k == "request_expired"));
+    // claude got a deny that says why, and the turn went on to its own end
+    let deny = c
+        .fake_log()
+        .into_iter()
+        .find(|e| e["what"] == "got" && e["v"]["type"] == "control_response")
+        .expect("an answer reached claude");
+    let resp = &deny["v"]["response"]["response"];
+    assert_eq!(resp["behavior"], "deny");
+    assert!(resp["message"].as_str().unwrap().contains("time limit"));
+    let ends = c.kinds(&r.id).iter().filter(|k| *k == "finished").count();
+    assert_eq!(ends, 1);
+}
+
+#[test]
+fn test_accept_for_session_does_not_ask_again() {
+    let c = C::new(None, None);
+    let r = c.start("ask:bash ping -c 1 127.0.0.1");
+    let w = c.waiting(&r.id);
+    c.eng
+        .respond(
+            &r.id,
+            &w.requests[0].id,
+            &Answer::new(Decision::AcceptForSession),
+            Source::Human,
+            None,
+        )
+        .unwrap();
+    let r = c.wait(&r.id);
+    assert_eq!(r.last_agent, "allowed");
+    let got = c
+        .fake_log()
+        .into_iter()
+        .find(|e| e["what"] == "got" && e["v"]["type"] == "control_response")
+        .unwrap();
+    let perms = &got["v"]["response"]["response"]["updatedPermissions"];
+    assert_eq!(perms[0]["destination"], "session", "never localSettings");
+    assert_eq!(perms[0]["rules"][0]["ruleContent"], "ping -c 1 127.0.0.1");
+    // the same command again: no request this time
+    c.eng
+        .send(&r.id, "ask:bash ping -c 1 127.0.0.1", SendArgs::default())
+        .unwrap();
+    let r = c.wait(&r.id);
+    assert_eq!(
+        (r.status, r.last_agent.as_str()),
+        (Status::Idle, "auto-allowed")
+    );
+    let asks = c.kinds(&r.id).iter().filter(|k| *k == "request").count();
+    assert_eq!(asks, 1);
+    // Write on a supervised thread: acceptEdits would widen the mode, so only Write is allowed
+    c.eng
+        .send(&r.id, "ask:permission x", SendArgs::default())
+        .unwrap();
+    let w = c.waiting(&r.id);
+    c.eng
+        .respond(
+            &r.id,
+            &w.requests[0].id,
+            &Answer::new(Decision::AcceptForSession),
+            Source::Human,
+            None,
+        )
+        .unwrap();
+    c.wait(&r.id);
+    let got: Vec<Value> = c
+        .fake_log()
+        .into_iter()
+        .filter(|e| e["what"] == "got" && e["v"]["type"] == "control_response")
+        .collect();
+    let perms = &got[1]["v"]["response"]["response"]["updatedPermissions"];
+    assert_eq!(
+        perms[0],
+        serde_json::json!({"type": "addRules", "rules": [{"toolName": "Write"}],
+                           "behavior": "allow", "destination": "session"})
+    );
+}
+
+#[test]
+fn test_several_questions_in_one_ask() {
+    let c = C::new(None, None);
+    let r = c.start("ask:questions x");
+    let w = c.waiting(&r.id);
+    let req = &w.requests[0];
+    assert_eq!(req.kind, RequestType::Question);
+    assert_eq!(req.summary, "Which language? (+1 more)");
+    let qs = req.payload["questions"].as_array().unwrap();
+    assert_eq!(qs.len(), 2);
+    assert_eq!(qs[1]["multiSelect"], true);
+    let text = serde_json::json!({"Which language?": "Rust",
+                                  "Which features?": ["Logging", "Metrics"]})
+    .to_string();
+    c.eng
+        .respond(&r.id, &req.id, &Answer::text(&text), Source::Human, None)
+        .unwrap();
+    let r = c.wait(&r.id);
+    assert_eq!(
+        (r.status, r.last_agent.as_str()),
+        (Status::Idle, "answer: Rust / Logging, Metrics")
+    );
+}
+
+/// Run one turn on the adapter itself (the engine has no fork call yet) and return its events.
+fn direct_turn(a: &ClaudeAdapter, spec: awaito_engine::RunSpec) -> Vec<Value> {
+    let (tx, rx) = std::sync::mpsc::channel::<Value>();
+    let tx = std::sync::Mutex::new(tx);
+    let emit: awaito_engine::Emit = Arc::new(move |v| {
+        let _ = tx.lock().unwrap().send(v);
+    });
+    a.send(spec, emit).unwrap();
+    let mut evs = vec![];
+    while let Ok(v) = rx.recv_timeout(std::time::Duration::from_secs(180)) {
+        let end = v["kind"] == "finished" || v["kind"] == "error";
+        evs.push(v);
+        if end {
+            break;
+        }
+    }
+    evs
+}
+
+fn fork_spec(
+    proj: &str,
+    session: &str,
+    prompt: &str,
+    model: Option<&str>,
+) -> awaito_engine::RunSpec {
+    awaito_engine::RunSpec {
+        thread_id: "thr-fork".into(),
+        project_path: proj.into(),
+        prompt: prompt.into(),
+        session: Some(session.into()),
+        model: model.map(String::from),
+        effort: None,
+        options: Default::default(),
+        access: awaito_engine::Access::Supervised,
+        parent_thread_id: None,
+    }
+}
+
+#[test]
+fn test_fork_branches_from_the_tip() {
+    let c = C::with_env(None, None, &[("FAKE_CLAUDE_SESSIONS", "1")]);
+    assert_eq!(c.a.capabilities()["fork"], "tip");
+    let r = c.start("remember PELICAN");
+    let r = c.wait(&r.id);
+    let sid = r.session.clone().unwrap();
+    let f = c.a.forker().unwrap();
+    assert!(f.fork(&r.id, &sid, Some("msg-1")).is_err(), "tip only");
+    assert!(f.fork(&r.id, "no-such-session", None).is_err());
+    let new = f.fork(&r.id, &sid, None).unwrap();
+    assert_ne!(new, sid);
+    let evs = direct_turn(&c.a, fork_spec(&c.b.proj, &new, "recall", None));
+    let fin = evs.last().unwrap();
+    assert_eq!(fin["kind"], "finished");
+    assert_eq!(fin["text"], "recall: remember PELICAN");
+    let init = evs.iter().find(|e| e["kind"] == "session").unwrap();
+    assert_eq!(init["session"], new.as_str());
+    let argv = c.argvs().last().cloned().unwrap();
+    assert_eq!(arg_after(&argv, "--resume"), Some(sid.as_str()));
+    assert_eq!(arg_after(&argv, "--session-id"), Some(new.as_str()));
+    assert!(argv.iter().any(|a| a == "--fork-session"));
+    // the parent goes on alone: the fork's turn is not in it
+    c.eng.send(&r.id, "recall", SendArgs::default()).unwrap();
+    assert_eq!(c.wait(&r.id).last_agent, "recall: remember PELICAN");
+    c.a.shutdown();
+}
+
+#[test]
+fn test_stop_ends_the_process() {
+    let c = C::new(None, None);
+    let r = c.start("sleep:30 x");
+    assert!(until(|| c.kinds(&r.id).iter().any(|k| k == "tool"), 10.0));
+    c.eng.stop(&r.id, None).unwrap();
+    let r = c.wait(&r.id);
+    assert_eq!(r.status, Status::Stopped);
+    assert!(until(|| !c.a.is_running(&r.id), 5.0));
+}
+
+#[test]
+fn test_wider_permission_mode_is_refused() {
+    let c = C::new(None, None);
+    let args =
+        StartArgs::default().options(serde_json::json!({"permission_mode": "bypassPermissions"}));
+    assert!(c.eng.start("claude", &c.b.proj, "hello", args).is_err());
+}
+
+/// The real `claude` CLI with Haiku: one text turn, then one approved Write. Costs a few cents.
+#[test]
+#[ignore]
+fn test_live_claude() {
+    if std::env::var("AWAITO_LIVE_CLAUDE").as_deref() != Ok("1") {
+        eprintln!("set AWAITO_LIVE_CLAUDE=1 to run");
+        return;
+    }
+    let b = Base::new();
+    let a = Arc::new(ClaudeAdapter::new(ClaudeConfig::default()));
+    let dyn_a: Arc<dyn Adapter> = a.clone();
+    let eng = Engine::new(b.store.clone(), vec![dyn_a]).unwrap();
+    let r = eng
+        .start(
+            "claude",
+            &b.proj,
+            "Reply with exactly PONG.",
+            StartArgs::default().model("haiku"),
+        )
+        .unwrap();
+    assert!(eng.wait(&r.id, 180.0), "first turn did not end");
+    let r = b.store.get(&r.id).unwrap().unwrap();
+    eprintln!(
+        "live turn 1: {:?} {:?} cost {} version {}",
+        r.status, r.last_agent, r.cost_usd, r.agent_version
+    );
+    assert_eq!(r.status, Status::Idle, "error: {}", r.error);
+    assert!(r.last_agent.contains("PONG"));
+    eng.send(
+        &r.id,
+        "Use the Write tool to create the file allow.txt containing the word ok. Then reply DONE.",
+        SendArgs::default(),
+    )
+    .unwrap();
+    assert!(until(
+        || b.store.get(&r.id).unwrap().unwrap().status == Status::Waiting,
+        120.0
+    ));
+    let req = b.store.get(&r.id).unwrap().unwrap().requests[0].clone();
+    eprintln!("live request: {:?} {}", req.kind, req.summary);
+    eng.respond(
+        &r.id,
+        &req.id,
+        &Answer::new(Decision::Accept),
+        Source::Human,
+        None,
+    )
+    .unwrap();
+    assert!(eng.wait(&r.id, 180.0), "second turn did not end");
+    let r = b.store.get(&r.id).unwrap().unwrap();
+    eprintln!(
+        "live turn 2: {:?} {:?} cost {}",
+        r.status, r.last_agent, r.cost_usd
+    );
+    assert_eq!((r.status, r.turns), (Status::Idle, 2));
+    assert!(b.proj_dir.path().join("allow.txt").exists());
+    eng.shutdown();
+    a.shutdown();
+}
+
+// --- live tests: the real `claude` CLI with Haiku (AWAITO_LIVE_CLAUDE=1, run with --ignored) -----
+
+fn live_on() -> bool {
+    let on = std::env::var("AWAITO_LIVE_CLAUDE").as_deref() == Ok("1");
+    if !on {
+        eprintln!("set AWAITO_LIVE_CLAUDE=1 to run");
+    }
+    on
+}
+
+/// A live engine. `skew` (seconds) is added to the engine's clock, so a test can move time past a
+/// request's expiry without waiting an hour.
+fn live_engine(skew: Arc<std::sync::atomic::AtomicU64>) -> (Base, Arc<ClaudeAdapter>, Engine) {
+    let b = Base::new();
+    let a = Arc::new(ClaudeAdapter::new(ClaudeConfig::default()));
+    let dyn_a: Arc<dyn Adapter> = a.clone();
+    let clock: awaito_engine::Clock = Arc::new(move || {
+        awaito_engine::time::now() + skew.load(std::sync::atomic::Ordering::SeqCst) as f64
+    });
+    let config = EngineConfig {
+        clock: Some(clock),
+        ..EngineConfig::default()
+    };
+    let eng = Engine::with_config(b.store.clone(), vec![dyn_a], config).unwrap();
+    (b, a, eng)
+}
+
+fn live_start(b: &Base, eng: &Engine, prompt: &str) -> Record {
+    eng.start(
+        "claude",
+        &b.proj,
+        prompt,
+        StartArgs::default().model("haiku"),
+    )
+    .unwrap()
+}
+
+fn live_get(b: &Base, tid: &str) -> Record {
+    b.store.get(tid).unwrap().unwrap()
+}
+
+fn live_waiting(b: &Base, tid: &str) -> Record {
+    assert!(
+        until(|| live_get(b, tid).status == Status::Waiting, 120.0),
+        "no request: {:?}",
+        live_get(b, tid).status
+    );
+    live_get(b, tid)
+}
+
+fn live_end(b: &Base, eng: &Engine, tid: &str) -> Record {
+    assert!(eng.wait(tid, 180.0), "turn did not end");
+    live_get(b, tid)
+}
+
+fn count(b: &Base, tid: &str, kind: &str) -> usize {
+    b.store
+        .events(tid, None, None)
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == kind)
+        .count()
+}
+
+/// Task: an ask left open past its expiry is declined to claude, and the turn ends on its own.
+#[test]
+#[ignore]
+fn test_live_request_expiry() {
+    if !live_on() {
+        return;
+    }
+    let skew = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (b, a, eng) = live_engine(skew.clone());
+    let r = live_start(
+        &b,
+        &eng,
+        "Use the Write tool to create the file exp.txt containing the word x. If it is refused, reply EXPIRED and stop.",
+    );
+    let w = live_waiting(&b, &r.id);
+    std::thread::sleep(std::time::Duration::from_secs(5)); // the ask really sits open in claude
+    assert!(eng.tick(None, None).expired.is_empty(), "not expired yet");
+    skew.store(
+        awaito_engine::engine::REQUEST_TIMEOUT as u64 + 1,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    let t = eng.tick(None, None);
+    assert_eq!(t.expired, vec![w.requests[0].id.clone()]);
+    let r = live_end(&b, &eng, &r.id);
+    eprintln!(
+        "live expiry: {:?} {:?} cost {}",
+        r.status, r.last_agent, r.cost_usd
+    );
+    assert_eq!(r.status, Status::Idle, "error: {}", r.error);
+    assert!(r.requests.is_empty());
+    assert_eq!(count(&b, &r.id, "request_expired"), 1);
+    assert_eq!(count(&b, &r.id, "finished"), 1);
+    assert!(!b.proj_dir.path().join("exp.txt").exists());
+    eng.shutdown();
+    a.shutdown();
+}
+
+/// Task: accept for session; the same command in the next turn does not ask again.
+#[test]
+#[ignore]
+fn test_live_accept_for_session() {
+    if !live_on() {
+        return;
+    }
+    let (b, a, eng) = live_engine(Arc::new(std::sync::atomic::AtomicU64::new(0)));
+    let prompt = "Use the Bash tool to run exactly: ping -c 1 127.0.0.1 . Then reply DONE.";
+    let r = live_start(&b, &eng, prompt);
+    let w = live_waiting(&b, &r.id);
+    eprintln!(
+        "live request: {:?} {}",
+        w.requests[0].kind, w.requests[0].summary
+    );
+    eng.respond(
+        &r.id,
+        &w.requests[0].id,
+        &Answer::new(Decision::AcceptForSession),
+        Source::Human,
+        None,
+    )
+    .unwrap();
+    let r = live_end(&b, &eng, &r.id);
+    assert_eq!(r.status, Status::Idle, "error: {}", r.error);
+    eng.send(&r.id, prompt, SendArgs::default()).unwrap();
+    let asked = until(|| live_get(&b, &r.id).status == Status::Waiting, 60.0);
+    if asked {
+        let w = live_get(&b, &r.id);
+        let _ = eng.respond(
+            &r.id,
+            &w.requests[0].id,
+            &Answer::new(Decision::Decline),
+            Source::Human,
+            None,
+        );
+    }
+    let r = live_end(&b, &eng, &r.id);
+    eprintln!(
+        "live session allow: asked again {asked}, {:?} {:?} cost {}",
+        r.status, r.last_agent, r.cost_usd
+    );
+    assert!(!asked, "the second identical call asked again");
+    assert_eq!((r.status, r.turns), (Status::Idle, 2));
+    assert_eq!(count(&b, &r.id, "request"), 1);
+    assert!(
+        !b.proj_dir
+            .path()
+            .join(".claude/settings.local.json")
+            .exists(),
+        "a session rule must not be written to the project"
+    );
+    eng.shutdown();
+    a.shutdown();
+}
+
+/// Task: two questions in one AskUserQuestion, the second multi-select.
+#[test]
+#[ignore]
+fn test_live_several_questions() {
+    if !live_on() {
+        return;
+    }
+    let (b, a, eng) = live_engine(Arc::new(std::sync::atomic::AtomicU64::new(0)));
+    let r = live_start(
+        &b,
+        &eng,
+        "Call the AskUserQuestion tool exactly once with TWO questions in the same call: first \
+         'Which language?' with options Rust and Go (single select); second 'Which features?' with \
+         options Logging, Metrics, Tracing and multiSelect true. Then reply with exactly: \
+         LANG=<answer1> FEAT=<answer2>",
+    );
+    let w = live_waiting(&b, &r.id);
+    let req = &w.requests[0];
+    assert_eq!(req.kind, RequestType::Question);
+    let mut answers = serde_json::Map::new();
+    let mut want = vec![];
+    for q in req.payload["questions"].as_array().unwrap() {
+        let labels: Vec<&str> = q["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|o| o["label"].as_str())
+            .collect();
+        let text = q["question"].as_str().unwrap().to_string();
+        if q["multiSelect"] == true {
+            answers.insert(text, serde_json::json!(labels[..2]));
+            want.push(labels[..2].join(", "));
+        } else {
+            answers.insert(text, serde_json::json!(labels[0]));
+            want.push(labels[0].to_string());
+        }
+    }
+    assert_eq!(answers.len(), 2, "claude asked {} questions", answers.len());
+    let text = Value::Object(answers).to_string();
+    eng.respond(&r.id, &req.id, &Answer::text(&text), Source::Human, None)
+        .unwrap();
+    let r = live_end(&b, &eng, &r.id);
+    eprintln!(
+        "live questions: {:?} {:?} cost {}",
+        r.status, r.last_agent, r.cost_usd
+    );
+    assert_eq!(r.status, Status::Idle, "error: {}", r.error);
+    for w in &want {
+        assert!(
+            r.last_agent.contains(w.as_str()),
+            "{w:?} not in {:?}",
+            r.last_agent
+        );
+    }
+    eng.shutdown();
+    a.shutdown();
+}
+
+/// Task: fork after turn 1; the fork remembers turn 1 under a new session id.
+#[test]
+#[ignore]
+fn test_live_fork() {
+    if !live_on() {
+        return;
+    }
+    let (b, a, eng) = live_engine(Arc::new(std::sync::atomic::AtomicU64::new(0)));
+    let r = live_start(
+        &b,
+        &eng,
+        "Remember the secret word PELICAN. Reply with exactly OK.",
+    );
+    let r = live_end(&b, &eng, &r.id);
+    assert_eq!(r.status, Status::Idle, "error: {}", r.error);
+    let sid = r.session.clone().unwrap();
+    let new = a.forker().unwrap().fork(&r.id, &sid, None).unwrap();
+    let evs = direct_turn(
+        &a,
+        fork_spec(
+            &b.proj,
+            &new,
+            "What secret word did I ask you to remember? Reply with just the word.",
+            Some("haiku"),
+        ),
+    );
+    let fin = evs.last().unwrap();
+    let init = evs.iter().find(|e| e["kind"] == "session").unwrap();
+    eprintln!(
+        "live fork: parent {sid} fork {} text {} cost {} + {}",
+        init["session"], fin["text"], r.cost_usd, fin["costUsd"]
+    );
+    assert_eq!(fin["kind"], "finished");
+    assert!(fin["text"].as_str().unwrap_or("").contains("PELICAN"));
+    assert_eq!(init["session"], new.as_str());
+    assert_ne!(init["session"], sid.as_str());
+    eng.shutdown();
+    a.shutdown();
+}
+
+#[test]
+fn test_ask_tool_rides_along_without_strict_mcp_config() {
+    // M1 step 5: the awaito MCP server goes in next to the user's own servers, bound to this thread
+    let b = Base::new();
+    let log = b.root.path().join("fake-claude.log");
+    let ask = AskTool {
+        python: "/usr/bin/python3".into(),
+        server: "/repo/core/mcp_server.py".into(),
+        home: b.root.path().to_path_buf(),
+    };
+    let cfg = ClaudeConfig {
+        bin: env!("CARGO_BIN_EXE_fake_claude").into(),
+        env: vec![
+            ("CLAUDE_CONFIG_DIR".into(), b.root_str()),
+            ("FAKE_CLAUDE_LOG".into(), log.to_string_lossy().into_owned()),
+            (
+                "FAKE_CLAUDE_FIXTURE".into(),
+                format!("{FIXTURES}/handshake.jsonl"),
+            ),
+        ],
+        stop_grace: 1.0,
+        ask: Some(ask.clone()),
+        ..ClaudeConfig::default()
+    };
+    let a: Arc<dyn Adapter> = Arc::new(ClaudeAdapter::new(cfg));
+    let eng = Engine::new(b.store.clone(), vec![a]).unwrap();
+    let r = eng
+        .start(
+            "claude",
+            &b.proj,
+            "Reply with exactly PONG.",
+            StartArgs::default(),
+        )
+        .unwrap();
+    assert!(eng.wait(&r.id, 30.0));
+    let argv: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|e| e["what"] == "argv")
+        .and_then(|e| serde_json::from_value(e["v"].clone()).ok())
+        .expect("argv logged");
+    assert!(
+        !argv.iter().any(|a| a.starts_with("--strict-mcp-config")),
+        "{argv:?}"
+    );
+    let conf = argv
+        .iter()
+        .find_map(|a| a.strip_prefix("--mcp-config="))
+        .expect("--mcp-config passed");
+    let conf: Value = serde_json::from_str(conf).unwrap();
+    let srv = &conf["mcpServers"]["awaito-engine"];
+    assert_eq!(srv["command"], "/usr/bin/python3");
+    assert_eq!(
+        srv["args"],
+        serde_json::json!(["-I", "/repo/core/mcp_server.py"])
+    );
+    assert_eq!(srv["env"]["AWAITO_THREAD_ID"], r.id.as_str());
+    assert_eq!(srv["env"]["AWAITO_HOME"], b.root_str().as_str());
+    assert_eq!(conf, ask.mcp_config(&r.id));
+    assert!(
+        argv.iter()
+            .any(|a| a == "--allowedTools=mcp__awaito-engine")
+    );
+    assert!(
+        argv.iter()
+            .any(|a| a.starts_with("--append-system-prompt=") && a.contains("awaito_ask"))
+    );
+    // one appended prompt carries both the ask rule and the turn report block
+    let appended: Vec<&String> = argv
+        .iter()
+        .filter(|a| a.starts_with("--append-system-prompt="))
+        .collect();
+    assert_eq!(appended.len(), 1);
+    assert_eq!(
+        appended[0].as_str(),
+        format!(
+            "--append-system-prompt={}",
+            awaito_engine::appended_prompt()
+        )
+    );
+    assert!(appended[0].contains("awaito-report"));
+    assert!(appended[0].ends_with(awaito_engine::REPORT_PROMPT));
+    // the turn itself still ran from the fixture
+    assert_eq!(b.store.get(&r.id).unwrap().unwrap().last_agent, "PONG");
+}
+
+#[test]
+fn test_no_ask_tool_by_default() {
+    let c = C::new(Some("handshake"), None);
+    let r = c.start("Reply with exactly PONG.");
+    c.wait(&r.id);
+    let argv = &c.argvs()[0];
+    assert!(
+        !argv.iter().any(|a| a.starts_with("--mcp-config")),
+        "{argv:?}"
+    );
+}
+
+/// Rule 6: a Claude session that T3 Code runs (`"entrypoint": "t3-code"` on its lines) belongs to
+/// T3, so it never becomes an outside thread with Take over. A plain terminal session does.
+#[test]
+fn test_sessions_run_by_t3_code_are_not_outside_threads() {
+    let c = C::new(None, None);
+    let dir = c.b.root.path().join("projects").join(slug(&c.b.proj));
+    std::fs::create_dir_all(&dir).unwrap();
+    let real = awaito_engine::store::realpath(&c.b.proj);
+    for (id, entry) in [("cli-session", "cli"), ("t3-session", "t3-code")] {
+        let lines = [
+            serde_json::json!({"type": "user", "cwd": real, "entrypoint": entry,
+                "timestamp": "2026-11-16T10:00:00Z", "message": {"role": "user", "content": "hi"}}),
+            serde_json::json!({"type": "assistant", "cwd": real, "entrypoint": entry,
+                "timestamp": "2026-11-16T10:00:05Z",
+                "message": {"content": [{"type": "text", "text": "hello"}]}}),
+        ];
+        let body: Vec<String> = lines.iter().map(Value::to_string).collect();
+        std::fs::write(dir.join(format!("{id}.jsonl")), body.join("\n")).unwrap();
+    }
+    c.eng.sync(None, None).unwrap();
+    let outside: Vec<Record> =
+        c.b.store
+            .list(&awaito_engine::Filter::default())
+            .into_iter()
+            .filter(|r| r.read_only)
+            .collect();
+    let sessions: Vec<Option<String>> = outside.iter().map(|r| r.session.clone()).collect();
+    assert_eq!(sessions, vec![Some("cli-session".to_string())]);
+}
+
+/// Rule 6 cleanup: outside rows synced before the `t3-code` check stay in the store. The one-time
+/// pass hides (never deletes) each one T3 Code runs that nobody took over, keeps its updatedAt and
+/// its log, leaves terminal sessions and taken-over threads alone, and a second run changes nothing.
+#[test]
+fn test_hide_run_elsewhere_hides_old_t3_rows_once() {
+    let c = C::new(None, None);
+    let dir = c.b.root.path().join("projects").join(slug(&c.b.proj));
+    std::fs::create_dir_all(&dir).unwrap();
+    let real = awaito_engine::store::realpath(&c.b.proj);
+    let mut ids = std::collections::HashMap::new();
+    for (id, entry) in [
+        ("cli-old", "cli"),
+        ("t3-old", "t3-code"),
+        ("t3-taken", "t3-code"),
+    ] {
+        let line = serde_json::json!({"type": "user", "cwd": real, "entrypoint": entry,
+            "timestamp": "2026-11-10T10:00:00Z", "message": {"role": "user", "content": "hi"}});
+        std::fs::write(dir.join(format!("{id}.jsonl")), line.to_string()).unwrap();
+        // what a sync before rule 6 wrote
+        let info = awaito_engine::SessionInfo {
+            session: id.into(),
+            project_path: real.clone(),
+            title: Some(format!("old {id}")),
+            updated_at: Some("2026-11-10T10:00:00Z".into()),
+            status_source: Some("files".into()),
+            ..Default::default()
+        };
+        let (rec, created) = c.b.store.upsert_outside("claude", &info).unwrap();
+        assert!(created && rec.read_only);
+        c.b.store
+            .append(&rec.id, serde_json::json!({"kind": "text", "text": "kept"}))
+            .unwrap();
+        ids.insert(id, rec.id);
+    }
+    c.eng.take_over(&ids["t3-taken"], false, None).unwrap();
+    let before = c.b.store.get(&ids["t3-old"]).unwrap().unwrap();
+
+    let (hidden, skipped) = c.eng.hide_run_elsewhere();
+    assert_eq!(skipped, 0);
+    assert_eq!(hidden, vec![ids["t3-old"].clone()]);
+    let after =
+        c.b.store
+            .get(&ids["t3-old"])
+            .unwrap()
+            .expect("hidden, not deleted");
+    let h = after.hidden.clone().expect("hidden is set");
+    assert_eq!(h["why"], "t3-code");
+    assert!(h["at"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(after.updated_at, before.updated_at);
+    assert_eq!(after.title, before.title);
+    let evs = c.eng.events(&ids["t3-old"], None, None).unwrap();
+    assert!(evs.iter().any(|e| e["text"] == "kept"), "the log stays");
+    assert!(
+        c.b.store
+            .get(&ids["cli-old"])
+            .unwrap()
+            .unwrap()
+            .hidden
+            .is_none()
+    );
+    assert!(
+        c.b.store
+            .get(&ids["t3-taken"])
+            .unwrap()
+            .unwrap()
+            .hidden
+            .is_none()
+    );
+
+    assert!(
+        c.eng.hide_run_elsewhere() == (vec![], 0),
+        "a second run changes nothing"
+    );
+    assert_eq!(c.b.store.get(&ids["t3-old"]).unwrap().unwrap(), after);
+    // a later sync never brings it back: the T3 session is not listed
+    c.eng.sync(None, None).unwrap();
+    assert_eq!(c.b.store.get(&ids["t3-old"]).unwrap().unwrap(), after);
+
+    // an outside record of an agent this engine has no adapter for is skipped on an error and counted,
+    // so the daemon writes no marker and tries again on its next start
+    let info = awaito_engine::SessionInfo {
+        session: "codex-old".into(),
+        project_path: real.clone(),
+        ..Default::default()
+    };
+    c.b.store.upsert_outside("codex", &info).unwrap();
+    assert_eq!(c.eng.hide_run_elsewhere(), (vec![], 1));
+}
+
+/// The structural floor (docs/PORTABILITY.md item 3). Whether a terminal session waits on a person
+/// comes from what its process reports in `<config>/sessions/<pid>.json`, never from its words: a
+/// permission prompt and a question dialog each show as one request that is answered in Claude Code.
+#[test]
+fn test_outside_session_waits_when_its_process_says_so() {
+    use serde_json::json;
+    let c = C::new(None, None);
+    let root = c.b.root.path();
+    let dir = root.join("projects").join(slug(&c.b.proj));
+    let live = root.join("sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&live).unwrap();
+    let real = awaito_engine::store::realpath(&c.b.proj);
+    let user = json!({"type": "user", "cwd": real, "entrypoint": "cli",
+        "timestamp": "2026-11-18T10:00:00Z", "message": {"role": "user", "content": "run the tests"}});
+    let call = json!({"type": "assistant", "cwd": real, "entrypoint": "cli",
+        "timestamp": "2026-11-18T10:00:05Z",
+        "message": {"id": "m1", "content": [
+            {"type": "text", "text": "Running them."},
+            {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "python3 test_calc.py"}}]}});
+    let result = json!({"type": "user", "cwd": real, "entrypoint": "cli",
+        "timestamp": "2026-11-18T10:00:09Z",
+        "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}});
+    let write = |name: &str, lines: &[&Value]| {
+        let body: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+        std::fs::write(dir.join(format!("{name}.jsonl")), body.join("\n")).unwrap();
+    };
+    write("term", &[&user, &call]);
+    write("gone", &[&user, &call]);
+    // "term" runs in this test's own process; the process of "gone" has exited
+    let me = std::process::id();
+    let mut child = std::process::Command::new("true").spawn().unwrap();
+    let dead = child.id();
+    child.wait().unwrap();
+    let state = |pid: u32, session: &str, status: &str, waiting_for: Option<&str>, at: i64| {
+        let mut v = json!({"pid": pid, "sessionId": session, "cwd": real, "kind": "interactive",
+            "entrypoint": "cli", "status": status, "statusUpdatedAt": at});
+        if let Some(w) = waiting_for {
+            v["waitingFor"] = json!(w);
+        }
+        std::fs::write(live.join(format!("{pid}.json")), v.to_string()).unwrap();
+    };
+    state(dead, "gone", "waiting", Some("input needed"), 50);
+    std::fs::write(live.join(format!("{me}.abc123.key")), "not json").unwrap();
+    let find = |session: &str| -> Record {
+        c.eng.sync(None, None).unwrap();
+        c.b.store.find_session("claude", session).unwrap()
+    };
+
+    // a permission prompt: the request names the tool call that has no result yet
+    state(me, "term", "waiting", Some("permission prompt"), 100);
+    let r = find("term");
+    assert_eq!(
+        (r.status, r.read_only, r.requests.len()),
+        (Status::Waiting, true, 1)
+    );
+    let req = &r.requests[0];
+    assert_eq!(
+        (
+            req.id.as_str(),
+            req.kind,
+            req.response_capability,
+            req.summary.as_str()
+        ),
+        (
+            "claude-wait-100",
+            RequestType::Permission,
+            awaito_engine::ResponseCapability::NotResumable,
+            "Permission needed in Claude Code: Bash: python3 test_calc.py"
+        )
+    );
+    assert_eq!(req.expires_at, "");
+    assert_eq!(r.owner, Some(json!({"pid": me})));
+    // it is answered in Claude Code, never from Awaito
+    let err = c
+        .eng
+        .respond(
+            &r.id,
+            &req.id,
+            &Answer::new(Decision::Accept),
+            Source::Human,
+            None,
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("where the agent runs"), "{err}");
+    // the same wait seen again is the same request
+    let again = find("term");
+    assert_eq!(again.requests, r.requests);
+
+    // a session whose process is gone does not wait, whatever its stale file says
+    let gone = find("gone");
+    assert_eq!(
+        (gone.status, gone.requests.len(), gone.owner.clone()),
+        (Status::Idle, 0, None)
+    );
+
+    // answered: the tool ran, the agent works on
+    write("term", &[&user, &call, &result]);
+    state(me, "term", "busy", None, 200);
+    let r = find("term");
+    assert_eq!((r.status, r.requests.len()), (Status::Running, 0));
+
+    // the turn ended
+    state(me, "term", "idle", None, 300);
+    assert_eq!(find("term").status, Status::Idle);
+
+    // a question dialog: its text is not on disk, so the request says where to answer
+    state(me, "term", "waiting", Some("input needed"), 400);
+    let r = find("term");
+    assert_eq!((r.status, r.requests.len()), (Status::Waiting, 1));
+    assert_eq!(
+        (
+            r.requests[0].id.as_str(),
+            r.requests[0].kind,
+            r.requests[0].summary.as_str()
+        ),
+        (
+            "claude-wait-400",
+            RequestType::Question,
+            "Waiting for your answer in Claude Code"
+        )
+    );
+
+    // the terminal is closed while it waits: no request is left behind
+    std::fs::remove_file(live.join(format!("{me}.json"))).unwrap();
+    let r = find("term");
+    assert_eq!(
+        (r.status, r.requests.len(), r.owner.clone()),
+        (Status::Idle, 0, None)
+    );
+}
+
+/// The live scan (`sync_live`) is what the app calls every few seconds: only sessions a person has
+/// open now, read from `sessions/<pid>.json`, never a walk over every project folder.
+#[test]
+fn test_live_sync_lists_only_sessions_a_person_has_open() {
+    use serde_json::json;
+    let c = C::new(None, None);
+    let root = c.b.root.path();
+    let dir = root.join("projects").join(slug(&c.b.proj));
+    let far = root.join("projects").join("-some-other-folder");
+    let live = root.join("sessions");
+    for d in [&dir, &far, &live] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let real = awaito_engine::store::realpath(&c.b.proj);
+    let line = |kind: &str, entry: &str, at: &str, text: &str| {
+        json!({"type": kind, "cwd": real, "entrypoint": entry, "timestamp": at,
+            "message": {"role": kind, "id": at, "content": [{"type": "text", "text": text}]}})
+        .to_string()
+    };
+    let write =
+        |folder: &std::path::Path, name: &str, entry: &str, lines: &[(&str, &str, &str)]| {
+            let body: Vec<String> = lines
+                .iter()
+                .map(|(k, at, text)| line(k, entry, at, text))
+                .collect();
+            std::fs::write(folder.join(format!("{name}.jsonl")), body.join("\n")).unwrap();
+        };
+    let turn = [
+        ("user", "2026-11-14T10:00:00Z", "run the tests"),
+        ("assistant", "2026-11-14T10:00:05Z", "Running them."),
+    ];
+    write(&dir, "term", "cli", &turn); // open in a terminal
+    write(&dir, "old", "cli", &turn); // ended days ago: no process
+    write(&dir, "auto", "sdk-cli", &turn); // a headless run
+    write(&dir, "t3s", "t3-code", &turn); // T3 Code runs it
+    write(&far, "moved", "cli", &turn); // its file sits in another project's folder
+    let state =
+        |pid: u32, session: &str, kind: &str, entry: &str, status: &str, cwd: &str, at: i64| {
+            let mut v = json!({"pid": pid, "sessionId": session, "cwd": cwd, "kind": kind,
+            "entrypoint": entry, "status": status, "statusUpdatedAt": at});
+            if status == "waiting" {
+                v["waitingFor"] = json!("input needed");
+            }
+            std::fs::write(live.join(format!("{pid}.json")), v.to_string()).unwrap();
+        };
+    let me = std::process::id();
+    let mut other = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let pid2 = other.id();
+    let added = |n: usize, updated: usize| {
+        let got = c.eng.sync_live(None).unwrap();
+        assert_eq!(
+            got.get("claude").map(|k| (k.added, k.updated)),
+            Some((n, updated))
+        );
+    };
+    let find = |session: &str| c.b.store.find_session("claude", session);
+
+    // one session is open; a headless run is not something a person sits in front of
+    state(me, "term", "interactive", "cli", "waiting", &real, 100);
+    state(pid2, "auto", "sdk", "sdk-cli", "busy", &real, 100);
+    added(1, 0);
+    let r = find("term").unwrap();
+    assert_eq!(
+        (r.status, r.read_only, r.requests.len()),
+        (Status::Waiting, true, 1)
+    );
+    assert!(
+        find("old").is_none(),
+        "a session with no process is not listed"
+    );
+    assert!(find("auto").is_none(), "a headless run is not listed");
+
+    // a session T3 Code runs belongs to T3
+    state(pid2, "t3s", "interactive", "t3-code", "busy", &real, 110);
+    added(0, 0);
+    assert!(find("t3s").is_none());
+
+    // the process moved to another folder: the file is found by its name
+    state(
+        pid2,
+        "moved",
+        "interactive",
+        "cli",
+        "busy",
+        "/nowhere/else",
+        120,
+    );
+    added(1, 0);
+    assert_eq!(find("moved").unwrap().status, Status::Running);
+
+    // the status changes while the file does not: the cached read still takes the new status
+    state(me, "term", "interactive", "cli", "busy", &real, 200);
+    added(0, 1);
+    assert_eq!(
+        find("term").map(|r| (r.status, r.requests.len())),
+        Some((Status::Running, 0))
+    );
+    // new words in the file are read again (dated after the store's own stamp for the status change)
+    let mut more = turn.to_vec();
+    more.push(("assistant", "2099-01-01T00:00:00Z", "All 4 tests pass."));
+    write(&dir, "term", "cli", &more);
+    state(me, "term", "interactive", "cli", "idle", &real, 300);
+    added(0, 1);
+    let r = find("term").unwrap();
+    assert_eq!(
+        (r.status, r.last_agent.as_str()),
+        (Status::Idle, "All 4 tests pass.")
+    );
+    added(0, 0); // nothing changed, nothing counted
+
+    // the terminal closes while it waits: the next scan clears the request, though nothing lists it
+    state(me, "term", "interactive", "cli", "waiting", &real, 400);
+    added(0, 1);
+    assert_eq!(find("term").unwrap().requests.len(), 1);
+    std::fs::remove_file(live.join(format!("{me}.json"))).unwrap();
+    added(0, 1);
+    let r = find("term").unwrap();
+    assert_eq!(
+        (r.status, r.requests.len(), r.owner.clone()),
+        (Status::Idle, 0, None)
+    );
+
+    // the same, with the session file deleted as well
+    state(me, "term", "interactive", "cli", "waiting", &real, 500);
+    added(0, 1);
+    std::fs::remove_file(live.join(format!("{me}.json"))).unwrap();
+    std::fs::remove_file(dir.join("term.jsonl")).unwrap();
+    added(0, 1);
+    let r = find("term").unwrap();
+    assert_eq!((r.status, r.requests.len()), (Status::Idle, 0));
+    assert_eq!(r.last_agent, "All 4 tests pass."); // what was read before stays
+
+    other.kill().ok();
+    other.wait().ok();
+}

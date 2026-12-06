@@ -1,0 +1,42 @@
+{
+  "id": "thr-6d7eb7a4ce1b",
+  "agent": "fake",
+  "origin": "outside",
+  "project": {
+    "path": "/private/tmp/awaito-fixture-project",
+    "title": "awaito-fixture-project"
+  },
+  "title": "outside one",
+  "status": "idle",
+  "session": "ext-fixture",
+  "model": null,
+  "effort": null,
+  "readOnly": true,
+  "lastUser": "hello",
+  "lastAgent": "",
+  "activity": "",
+  "error": "",
+  "costUsd": 0.0,
+  "turns": 0,
+  "limit": null,
+  "createdAt": "2026-11-14T12:06:30Z",
+  "updatedAt": "2026-11-14T12:06:30Z",
+  "statusSource": "files",
+  "requests": [],
+  "requestTimeout": 3600,
+  "access": "supervised",
+  "parentThreadId": null,
+  "answerPolicy": "human",
+  "autoResume": false,
+  "resumeAt": null,
+  "resumeTries": 0,
+  "receipts": {},
+  "capabilities": null,
+  "agentVersion": "",
+  "sessionFile": "",
+  "owner": {
+    "lease_until": "2000-01-01T00:00:00Z"
+  },
+  "usage": null,
+  "backgroundPending": false
+}

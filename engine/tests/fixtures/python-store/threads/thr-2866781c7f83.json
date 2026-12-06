@@ -1,0 +1,77 @@
+{
+  "id": "thr-2866781c7f83",
+  "agent": "fake",
+  "origin": "awaito",
+  "project": {
+    "path": "/private/tmp/awaito-fixture-project",
+    "title": "awaito-fixture-project"
+  },
+  "title": "fixture main thread",
+  "status": "waiting",
+  "session": null,
+  "model": "m1",
+  "effort": "high",
+  "readOnly": false,
+  "lastUser": "fixture main thread",
+  "lastAgent": "Fertig: caf\u00e9 \u2713 \u65e5\u672c\u8a9e",
+  "activity": "",
+  "error": "",
+  "costUsd": 0.0,
+  "turns": 0,
+  "limit": {
+    "scope": "session",
+    "resetAt": "2030-01-01T00:00:00Z",
+    "verified": true,
+    "source": "structured",
+    "state": "warning",
+    "info": {
+      "status": "allowed_warning"
+    },
+    "at": "2026-11-14T12:06:30Z"
+  },
+  "createdAt": "2026-11-14T12:06:30Z",
+  "updatedAt": "2026-11-14T12:06:30Z",
+  "statusSource": "engine",
+  "requests": [
+    {
+      "id": "req-fixture-1",
+      "type": "permission",
+      "response_capability": "live",
+      "state": "open",
+      "summary": "Bash",
+      "payload": {
+        "tool": "Bash"
+      },
+      "options": [],
+      "createdAt": "2026-11-14T12:06:30Z",
+      "expiresAt": "2026-11-14T12:06:30Z"
+    }
+  ],
+  "requestTimeout": 3600,
+  "access": "supervised",
+  "parentThreadId": null,
+  "answerPolicy": "human",
+  "autoResume": false,
+  "resumeAt": null,
+  "resumeTries": 0,
+  "receipts": {
+    "cmd-1": {
+      "action": "send",
+      "at": "2026-11-14T12:06:30Z"
+    },
+    "cmd-2": {
+      "action": "send",
+      "at": "2026-11-14T12:06:30Z"
+    },
+    "cmd-3": {
+      "action": "send",
+      "at": "2026-11-14T12:06:30Z"
+    }
+  },
+  "capabilities": null,
+  "agentVersion": "",
+  "sessionFile": "",
+  "owner": null,
+  "usage": null,
+  "backgroundPending": false
+}

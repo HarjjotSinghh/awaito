@@ -1,0 +1,19 @@
+[package]
+name = "awaito-sessions"
+version = "0.1.0"
+edition = "2024"
+description = "Awaito v0.1 session readers (Claude Code, Codex), capture hooks, path helpers and redaction, ported from cli/awaito_cli"
+license = "MIT"
+publish = false
+
+[lib]
+name = "awaito_sessions"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+# preserve_order: settings.json and hook records keep their key order, like Python dicts.
+serde_json = { version = "1", features = ["preserve_order"] }
+regex = "1"
+
+[dev-dependencies]
+tempfile = "3"

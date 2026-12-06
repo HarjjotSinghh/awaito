@@ -1,0 +1,214 @@
+{
+ "handshake": {
+  "rc": 0,
+  "note": {
+   "init_response_keys": [
+    "account",
+    "agents",
+    "analytics_disabled",
+    "available_output_styles",
+    "capabilities",
+    "claude_code_version",
+    "commands",
+    "current_permission_mode",
+    "fast_mode_disabled_reason",
+    "fast_mode_state",
+    "feedback_mode",
+    "hook_on_failure_supported",
+    "ide_rc_auto_enable_gate",
+    "models",
+    "other_hook_ask_outranks_host",
+    "output_style",
+    "pid",
+    "remote_control_auto_connect_default",
+    "remote_control_auto_enable",
+    "remote_control_auto_on_by_default",
+    "remote_control_available",
+    "session_state",
+    "user_output_styles_dir"
+   ],
+   "init_ok": true,
+   "result": "PONG"
+  },
+  "lines": 7,
+  "kinds": [
+   "out:control_request/initialize",
+   "in:control_response/success",
+   "out:user/",
+   "in:system/init",
+   "in:rate_limit_event/",
+   "in:assistant/",
+   "in:result/success"
+  ],
+  "stderr": "",
+  "secs": 4.1
+ },
+ "interrupt_pending": {
+  "rc": 1,
+  "note": {
+   "asked": true,
+   "interrupt_ack": true,
+   "result_subtype": "error_during_execution"
+  },
+  "lines": 13,
+  "kinds": [
+   "out:control_request/initialize",
+   "in:control_response/success",
+   "out:user/",
+   "in:system/init",
+   "in:rate_limit_event/",
+   "in:assistant/",
+   "in:control_request/can_use_tool",
+   "out:control_request/interrupt",
+   "in:control_cancel_request/",
+   "in:control_response/success",
+   "in:user/",
+   "in:user/",
+   "in:result/error_during_execution"
+  ],
+  "stderr": "",
+  "secs": 4.9
+ },
+ "interrupt_running": {
+  "rc": 0,
+  "note": {
+   "interrupt_ack": true,
+   "result_subtype": "error_during_execution",
+   "end_secs": 0.0,
+   "after": "AFTER"
+  },
+  "lines": 17,
+  "kinds": [
+   "out:control_request/initialize",
+   "in:control_response/success",
+   "out:user/",
+   "in:system/init",
+   "in:rate_limit_event/",
+   "in:assistant/",
+   "in:control_request/can_use_tool",
+   "out:control_response/success",
+   "out:control_request/interrupt",
+   "in:control_response/success",
+   "in:user/",
+   "in:user/",
+   "in:result/error_during_execution",
+   "out:user/",
+   "in:system/init",
+   "in:assistant/",
+   "in:result/success"
+  ],
+  "stderr": "",
+  "secs": 7.8
+ },
+ "permission_allow": {
+  "rc": 0,
+  "note": {
+   "asked": true,
+   "request_keys": [
+    "description",
+    "display_name",
+    "input",
+    "permission_suggestions",
+    "server_policy_ask_only",
+    "subtype",
+    "tool_name",
+    "tool_use_id"
+   ],
+   "result": "DONE"
+  },
+  "lines": 11,
+  "kinds": [
+   "out:control_request/initialize",
+   "in:control_response/success",
+   "out:user/",
+   "in:system/init",
+   "in:rate_limit_event/",
+   "in:assistant/",
+   "in:control_request/can_use_tool",
+   "out:control_response/success",
+   "in:user/",
+   "in:assistant/",
+   "in:result/success"
+  ],
+  "stderr": "",
+  "secs": 5.3
+ },
+ "permission_deny": {
+  "rc": 0,
+  "note": {
+   "asked": true,
+   "result": "REFUSED"
+  },
+  "lines": 11,
+  "kinds": [
+   "out:control_request/initialize",
+   "in:control_response/success",
+   "out:user/",
+   "in:system/init",
+   "in:rate_limit_event/",
+   "in:assistant/",
+   "in:control_request/can_use_tool",
+   "out:control_response/success",
+   "in:user/",
+   "in:assistant/",
+   "in:result/success"
+  ],
+  "stderr": "",
+  "secs": 5.6
+ },
+ "question": {
+  "rc": 0,
+  "note": {
+   "tool": "AskUserQuestion",
+   "picked": "Spaces",
+   "result": "Spaces"
+  },
+  "lines": 11,
+  "kinds": [
+   "out:control_request/initialize",
+   "in:control_response/success",
+   "out:user/",
+   "in:system/init",
+   "in:rate_limit_event/",
+   "in:assistant/",
+   "in:control_request/can_use_tool",
+   "out:control_response/success",
+   "in:user/",
+   "in:assistant/",
+   "in:result/success"
+  ],
+  "stderr": "",
+  "secs": 5.3
+ },
+ "two_turns_steer": {
+  "rc": 0,
+  "note": {
+   "tool_started": true,
+   "r1": "Reply with exactly ONE.",
+   "r2": "TWO EXTRA",
+   "r3": null,
+   "same_session": true
+  },
+  "lines": 16,
+  "kinds": [
+   "out:control_request/initialize",
+   "in:control_response/success",
+   "out:user/",
+   "in:system/init",
+   "in:rate_limit_event/",
+   "in:assistant/",
+   "in:result/success",
+   "out:user/",
+   "in:system/init",
+   "in:assistant/",
+   "out:user/",
+   "in:system/task_started",
+   "in:system/task_notification",
+   "in:user/",
+   "in:assistant/",
+   "in:result/success"
+  ],
+  "stderr": "",
+  "secs": 61.9
+ }
+}

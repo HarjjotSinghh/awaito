@@ -1,0 +1,3 @@
+{"kind": "text", "text": "line 9 café 日本", "extra": {"n": 9}, "ts": "2026-11-14T12:06:30Z", "seq": 10, "epoch": "py000001"}
+{"kind": "text", "text": "line 10 café 日本", "extra": {"n": 10}, "ts": "2026-11-14T12:06:30Z", "seq": 11, "epoch": "py000001"}
+{"kind": "text", "text": "line 11 café 日本", "extra": {"n": 11}, "ts": "2026-11-14T12:06:30Z", "seq": 12, "epoch": "py000001"}

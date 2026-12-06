@@ -1,0 +1,792 @@
+//! Port of `EngineTests` in core/tests/test_engine.py: the engine on the fake adapter.
+mod common;
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use awaito_engine::engine::CRASH_NOTE;
+use awaito_engine::fake::{Call, FakeAdapter, FakeOptions};
+use awaito_engine::{
+    Engine, EngineError, ErrorCode, Filter, NewThread, Patch, Record, SendArgs, StartArgs, Status,
+    ThreadStore,
+};
+use common::{Base, Patched, as_json, counts, dyn_a, fake, sleep};
+use serde_json::{Value, json};
+
+struct T {
+    b: Base,
+    fake: Arc<FakeAdapter>,
+    eng: Engine,
+}
+
+impl T {
+    fn new() -> T {
+        let b = Base::new();
+        let fake = fake("fake");
+        let eng = Engine::new(b.store.clone(), vec![dyn_a(&fake)]).unwrap();
+        T { b, fake, eng }
+    }
+
+    fn store(&self) -> &ThreadStore {
+        &self.b.store
+    }
+
+    fn get(&self, tid: &str) -> Record {
+        self.store().get(tid).unwrap().unwrap()
+    }
+
+    /// Start a turn on the fake adapter and wait for it to end.
+    fn start(&self, prompt: &str, args: StartArgs) -> Record {
+        let r = self.eng.start("fake", &self.b.proj, prompt, args).unwrap();
+        assert!(self.eng.wait(&r.id, 5.0));
+        self.get(&r.id)
+    }
+
+    fn send(&self, tid: &str, text: &str) -> Result<Record, EngineError> {
+        self.eng.send(tid, text, SendArgs::default())
+    }
+
+    fn kinds(&self, tid: &str) -> Vec<String> {
+        self.store()
+            .events(tid, None, None)
+            .unwrap()
+            .iter()
+            .map(|e| e["kind"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    fn set_outside(&self, a: &FakeAdapter, items: Vec<Value>) {
+        *a.outside.lock().unwrap() = items;
+    }
+}
+
+fn code<T: std::fmt::Debug>(r: Result<T, EngineError>) -> ErrorCode {
+    r.expect_err("an EngineError").code
+}
+
+fn almost(a: f64, b: f64) -> bool {
+    ((a - b) * 1e7).round() == 0.0
+}
+
+fn wait_status(t: &T, tid: &str, want: Status) {
+    for _ in 0..200 {
+        if t.get(tid).status == want {
+            break;
+        }
+        sleep(0.01);
+    }
+}
+
+#[test]
+fn test_agents() {
+    let t = T::new();
+    let off = FakeAdapter::with(
+        "off",
+        FakeOptions {
+            ok: false,
+            ..FakeOptions::default()
+        },
+    );
+    t.eng.register(Arc::new(off)).unwrap();
+    let got: BTreeMap<String, _> = t
+        .eng
+        .agents()
+        .into_iter()
+        .map(|a| (a.name.clone(), a))
+        .collect();
+    assert!(got["fake"].available.ok);
+    assert!(!got["off"].available.ok);
+    assert!(as_json(&got["fake"].capabilities).get("models").is_some());
+}
+
+#[test]
+fn test_broken_available_is_reported() {
+    let t = T::new();
+    let mut broken = Patched::new(FakeAdapter::new("broken"));
+    broken.available_err = Some("no binary".into());
+    t.eng.register(Arc::new(broken)).unwrap();
+    let got: BTreeMap<String, _> = t
+        .eng
+        .agents()
+        .into_iter()
+        .map(|a| (a.name.clone(), a))
+        .collect();
+    assert!(got["broken"].available.reason.contains("no binary"));
+}
+
+#[test]
+fn test_start_runs_a_turn() {
+    let t = T::new();
+    let r = t.start(
+        "hello",
+        StartArgs::default().model("fake-large").effort("high"),
+    );
+    assert_eq!(r.status, Status::Idle);
+    assert!(r.session.as_deref().unwrap().starts_with("fake-"));
+    assert_eq!(
+        (r.model.as_deref(), r.effort.as_deref()),
+        (Some("fake-large"), Some("high"))
+    );
+    assert_eq!(r.last_agent, "echo: hello");
+    assert_eq!(r.last_user, "hello");
+    assert_eq!(r.turns, 1);
+    assert!(almost(r.cost_usd, 0.001));
+    assert_eq!(t.kinds(&r.id), ["user", "session", "text", "finished"]);
+    assert_eq!(
+        t.fake.calls()[0],
+        Call::Start {
+            thread: r.id.clone(),
+            prompt: "hello".into(),
+            model: Some("fake-large".into()),
+            effort: Some("high".into())
+        }
+    );
+}
+
+#[test]
+fn test_send_continues_the_same_session() {
+    let t = T::new();
+    let r = t.start("one", StartArgs::default());
+    t.send(&r.id, "two").unwrap();
+    assert!(t.eng.wait(&r.id, 5.0));
+    let r2 = t.get(&r.id);
+    assert_eq!(r2.session, r.session);
+    assert_eq!(
+        (r2.last_agent.as_str(), r2.turns, r2.status),
+        ("echo: two", 2, Status::Idle)
+    );
+    assert!(almost(r2.cost_usd, 0.002));
+    assert_eq!(
+        *t.fake.calls().last().unwrap(),
+        Call::Send {
+            thread: r.id.clone(),
+            prompt: "two".into(),
+            session: r.session.clone()
+        }
+    );
+}
+
+#[test]
+fn test_turn_started_at_marks_each_new_turn() {
+    let t = T::new();
+    let r = t.start("one", StartArgs::default());
+    let first = r.turn_started_at.clone().expect("start sets turnStartedAt");
+    assert!(t.eng.wait(&r.id, 5.0));
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    t.send(&r.id, "two").unwrap();
+    assert!(t.eng.wait(&r.id, 5.0));
+    let second = t
+        .get(&r.id)
+        .turn_started_at
+        .expect("send sets turnStartedAt");
+    assert!(second > first, "{second} after {first}");
+}
+
+#[test]
+fn test_stop_mid_turn() {
+    let t = T::new();
+    let r = t
+        .eng
+        .start("fake", &t.b.proj, "sleep:30 long job", StartArgs::default())
+        .unwrap();
+    wait_status(&t, &r.id, Status::Running);
+    // status can turn Running a moment before the fake sets its activity text
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while t.get(&r.id).activity != "sleep 30" && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(t.get(&r.id).activity, "sleep 30");
+    t.eng.stop(&r.id, None).unwrap();
+    assert!(t.eng.wait(&r.id, 5.0));
+    let r = t.get(&r.id);
+    assert_eq!((r.status, r.activity.as_str()), (Status::Stopped, ""));
+    // a stopped thread takes the next message
+    t.send(&r.id, "carry on").unwrap();
+    assert!(t.eng.wait(&r.id, 5.0));
+    assert_eq!(t.get(&r.id).status, Status::Idle);
+}
+
+#[test]
+fn test_stop_when_nothing_runs() {
+    let t = T::new();
+    let r = t.start("quick", StartArgs::default());
+    assert_eq!(t.eng.stop(&r.id, None).unwrap().status, Status::Idle); // idle stays idle
+    // a record that says running while the adapter has nothing: stop clears it
+    t.store()
+        .update(
+            &r.id,
+            Patch {
+                status: Some(Status::Running),
+                ..Patch::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(t.eng.stop(&r.id, None).unwrap().status, Status::Stopped);
+}
+
+#[test]
+fn test_busy_thread_refuses_a_second_message() {
+    let t = T::new();
+    let r = t
+        .eng
+        .start("fake", &t.b.proj, "sleep:30 long job", StartArgs::default())
+        .unwrap();
+    assert_eq!(code(t.send(&r.id, "and this")), ErrorCode::Busy);
+    t.eng.stop(&r.id, None).unwrap();
+    t.eng.wait(&r.id, 5.0);
+}
+
+#[test]
+fn test_send_while_running_when_the_agent_queues() {
+    let t = T::new();
+    let q = Arc::new(FakeAdapter::with(
+        "queue",
+        FakeOptions {
+            send_modes: vec!["queue"],
+            ..FakeOptions::default()
+        },
+    ));
+    t.eng.register(dyn_a(&q)).unwrap();
+    let r = t
+        .eng
+        .start(
+            "queue",
+            &t.b.proj,
+            "sleep:30 long job",
+            StartArgs::default(),
+        )
+        .unwrap();
+    t.send(&r.id, "also this").unwrap(); // no error
+    t.eng.stop(&r.id, None).unwrap();
+    assert!(q.wait_idle(2.0));
+    assert!(t.eng.wait(&r.id, 2.0));
+}
+
+#[test]
+fn test_failed_turn_and_retry() {
+    let t = T::new();
+    let r = t.start("fail please", StartArgs::default());
+    assert_eq!(
+        (r.status, r.error.as_str()),
+        (Status::Error, "fake failure")
+    );
+    t.send(&r.id, "try again").unwrap();
+    assert!(t.eng.wait(&r.id, 5.0));
+    let r = t.get(&r.id);
+    assert_eq!((r.status, r.error.as_str()), (Status::Idle, ""));
+}
+
+#[test]
+fn test_adapter_crash_marks_the_thread() {
+    let t = T::new();
+    assert_eq!(
+        code(
+            t.eng
+                .start("fake", &t.b.proj, "crash now", StartArgs::default())
+        ),
+        ErrorCode::Adapter
+    );
+    let r = t.store().list(&Filter::default())[0].clone();
+    assert_eq!(r.status, Status::Error);
+    assert!(r.error.contains("fake crash"));
+    assert_eq!(code(t.send(&r.id, "again")), ErrorCode::BadRequest); // no session to continue
+}
+
+#[test]
+fn test_refusals() {
+    let t = T::new();
+    let off = FakeAdapter::with(
+        "off",
+        FakeOptions {
+            ok: false,
+            ..FakeOptions::default()
+        },
+    );
+    t.eng.register(Arc::new(off)).unwrap();
+    let p = t.b.proj.as_str();
+    let d = StartArgs::default;
+    let cases: Vec<(Result<Record, EngineError>, ErrorCode)> = vec![
+        (t.eng.start("nope", p, "x", d()), ErrorCode::UnknownAgent),
+        (t.eng.start("fake", p, "   ", d()), ErrorCode::BadRequest),
+        (
+            t.eng.start("fake", "/definitely/not/here", "x", d()),
+            ErrorCode::BadRequest,
+        ),
+        (t.send("thr-000000000000", "x"), ErrorCode::NotFound),
+        (t.send("../etc/passwd", "x"), ErrorCode::BadRequest),
+        (t.eng.start("off", p, "x", d()), ErrorCode::Unavailable),
+    ];
+    for (got, want) in cases {
+        assert_eq!(code(got), want);
+    }
+    assert_eq!(t.store().all().len(), 0); // nothing was created by a refused start
+}
+
+#[test]
+fn test_outside_session_is_read_only_until_take_over() {
+    let t = T::new();
+    let item = json!({"session": "ext-1", "project_path": t.b.proj, "title": "Terminal work",
+                      "lastUser": "do it", "lastAgent": "did it", "createdAt": "2026-11-14T01:00:00Z",
+                      "updatedAt": "2026-11-14T01:05:00Z", "running": false, "model": "fake-small"});
+    t.set_outside(&t.fake, vec![item]);
+    assert_eq!(t.eng.sync(None, None).unwrap(), counts(&[("fake", 1, 0)]));
+    assert_eq!(t.eng.sync(None, None).unwrap(), counts(&[("fake", 0, 0)]));
+    let r = t.store().find_session("fake", "ext-1").unwrap();
+    assert_eq!(code(t.send(&r.id, "hello")), ErrorCode::ReadOnly);
+    t.eng.take_over(&r.id, false, None).unwrap();
+    t.send(&r.id, "hello").unwrap();
+    assert!(t.eng.wait(&r.id, 5.0));
+    let r = t.get(&r.id);
+    assert_eq!(
+        (r.session.as_deref(), r.last_agent.as_str(), r.read_only),
+        (Some("ext-1"), "echo: hello", false)
+    );
+    assert_eq!(t.fake.calls().last().unwrap().kind(), "send");
+    t.fake.outside.lock().unwrap()[0]["updatedAt"] = json!("2999-01-01T00:00:00Z");
+    assert_eq!(
+        t.eng.sync(None, Some(&t.b.proj)).unwrap(),
+        counts(&[("fake", 0, 1)])
+    );
+    assert_eq!(
+        t.eng.sync(None, Some(&t.b.root_str())).unwrap(),
+        counts(&[("fake", 0, 0)])
+    );
+}
+
+#[test]
+fn test_limit_and_tool_events() {
+    let t = T::new();
+    let r = t.start("limit check", StartArgs::default());
+    let limit = r.limit.clone().unwrap();
+    assert_eq!(
+        (
+            limit.info.as_ref().unwrap()["status"].as_str(),
+            limit.state.as_str(),
+            r.status
+        ),
+        (Some("allowed_warning"), "warning", Status::Idle)
+    );
+    let r = t.start("tool:Edit change a file", StartArgs::default());
+    assert!(t.kinds(&r.id).iter().any(|k| k == "tool"));
+    assert_eq!(r.activity, ""); // cleared when the turn ends
+}
+
+#[test]
+fn test_end_event_with_no_pending_turn_changes_nothing() {
+    let t = T::new();
+    let r = t.start("hello", StartArgs::default());
+    t.eng
+        .handle(&r.id, json!({"kind": "error", "message": "pipe closed"}));
+    t.eng
+        .handle(&r.id, json!({"kind": "finished", "ok": true, "costUsd": 5}));
+    let after = t.get(&r.id);
+    assert_eq!(
+        (after.status, after.turns, after.cost_usd),
+        (Status::Idle, 1, r.cost_usd)
+    );
+    let kinds = t.kinds(&r.id);
+    assert_eq!(kinds[kinds.len() - 2..], ["error", "finished"]);
+}
+
+#[test]
+fn test_unknown_event_kind_is_logged_only() {
+    let t = T::new();
+    let r = t.start("hello", StartArgs::default());
+    let before = t.get(&r.id);
+    t.eng
+        .handle(&r.id, json!({"kind": "something_new", "x": 1}));
+    assert_eq!(t.get(&r.id), before);
+    assert_eq!(t.kinds(&r.id).last().unwrap(), "something_new");
+}
+
+#[test]
+fn test_many_threads_at_once() {
+    let t = T::new();
+    let ids: Vec<String> = (0..12)
+        .map(|i| {
+            t.eng
+                .start("fake", &t.b.proj, &format!("job {i}"), StartArgs::default())
+                .unwrap()
+                .id
+        })
+        .collect();
+    for id in &ids {
+        assert!(t.eng.wait(id, 5.0));
+    }
+    let statuses: HashSet<Status> = ids.iter().map(|id| t.get(id).status).collect();
+    assert_eq!(statuses, HashSet::from([Status::Idle]));
+    let sessions: HashSet<Option<String>> = ids.iter().map(|id| t.get(id).session).collect();
+    assert_eq!(sessions.len(), 12);
+}
+
+#[test]
+fn test_sync_mode_adapter() {
+    let t = T::new();
+    let inline = FakeAdapter::with(
+        "inline",
+        FakeOptions {
+            sync: true,
+            ..FakeOptions::default()
+        },
+    );
+    t.eng.register(Arc::new(inline)).unwrap();
+    let r = t
+        .eng
+        .start("inline", &t.b.proj, "hi", StartArgs::default())
+        .unwrap();
+    assert_eq!(r.status, Status::Idle); // finished before start() returned
+}
+
+// --- review round 1 (14 Nov): races, restarts, queued turns, duplicates -------------
+
+#[test]
+fn test_two_quick_sends_start_one_turn() {
+    let t = T::new();
+    let r = t.start("first", StartArgs::default());
+    let out: Arc<Mutex<Vec<String>>> = Arc::default();
+    thread::scope(|s| {
+        for _ in 0..8 {
+            let out = out.clone();
+            let (eng, id) = (&t.eng, &r.id);
+            s.spawn(move || {
+                let res = match eng.send(id, "sleep:1 again", SendArgs::default()) {
+                    Ok(_) => "ok".to_string(),
+                    Err(e) => e.code.as_str().to_string(),
+                };
+                out.lock().unwrap().push(res);
+            });
+        }
+    });
+    let mut got = out.lock().unwrap().clone();
+    got.sort();
+    let mut want = vec!["busy".to_string(); 7];
+    want.push("ok".into());
+    assert_eq!(got, want);
+    t.eng.stop(&r.id, None).unwrap();
+    assert!(t.eng.wait(&r.id, 5.0));
+    assert_eq!(
+        t.fake.calls().iter().filter(|c| c.kind() == "send").count(),
+        1
+    );
+}
+
+#[test]
+fn test_queued_turns_keep_the_thread_running() {
+    let t = T::new();
+    let q = Arc::new(FakeAdapter::with(
+        "queue",
+        FakeOptions {
+            send_modes: vec!["queue"],
+            ..FakeOptions::default()
+        },
+    ));
+    t.eng.register(dyn_a(&q)).unwrap();
+    let r = t
+        .eng
+        .start("queue", &t.b.proj, "sleep:0.4 first", StartArgs::default())
+        .unwrap();
+    for _ in 0..200 {
+        if t.get(&r.id).session.is_some_and(|s| !s.is_empty()) {
+            break;
+        }
+        sleep(0.01);
+    }
+    t.send(&r.id, "second").unwrap(); // finishes long before the first
+    for _ in 0..100 {
+        if t.get(&r.id).turns == 1 {
+            break;
+        }
+        sleep(0.01);
+    }
+    let mid = t.get(&r.id);
+    assert_eq!((mid.turns, mid.status), (1, Status::Running));
+    assert!(!t.eng.wait(&r.id, 0.01));
+    assert!(t.eng.wait(&r.id, 5.0));
+    let end = t.get(&r.id);
+    assert_eq!((end.turns, end.status), (2, Status::Idle));
+}
+
+#[test]
+fn test_waiter_is_not_dropped_by_a_queued_send() {
+    let t = T::new();
+    let opts = FakeOptions {
+        send_modes: vec!["queue"],
+        preset_session: true,
+        ..FakeOptions::default()
+    };
+    t.eng
+        .register(Arc::new(FakeAdapter::with("queue", opts)))
+        .unwrap();
+    let r = t
+        .eng
+        .start("queue", &t.b.proj, "sleep:0.3 first", StartArgs::default())
+        .unwrap();
+    let got = thread::scope(|s| {
+        let w = s.spawn(|| t.eng.wait(&r.id, 5.0));
+        t.send(&r.id, "sleep:0.2 second").unwrap();
+        w.join().unwrap()
+    });
+    assert!(got);
+    assert_eq!(t.get(&r.id).turns, 2);
+}
+
+#[test]
+fn test_sync_does_not_flip_a_taken_over_thread() {
+    let t = T::new();
+    let item = json!({"session": "ext-2", "project_path": t.b.proj, "title": "T", "running": false,
+                      "updatedAt": "2026-11-14T01:00:00Z", "createdAt": "2026-11-14T01:00:00Z"});
+    t.set_outside(&t.fake, vec![item]);
+    t.eng.sync(None, None).unwrap();
+    let r = t.store().find_session("fake", "ext-2").unwrap();
+    t.eng.take_over(&r.id, false, None).unwrap();
+    t.send(&r.id, "sleep:30 work").unwrap();
+    {
+        let mut out = t.fake.outside.lock().unwrap();
+        out[0]["updatedAt"] = json!("2999-01-01T00:00:00Z");
+        out[0]["running"] = json!(false);
+        out[0]["title"] = json!("renamed");
+    }
+    t.eng.sync(None, None).unwrap();
+    let now = t.get(&r.id);
+    assert_eq!((now.status, now.title.as_str()), (Status::Running, "T"));
+    t.eng.stop(&r.id, None).unwrap();
+    assert!(t.eng.wait(&r.id, 5.0));
+}
+
+#[test]
+fn test_quiet_outside_session_goes_idle() {
+    let t = T::new();
+    let item = json!({"session": "ext-3", "project_path": t.b.proj, "running": true,
+                      "updatedAt": "2026-11-14T01:00:00Z", "createdAt": "2026-11-14T01:00:00Z"});
+    t.set_outside(&t.fake, vec![item]);
+    t.eng.sync(None, None).unwrap();
+    assert_eq!(
+        t.store().find_session("fake", "ext-3").unwrap().status,
+        Status::Running
+    );
+    t.fake.outside.lock().unwrap()[0]["running"] = json!(false); // same updatedAt: the agent stopped writing
+    assert_eq!(t.eng.sync(None, None).unwrap(), counts(&[("fake", 0, 1)]));
+    assert_eq!(
+        t.store().find_session("fake", "ext-3").unwrap().status,
+        Status::Idle
+    );
+}
+
+#[test]
+fn test_stop_on_outside_session_does_nothing() {
+    let t = T::new();
+    let item = json!({"session": "ext-4", "project_path": t.b.proj, "running": true,
+                      "updatedAt": "2026-11-14T01:00:00Z"});
+    t.set_outside(&t.fake, vec![item]);
+    t.eng.sync(None, None).unwrap();
+    let r = t.store().find_session("fake", "ext-4").unwrap();
+    assert_eq!(t.eng.stop(&r.id, None).unwrap().status, Status::Running);
+    assert!(!t.fake.calls().contains(&Call::Stop {
+        thread: r.id.clone()
+    }));
+}
+
+#[test]
+fn test_restart_reconciles_stale_running_threads() {
+    let t = T::new();
+    let r = t.start("hello", StartArgs::default());
+    // as if Awaito died mid-turn
+    let mid = Patch {
+        status: Some(Status::Running),
+        activity: Some("Bash".into()),
+        ..Patch::default()
+    };
+    t.store().update(&r.id, mid).unwrap();
+    let outside = t
+        .store()
+        .create_json(
+            "fake",
+            &t.b.proj,
+            json!({"origin": "outside", "session": "x", "status": "running"}),
+        )
+        .unwrap();
+    let fake2 = fake("fake");
+    let eng2 = Engine::new(t.b.store.clone(), vec![dyn_a(&fake2)]).unwrap();
+    let r = t.get(&r.id);
+    assert_eq!(
+        (r.status, r.activity.as_str(), r.error.as_str()),
+        (Status::Interrupted, "", CRASH_NOTE)
+    );
+    assert_eq!(
+        fake2.calls().iter().filter(|c| c.kind() == "send").count(),
+        0
+    ); // never replayed
+    assert_eq!(t.get(&outside.id).status, Status::Running); // sync() owns that one
+    eng2.send(&r.id, "carry on", SendArgs::default()).unwrap();
+    assert!(eng2.wait(&r.id, 5.0));
+    assert_eq!(t.get(&r.id).status, Status::Idle);
+}
+
+#[test]
+fn test_reconcile_leaves_live_turns_alone() {
+    let t = T::new();
+    let r = t
+        .eng
+        .start("fake", &t.b.proj, "sleep:30 job", StartArgs::default())
+        .unwrap();
+    assert_eq!(t.eng.reconcile(), Vec::<String>::new());
+    t.eng.stop(&r.id, None).unwrap();
+    assert!(t.eng.wait(&r.id, 5.0));
+}
+
+#[test]
+fn test_stop_with_a_pending_turn_waits_for_its_finish() {
+    let t = T::new();
+    // claims nothing runs, but the turn is still on its way
+    let mut deaf = Patched::new(FakeAdapter::with(
+        "deaf",
+        FakeOptions {
+            preset_session: true,
+            ..FakeOptions::default()
+        },
+    ));
+    deaf.stop_returns = Some(false);
+    t.eng.register(Arc::new(deaf)).unwrap();
+    let r = t
+        .eng
+        .start("deaf", &t.b.proj, "sleep:0.2 job", StartArgs::default())
+        .unwrap();
+    assert!([Status::Starting, Status::Running].contains(&t.eng.stop(&r.id, None).unwrap().status));
+    assert!(t.eng.wait(&r.id, 5.0));
+    let end = t.get(&r.id);
+    assert_eq!((end.turns, end.status), (1, Status::Idle));
+}
+
+#[test]
+fn test_preset_session_blocks_a_duplicate_from_sync() {
+    let t = T::new();
+    let p = Arc::new(FakeAdapter::with(
+        "pre",
+        FakeOptions {
+            preset_session: true,
+            ..FakeOptions::default()
+        },
+    ));
+    t.eng.register(dyn_a(&p)).unwrap();
+    let r = t
+        .eng
+        .start("pre", &t.b.proj, "sleep:30 job", StartArgs::default())
+        .unwrap();
+    assert!(r.session.as_deref().is_some_and(|s| !s.is_empty())); // known before the first event
+    let item = json!({"session": r.session, "project_path": t.b.proj, "running": true,
+                      "updatedAt": "2999-01-01T00:00:00Z"});
+    t.set_outside(&p, vec![item]);
+    assert_eq!(
+        t.eng.sync(Some("pre"), None).unwrap(),
+        counts(&[("pre", 0, 1)])
+    );
+    assert_eq!(t.store().list(&Filter::default().agent("pre")).len(), 1);
+    t.eng.stop(&r.id, None).unwrap();
+    assert!(t.eng.wait(&r.id, 5.0));
+}
+
+#[test]
+fn test_find_session_prefers_the_awaito_record() {
+    let t = T::new();
+    let out = t
+        .store()
+        .create_json(
+            "fake",
+            &t.b.proj,
+            json!({"origin": "outside", "session": "dup", "createdAt": "2026-01-01T00:00:00Z"}),
+        )
+        .unwrap();
+    let mine = t
+        .store()
+        .create(
+            "fake",
+            &t.b.proj,
+            NewThread {
+                session: Some("dup".into()),
+                prompt: Some("x".into()),
+                ..NewThread::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(t.store().find_session("fake", "dup").unwrap().id, mine.id);
+    assert_ne!(out.id, mine.id);
+}
+
+fn mode(p: &std::path::Path) -> u32 {
+    fs::metadata(p).unwrap().permissions().mode() & 0o777
+}
+
+#[test]
+fn test_event_log_is_private_and_safe() {
+    let t = T::new();
+    let r = t.start("hello", StartArgs::default());
+    let root = t.b.store_root();
+    assert_eq!(mode(&root), 0o700);
+    assert_eq!(mode(&root.join(format!("{}.jsonl", r.id))), 0o600);
+    assert_eq!(mode(&root.join(format!("{}.json", r.id))), 0o600);
+    // Python passes object(), which is not JSON and is kept as text; a serde Value is always JSON, so the
+    // nearest case is a nested value the engine does not know
+    t.eng.handle(
+        &r.id,
+        json!({"kind": "text", "text": "ok", "blob": {"opaque": [1, 2, 3]}}),
+    );
+    assert_eq!(
+        t.store().events(&r.id, None, None).unwrap().last().unwrap()["text"],
+        "ok"
+    );
+    assert!(
+        t.store()
+            .append("thr-000000000000", json!({"kind": "text"}))
+            .is_err()
+    ); // no orphan logs
+    assert!(!root.join("thr-000000000000.jsonl").exists());
+    t.eng
+        .handle("thr-000000000000", json!({"kind": "text", "text": "x"})); // ignored, no panic
+}
+
+#[test]
+fn test_big_event_lines_stay_whole_across_processes() {
+    let t = T::new();
+    let r = t
+        .store()
+        .create(
+            "fake",
+            &t.b.proj,
+            NewThread {
+                prompt: Some("x".into()),
+                ..NewThread::default()
+            },
+        )
+        .unwrap();
+    let other = ThreadStore::new(Some(t.store().root()));
+    let big = "x".repeat(70000);
+    thread::scope(|s| {
+        for (st, tag) in [(t.store(), "a"), (&other, "b")] {
+            let (id, big) = (&r.id, &big);
+            s.spawn(move || {
+                for _ in 0..20 {
+                    st.append(id, json!({"kind": "text", "text": format!("{tag}{big}")}))
+                        .unwrap();
+                }
+            });
+        }
+    });
+    let evs = t.store().events(&r.id, None, None).unwrap();
+    assert_eq!(evs.len(), 40);
+    assert!(
+        evs.iter()
+            .all(|e| e["text"].as_str().unwrap().chars().count() == 70001)
+    );
+}
+
+#[test]
+fn test_records_are_plain_json() {
+    let t = T::new();
+    let r = t.start("hello", StartArgs::default());
+    let raw = fs::read(t.b.store_root().join(format!("{}.json", r.id))).unwrap();
+    let v: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(v["id"], json!(r.id));
+}

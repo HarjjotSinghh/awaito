@@ -1,0 +1,1782 @@
+//! Evidence collector and the four evidence states (product Rules 1, 2, 10 and 11).
+//!
+//! Rust port of `cli/awaito_cli/evidence.py`, with every diff-review fix: the quote-aware shell splitter,
+//! heredoc and inline-code stripping, masked exit codes, overlapping runs, HEAD drift through
+//! `git diff --quiet <sha>..HEAD --`, and CI passes on a dirty tree counted as unverified.
+//!
+//! Inputs: the local agent session (`awaito_sessions`), git, and the PR as `gh` sees it (`awaito_card`).
+//! Output: [`HandoffEvidence`], where every check sits in exactly one bucket:
+//!
+//! - ran:        seen in the session with a known exit code, after the last code change
+//! - unverified: ran before the last code change, has no exit code, or its exit code was hidden
+//! - not_run:    expected for this repo with no run seen locally or in CI
+//! - agent_says: the agent's own claims, never counted as proof
+//!
+//! Nothing is inferred: a check that did not run is never reported as run.
+
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
+
+use awaito_card::types::{
+    CiCheck, DeployLink, ExpectedCheck as CardExpectedCheck, HandoffCardData, PrInfo, RanCheck, UnverifiedCheck,
+};
+use awaito_card::util::{one_line, py_splitlines};
+use awaito_sessions::{CommandRun, CommandStatus, SessionRecord, redact_text, sessions::ts_value};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+pub const GIT_TIMEOUT: Duration = Duration::from_secs(20);
+pub const DIRTY_MTIME_SCAN_MAX: usize = 3000;
+pub const CLAIMS_ON_CARD: usize = 6;
+
+/// Display label per check kind.
+pub fn kind_label(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "test" => "Tests",
+        "lint" => "Lint",
+        "typecheck" => "Typecheck",
+        "build" => "Build",
+        "e2e" => "E2E tests",
+        "format" => "Format check",
+        "check" => "Checks",
+        "verify" => "Verify",
+        "preview" => "Preview deploy",
+        _ => return None,
+    })
+}
+
+// ---------------------------------------------------------------- data
+
+/// What git says about the working tree.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitInfo {
+    pub is_repo: bool,
+    pub repo_root: Option<String>,
+    pub branch: Option<String>,
+    pub head_sha: Option<String>,
+    pub short_sha: Option<String>,
+    pub base_branch: Option<String>,
+    pub base_ref: Option<String>,
+    pub upstream: Option<String>,
+    /// None when there is no upstream.
+    pub ahead_of_upstream: Option<i64>,
+    pub changed_files: Vec<String>,
+    pub dirty_files: Vec<String>,
+    pub commit_subjects: Vec<String>,
+    pub commits_since_base: i64,
+    pub latest_dirty_mtime_iso: Option<String>,
+    pub latest_dirty_file: Option<String>,
+}
+
+/// A check this repo expects (package script, CI job, Python/Rust/Go/Make tooling, preview deploy).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExpectedCheck {
+    pub name: String,
+    pub kind: String,
+    pub source: String,
+    /// Python-syntax regexes matched against one command segment (lookaheads are emulated).
+    pub patterns: Vec<String>,
+    /// CI job names that run this check.
+    pub ci_names: Vec<String>,
+    /// The command a developer would type, e.g. "npm run lint".
+    pub hint: Option<String>,
+}
+
+impl ExpectedCheck {
+    pub fn new(name: impl Into<String>, kind: impl Into<String>, source: impl Into<String>) -> Self {
+        ExpectedCheck { name: name.into(), kind: kind.into(), source: source.into(), ..Default::default() }
+    }
+
+    pub fn matches(&self, segment: &str) -> bool {
+        self.patterns.iter().any(|p| py_search(p, segment))
+    }
+}
+
+/// One line of the card, in one of the buckets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CheckEntry {
+    pub name: String,
+    pub kind: Option<String>,
+    /// Redacted, one line.
+    pub command: Option<String>,
+    pub exit_code: Option<i64>,
+    /// passed | failed | unknown | ci-pass | ci-fail | ci-pending
+    pub status: Option<String>,
+    pub at: Option<String>,
+    /// "CI: pass" | "CI: fail" | "CI: pending" | "local only"
+    pub ci: Option<String>,
+    pub reason: Option<String>,
+    /// local | ci | expected | git
+    pub origin: String,
+    pub runs: u32,
+    pub source: Option<String>,
+}
+
+impl Default for CheckEntry {
+    fn default() -> Self {
+        CheckEntry {
+            name: String::new(),
+            kind: None,
+            command: None,
+            exit_code: None,
+            status: None,
+            at: None,
+            ci: None,
+            reason: None,
+            origin: "local".into(),
+            runs: 1,
+            source: None,
+        }
+    }
+}
+
+/// Everything the card is drafted from.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HandoffEvidence {
+    pub generated_at: String,
+    pub state: String,
+    pub state_detail: Option<String>,
+    pub what_changed: Vec<String>,
+    pub git: GitInfo,
+    pub pr: Option<PrInfo>,
+    pub deploys: Vec<DeployLink>,
+    pub ran: Vec<CheckEntry>,
+    pub unverified: Vec<CheckEntry>,
+    pub not_run: Vec<CheckEntry>,
+    pub agent_says: Vec<String>,
+    pub still_open: Vec<String>,
+    pub waiting_on: String,
+    pub expected_result_date: String,
+    pub next_person: String,
+    pub evidence_age: String,
+    pub effective_last_edit_at: Option<String>,
+    pub last_edit_source: Option<String>,
+    pub session_agent: Option<String>,
+    pub session_id: Option<String>,
+    pub session_path: Option<String>,
+    pub expected: Vec<ExpectedCheck>,
+}
+
+impl HandoffEvidence {
+    /// The card renderer's input, built straight from the evidence.
+    pub fn to_card_data(&self) -> HandoffCardData {
+        let s = |o: &Option<String>| o.clone().unwrap_or_default();
+        HandoffCardData {
+            state: self.state.clone(),
+            state_detail: s(&self.state_detail),
+            what_changed: self.what_changed.clone(),
+            files_changed: self.git.changed_files.clone(),
+            commit_sha: s(&self.git.head_sha),
+            short_sha: s(&self.git.short_sha),
+            branch: s(&self.git.branch),
+            pr: self.pr.clone(),
+            deploys: self.deploys.clone(),
+            ran: self
+                .ran
+                .iter()
+                .map(|e| RanCheck {
+                    label: e.name.clone(),
+                    command: s(&e.command),
+                    exit_code: e.exit_code,
+                    status: s(&e.status),
+                    timestamp: s(&e.at),
+                    ci_status: s(&e.ci),
+                    run_count: e.runs,
+                    origin: e.origin.clone(),
+                })
+                .collect(),
+            not_run: self
+                .not_run
+                .iter()
+                .map(|e| CardExpectedCheck {
+                    label: e.name.clone(),
+                    source: s(&e.source),
+                    kind: s(&e.kind),
+                    command: s(&e.command),
+                    reason: s(&e.reason),
+                })
+                .collect(),
+            unverified: self
+                .unverified
+                .iter()
+                .map(|e| UnverifiedCheck {
+                    label: e.name.clone(),
+                    command: s(&e.command),
+                    exit_code: e.exit_code,
+                    status: s(&e.status),
+                    reason: s(&e.reason),
+                    timestamp: s(&e.at),
+                    origin: e.origin.clone(),
+                    ci_status: s(&e.ci),
+                })
+                .collect(),
+            agent_says: self.agent_says.clone(),
+            still_open: self.still_open.clone(),
+            waiting_on: self.waiting_on.clone(),
+            expected_result_date: self.expected_result_date.clone(),
+            next_person: self.next_person.clone(),
+            evidence_age: self.evidence_age.clone(),
+            agent_name: s(&self.session_agent),
+            drafted_at: self.generated_at.clone(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- small helpers
+
+fn nonempty(o: &Option<String>) -> Option<&str> {
+    o.as_deref().filter(|s| !s.is_empty())
+}
+
+/// Epoch seconds of an ISO time; unknown sorts first (Python `float("-inf")`).
+pub fn tsv(ts: Option<&str>) -> f64 {
+    ts.and_then(ts_value).unwrap_or(f64::NEG_INFINITY)
+}
+
+fn first_chars(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn plural(n: usize) -> &'static str {
+    if n != 1 { "s" } else { "" }
+}
+
+/// Python `re.search` with the two lookaheads this module uses, rewritten for the `regex` crate. Only a
+/// yes/no answer is needed, so a consuming class stands in for the lookahead. Compiled patterns are cached
+/// per thread; a pattern that does not compile never matches.
+pub fn py_search(pattern: &str, text: &str) -> bool {
+    thread_local! {
+        static CACHE: RefCell<HashMap<String, Option<Regex>>> = RefCell::new(HashMap::new());
+    }
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        let re = c.entry(pattern.to_string()).or_insert_with(|| Regex::new(&rust_pattern(pattern)).ok());
+        re.as_ref().is_some_and(|r| r.is_match(text))
+    })
+}
+
+/// `(?![\w:-])` and `(?!\s+format)` rewritten without lookahead (boolean search only).
+pub fn rust_pattern(p: &str) -> String {
+    p.replace(r"(?![\w:-])", r"(?:[^\w:\-]|$)").replace(
+        r"(?!\s+format)",
+        r"(?:$|\S|\s+(?:$|[^\sf]|f(?:$|[^o]|o(?:$|[^r]|r(?:$|[^m]|m(?:$|[^a]|a(?:$|[^t])))))))",
+    )
+}
+
+macro_rules! re {
+    ($name:ident, $pat:expr) => {
+        static $name: LazyLock<Regex> = LazyLock::new(|| Regex::new($pat).expect("valid regex"));
+    };
+}
+
+// ---------------------------------------------------------------- time helpers
+
+const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// Current UTC time as `YYYY-MM-DDTHH:MM:SSZ`.
+pub fn now_iso() -> String {
+    awaito_card::util::now_iso()
+}
+
+/// Epoch seconds as `YYYY-MM-DDTHH:MM:SS.mmmZ`.
+pub fn iso_from_epoch(t: f64) -> String {
+    let us = (t * 1e6).round() as i64;
+    let secs = us.div_euclid(1_000_000);
+    let ms = us.rem_euclid(1_000_000) / 1000;
+    let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
+    let rem = secs.rem_euclid(86_400);
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{ms:03}Z", rem / 3600, (rem % 3600) / 60, rem % 60)
+}
+
+/// `4 Dec 14:02 UTC` (or `14:02`) for a card; `?` when unknown.
+pub fn fmt_time(ts: Option<&str>, with_date: bool) -> String {
+    let v = tsv(ts);
+    if v == f64::NEG_INFINITY {
+        return "?".into();
+    }
+    let secs = v.floor() as i64;
+    let rem = secs.rem_euclid(86_400);
+    let hm = format!("{:02}:{:02}", rem / 3600, (rem % 3600) / 60);
+    if !with_date {
+        return hm;
+    }
+    let (_, m, d) = civil_from_days(secs.div_euclid(86_400));
+    format!("{d} {} {hm} UTC", MONTHS[(m - 1) as usize])
+}
+
+// ---------------------------------------------------------------- git
+
+/// Run git; (exit code, stdout). Spawn failure or timeout gives 127.
+pub fn git(args: &[&str], cwd: &str) -> (i32, String) {
+    let mut cmd = Command::new("git");
+    cmd.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flash inside the desktop app
+    }
+    let Ok(mut child) = cmd.spawn() else { return (127, String::new()) };
+    let mut stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(s) = stdout.as_mut() {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + GIT_TIMEOUT;
+    let mut wait = Duration::from_millis(1);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(wait);
+                wait = (wait * 2).min(Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let out = reader.join().unwrap_or_default();
+    match status {
+        Some(st) => (st.code().unwrap_or(127), String::from_utf8_lossy(&out).into_owned()),
+        None => (127, String::new()),
+    }
+}
+
+fn git_out(args: &[&str], cwd: &str) -> Option<String> {
+    let (code, out) = git(args, cwd);
+    (code == 0).then(|| out.trim().to_string())
+}
+
+fn git_out_nonempty(args: &[&str], cwd: &str) -> Option<String> {
+    git_out(args, cwd).filter(|s| !s.is_empty())
+}
+
+/// Paths from `git status --porcelain=v1 -z` (renames give the new path).
+pub fn parse_porcelain_z(out: &str) -> Vec<String> {
+    let parts: Vec<&str> = out.split('\0').collect();
+    let mut files = Vec::new();
+    let mut i = 0;
+    while i < parts.len() {
+        let entry = parts[i];
+        i += 1;
+        let chars: Vec<char> = entry.chars().collect();
+        if chars.len() < 4 {
+            continue;
+        }
+        let xy: String = chars[..2].iter().collect();
+        let path: String = chars[3..].iter().collect();
+        if xy.contains('R') || xy.contains('C') {
+            i += 1; // the original path follows; skip it
+        }
+        if xy == "!!" {
+            continue;
+        }
+        files.push(path);
+    }
+    files
+}
+
+/// (base branch name, ref to diff against). Prefers the PR base, then origin's default branch.
+fn detect_base(root: &str, pr_base: Option<&str>) -> (Option<String>, Option<String>) {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(b) = pr_base.filter(|b| !b.is_empty()) {
+        candidates.push(b.to_string());
+    }
+    if let Some(head) = git_out_nonempty(&["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], root)
+        && let Some((_, rest)) = head.split_once('/')
+    {
+        candidates.push(rest.to_string());
+    }
+    candidates.extend(["main", "master", "trunk", "develop"].map(String::from));
+    for name in candidates {
+        for r in [format!("origin/{name}"), name.clone()] {
+            let spec = format!("{r}^{{commit}}");
+            if git_out_nonempty(&["rev-parse", "--verify", "--quiet", &spec], root).is_some() {
+                return (Some(name), Some(r));
+            }
+        }
+    }
+    (None, None)
+}
+
+fn digits(s: Option<String>) -> Option<i64> {
+    s.filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())).and_then(|n| n.parse().ok())
+}
+
+/// Branch, HEAD, upstream, base, commits since base, dirty files and the newest dirty-file mtime.
+pub fn collect_git_info(cwd: &str, pr_base: Option<&str>) -> GitInfo {
+    let mut info = GitInfo::default();
+    let Some(root) = git_out_nonempty(&["rev-parse", "--show-toplevel"], cwd) else { return info };
+    info.is_repo = true;
+    info.repo_root = Some(root.clone());
+    let branch = git_out(&["rev-parse", "--abbrev-ref", "HEAD"], &root);
+    info.branch = branch.filter(|b| b != "HEAD");
+    info.head_sha = git_out_nonempty(&["rev-parse", "HEAD"], &root);
+    info.short_sha = info.head_sha.as_deref().map(|h| first_chars(h, 7));
+    info.upstream = git_out_nonempty(&["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], &root);
+    if info.upstream.is_some() {
+        info.ahead_of_upstream = digits(git_out(&["rev-list", "--count", "@{u}..HEAD"], &root));
+    }
+    (info.base_branch, info.base_ref) = detect_base(&root, pr_base);
+
+    // On the base branch itself, "since base" means commits not pushed yet.
+    let mut since_ref = info.base_ref.clone();
+    if info.branch.is_some() && info.base_branch.is_some() && info.branch == info.base_branch {
+        since_ref = info.upstream.clone();
+    }
+    let mut committed: Vec<String> = Vec::new();
+    if let (Some(since), Some(_)) = (since_ref.as_deref(), info.head_sha.as_deref())
+        && let Some(mb) = git_out_nonempty(&["merge-base", since, "HEAD"], &root)
+    {
+        let range = format!("{mb}..HEAD");
+        let out = git_out(&["diff", "--name-only", &range], &root).unwrap_or_default();
+        committed = py_splitlines(&out).into_iter().filter(|l| !l.trim().is_empty()).map(String::from).collect();
+        let subj = git_out(&["log", "--format=%s", "-n", "10", &range], &root).unwrap_or_default();
+        info.commit_subjects =
+            py_splitlines(&subj).into_iter().filter(|s| !s.trim().is_empty()).map(String::from).collect();
+        info.commits_since_base = digits(git_out(&["rev-list", "--count", &range], &root))
+            .unwrap_or(info.commit_subjects.len() as i64);
+    }
+
+    let (code, out) = git(&["status", "--porcelain=v1", "-z", "--untracked-files=all"], &root);
+    info.dirty_files = if code == 0 { parse_porcelain_z(&out) } else { Vec::new() };
+    let mut seen = HashSet::new();
+    for f in committed.iter().chain(info.dirty_files.iter()) {
+        if seen.insert(f.clone()) {
+            info.changed_files.push(f.clone());
+        }
+    }
+
+    let mut newest: Option<(f64, &String)> = None;
+    for rel in info.dirty_files.iter().take(DIRTY_MTIME_SCAN_MAX) {
+        let Ok(meta) = std::fs::metadata(Path::new(&root).join(rel)) else { continue };
+        let Ok(mtime) = meta.modified() else { continue };
+        let m = match mtime.duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => d.as_secs_f64(),
+            Err(e) => -e.duration().as_secs_f64(),
+        };
+        if newest.is_none_or(|(n, _)| m > n) {
+            newest = Some((m, rel));
+        }
+    }
+    if let Some((m, f)) = newest {
+        let f = f.clone();
+        info.latest_dirty_mtime_iso = Some(iso_from_epoch(m));
+        info.latest_dirty_file = Some(f);
+    }
+    info
+}
+
+// ---------------------------------------------------------------- command shape
+
+re!(ENV_ASSIGN, r"^[A-Za-z_][A-Za-z0-9_]*=\S*$");
+
+pub const READ_ONLY: &[&str] = &[
+    "ls", "cat", "head", "tail", "grep", "egrep", "fgrep", "rg", "ag", "find", "fd", "echo", "printf", "pwd", "wc",
+    "which", "where", "whereis", "type", "file", "stat", "tree", "less", "more", "cd", "pushd", "popd", "git", "gh",
+    "awk", "sort", "uniq", "cut", "tr", "jq", "yq", "diff", "du", "df", "date", "env", "printenv", "sleep", "true",
+    "false", "test", "[", "open", "start", "explorer", "code", "nl", "column", "xargs", "Get-Content",
+    "Get-ChildItem", "Select-String", "dir", "cls", "clear", "history", "ps", "kill", "pkill", "mkdir", "rm", "cp",
+    "mv", "touch", "chmod", "ln", "curl", "wget", "tee", "basename", "dirname", "realpath", "readlink", "sed",
+    "export", "set", "source", ".",
+];
+
+fn read_only(tok: &str) -> bool {
+    READ_ONLY.contains(&tok)
+}
+
+/// Generic shapes per kind (used to keep a command as a check, and to name it when no expected check matches).
+pub const KIND_PATTERNS: &[(&str, &str)] = &[
+    ("e2e", r"\bplaywright\s+test\b|\bcypress\s+run\b|\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test:)?e2e\b"),
+    (
+        "format",
+        concat!(
+            r"\bprettier\b.*--check\b|\bblack\b.*--check\b|\bruff\s+format\b.*--check\b|\bcargo\s+fmt\b.*--check",
+            r"|\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?format:check\b|\bgofmt\s+-l\b|\bbiome\s+format\b"
+        ),
+    ),
+    (
+        "typecheck",
+        concat!(
+            r"\btsc\b|\bvue-tsc\b|\bmypy\b|\bpyright\b|\bbasedpyright\b|\bflow\s+check\b",
+            r"|\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:typecheck|type-check|types|check-types)\b",
+            r"|\bsvelte-check\b"
+        ),
+    ),
+    (
+        "lint",
+        concat!(
+            r"\beslint\b|\bruff\s+check\b|\bruff\b(?!\s+format)|\bflake8\b|\bpylint\b|\bclippy\b",
+            r"|\bgolangci-lint\b|\bbiome\s+(?:lint|check|ci)\b|\bstylelint\b|\bshellcheck\b|\brubocop\b",
+            r"|\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?lint\b|\bmake\s+lint\b|\bnext\s+lint\b|\bgo\s+vet\b"
+        ),
+    ),
+    (
+        "test",
+        concat!(
+            r"\bpytest\b|\bunittest\b|\bjest\b|\bvitest\b|\bmocha\b|\brspec\b|\bphpunit\b",
+            r"|\bcargo\s+(?:test|nextest)\b|\bgo\s+test\b|\bdeno\s+test\b|\bbun\s+test\b|\bmix\s+test\b",
+            r"|\b(?:npm|pnpm|yarn)\s+(?:run\s+)?test\b|\bnpm\s+t\b|\bmake\s+test\b|\bctest\b|\bdotnet\s+test\b",
+            r"|\bgradlew?\s+test\b|\bmvn\s+test\b|\btox\b|\bnox\b|\bswift\s+test\b"
+        ),
+    ),
+    (
+        "build",
+        concat!(
+            r"\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?build\b|\bcargo\s+(?:build|check)\b|\bgo\s+build\b",
+            r"|\bvite\s+build\b|\bnext\s+build\b|\bmake\s+build\b|\bpython3?\s+-m\s+build\b|\bdotnet\s+build\b",
+            r"|\btsup\b|\bwebpack\b|\brollup\s+-c\b|\bgradlew?\s+build\b|\bmvn\s+(?:package|verify)\b",
+            r"|\bswift\s+build\b|\bastro\s+build\b"
+        ),
+    ),
+    ("check", r"\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?check\b|\bmake\s+check\b"),
+    ("verify", r"\bverify\b|\bsmoke\b|\bselftest\b|\bself-test\b"),
+];
+
+// Only `set -o pipefail` (or `set -euo pipefail` and the like) earlier in the command makes a pipeline report
+// the check's failure. `$?` and `PIPESTATUS` read afterwards do not change the exit code the agent saw.
+re!(PIPEFAIL, r"^\s*set\s+(?:[-+][A-Za-z]+\s+)*-[A-Za-z]*o\s+pipefail\b");
+re!(MASK_WORDS, r"^(?:true|:|exit\s+0)\b");
+re!(EXIT_ZERO, r"^exit\s+0\b");
+const SHELL_KEYWORDS: &[&str] = &["if", "then", "elif", "else", "do", "while", "until", "!", "{", "("];
+const CONDITION_WORDS: &[&str] = &["if", "elif", "while", "until"];
+const PREFIX_WORDS: &[&str] = &["sudo", "time", "command", "exec", "nohup", "env"];
+
+/// The program a segment runs: env assignments, `sudo`/`time`/... and shell keywords skipped, path stripped.
+pub fn first_token(segment: &str) -> String {
+    let toks: Vec<&str> = segment.split_whitespace().collect();
+    let Some(t) = toks
+        .iter()
+        .find(|t| !(ENV_ASSIGN.is_match(t) || PREFIX_WORDS.contains(t) || SHELL_KEYWORDS.contains(t)))
+    else {
+        return String::new();
+    };
+    let t = t.trim_matches(|c| c == '\'' || c == '"' || c == '(');
+    let t = t.rsplit('/').next().unwrap_or(t);
+    t.rsplit('\\').next().unwrap_or(t).to_string()
+}
+
+re!(
+    INLINE_CODE,
+    r#"(?s)\b((?:python3?|py|node|ruby|perl|php|deno\s+eval|bun\s+-e)\s+(?:-\S+\s+)*?-[ce])\s+("(?:[^"\\]|\\.)*"|'[^']*')"#
+);
+
+/// End (char index) of a heredoc starting with `<<` at `start`, matching Python's
+/// `<<-?\s*['"]?(\w+)['"]?.*?\n\s*\1\b` (re.S), or None.
+fn heredoc_end(t: &[char], start: usize) -> Option<usize> {
+    let n = t.len();
+    let mut j = start + 2;
+    if j < n && t[j] == '-' {
+        j += 1;
+    }
+    while j < n && t[j].is_whitespace() {
+        j += 1;
+    }
+    if j < n && (t[j] == '\'' || t[j] == '"') {
+        j += 1;
+    }
+    let ws = j;
+    while j < n && is_word(t[j]) {
+        j += 1;
+    }
+    // The delimiter group is greedy; a shorter delimiter is tried only when the longer one never closes.
+    for len in (1..=j - ws).rev() {
+        let delim = &t[ws..ws + len];
+        for k in ws + len..n {
+            if t[k] != '\n' {
+                continue;
+            }
+            let mut m = k + 1;
+            while m < n && t[m].is_whitespace() {
+                m += 1;
+            }
+            if m + len <= n && &t[m..m + len] == delim && (m + len == n || !is_word(t[m + len])) {
+                return Some(m + len);
+            }
+        }
+    }
+    None
+}
+
+fn strip_heredocs(command: &str) -> String {
+    let t: Vec<char> = command.chars().collect();
+    let mut out = String::with_capacity(command.len());
+    let mut i = 0;
+    while i < t.len() {
+        if t[i] == '<'
+            && t.get(i + 1) == Some(&'<')
+            && let Some(end) = heredoc_end(&t, i)
+        {
+            out.push_str(" <<HEREDOC");
+            i = end;
+            continue;
+        }
+        out.push(t[i]);
+        i += 1;
+    }
+    out
+}
+
+/// The command without heredoc bodies and inline interpreter code (`python -c "..."`): those are data, and
+/// words like `pytest` inside them are not a check that ran.
+pub fn clean_command(command: &str) -> String {
+    let cmd = strip_heredocs(command);
+    INLINE_CODE.replace_all(&cmd, "${1} CODE").into_owned()
+}
+
+/// (segments, operator after each segment) for a shell command line. Operators are `&&`, `||`, `;`, `|` and
+/// `&` (background); the last segment's operator is "". Quote-aware; redirections such as `2>&1`, `&>` and
+/// `>|` stay inside their segment; `( ... )` groups are kept whole; `# comments` are dropped. A trailing `;`
+/// or newline counts as the end of the command.
+pub fn shell_split_ops(command: &str) -> (Vec<String>, Vec<String>) {
+    let text: Vec<char> = command.chars().collect();
+    let n = text.len();
+    let mut raw: Vec<(String, &'static str)> = Vec::new();
+    let mut buf = String::new();
+    let mut quote: Option<char> = None;
+    let mut depth: usize = 0;
+    let mut i = 0;
+
+    let flush = |buf: &mut String, raw: &mut Vec<(String, &'static str)>, op: &'static str| {
+        raw.push((buf.trim().to_string(), op));
+        buf.clear();
+    };
+
+    while i < n {
+        let ch = text[i];
+        if let Some(q) = quote {
+            buf.push(ch);
+            if ch == '\\' && q == '"' && i + 1 < n {
+                buf.push(text[i + 1]);
+                i += 2;
+                continue;
+            }
+            if ch == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && i + 1 < n {
+            if text[i + 1] == '\n' {
+                buf.push(' '); // line continuation
+            } else {
+                buf.push(ch);
+                buf.push(text[i + 1]);
+            }
+            i += 2;
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            buf.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '#' && buf.chars().last().is_none_or(char::is_whitespace) {
+            while i < n && text[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '(' {
+            depth += 1;
+        } else if ch == ')' {
+            depth = depth.saturating_sub(1);
+        }
+        if depth == 0 {
+            let next = text.get(i + 1).copied();
+            let prev = buf.chars().last();
+            if (ch == '&' && next == Some('&')) || (ch == '|' && next == Some('|')) {
+                flush(&mut buf, &mut raw, if ch == '&' { "&&" } else { "||" });
+                i += 2;
+                continue;
+            }
+            if ch == '|' && next == Some('&') {
+                flush(&mut buf, &mut raw, "|");
+                i += 2;
+                continue;
+            }
+            if ch == ';' || ch == '\n' {
+                flush(&mut buf, &mut raw, ";");
+                i += 1;
+                continue;
+            }
+            if ch == '|' && prev != Some('>') {
+                flush(&mut buf, &mut raw, "|");
+                i += 1;
+                continue;
+            }
+            if ch == '&' && prev != Some('<') && prev != Some('>') && next != Some('>') {
+                flush(&mut buf, &mut raw, "&");
+                i += 1;
+                continue;
+            }
+        }
+        buf.push(ch);
+        i += 1;
+    }
+    flush(&mut buf, &mut raw, "");
+
+    let mut segs = Vec::new();
+    let mut ops = Vec::new();
+    for (seg, op) in raw {
+        if !seg.is_empty() {
+            // empty pieces (`a &&\n b`, blank lines) keep the operator before them
+            segs.push(seg);
+            ops.push(op.to_string());
+        }
+    }
+    if ops.last().is_some_and(|o| o == ";") {
+        *ops.last_mut().expect("non-empty") = String::new(); // `npm test;` or a trailing newline ends it
+    }
+    (segs, ops)
+}
+
+/// Segments of a cleaned command.
+pub fn split_segments(command: &str) -> Vec<String> {
+    shell_split_ops(&clean_command(command)).0
+}
+
+/// First word of a segment, for messages.
+fn word(seg: &str) -> String {
+    seg.split_whitespace().next().map(String::from).unwrap_or_else(|| seg.trim().to_string())
+}
+
+fn token_or_word(seg: &str) -> String {
+    let t = first_token(seg);
+    if t.is_empty() { word(seg) } else { t }
+}
+
+/// (why the command's exit code is not the check's, or None when it is; index of the last segment of the
+/// check's pipeline). The exit code is trusted only when the check is the last command, or is joined to the
+/// end by `&&` alone: no `;`, `||`, later pipe or trailing `&`, not an `if`/`while`/`until` condition, not
+/// negated with `!`, and a pipe after it only with `set -o pipefail` set earlier.
+pub fn exit_code_note(segs: &[String], ops: &[String], idx: usize) -> (Option<String>, usize) {
+    let seg = &segs[idx];
+    let first = word(seg);
+    if CONDITION_WORDS.contains(&first.as_str()) {
+        return (Some(format!("used as an `{first}` condition, so its exit code is not the command's")), idx);
+    }
+    if first == "!" || seg.starts_with('!') {
+        return (Some("negated with `!`, so the exit code is flipped".into()), idx);
+    }
+    if idx > 0 && ops[idx - 1] == "||" {
+        return (Some("runs only when the command before it fails (`||`), so it may not have run".into()), idx);
+    }
+    let mut j = idx;
+    while j + 1 < segs.len() && ops[j] == "|" {
+        j += 1;
+    }
+    if j > idx && !segs[..idx].iter().any(|s| PIPEFAIL.is_match(s)) {
+        let to = token_or_word(&segs[idx + 1]);
+        return (Some(format!("output piped to `{to}`, so the exit code may be `{to}`'s")), j);
+    }
+    let mut k = j;
+    while k < segs.len() {
+        let op = ops[k].as_str();
+        let nxt = segs.get(k + 1).map(String::as_str).unwrap_or("");
+        if op.is_empty() {
+            return (None, j);
+        }
+        // Python's ops[k - 1] wraps to the last operator when k is 0.
+        let prev = if k == 0 { ops.last().map(String::as_str).unwrap_or("") } else { ops[k - 1].as_str() };
+        if op == "&&" || (op == "|" && (prev == "&&" || prev == "|")) {
+            // `check && a | b` only reaches `a | b` after the check passed, so a failure still surfaces
+            k += 1;
+            continue;
+        }
+        let note = match op {
+            "&" => "runs in the background (`&`), so there is no exit code".to_string(),
+            "||" => {
+                if MASK_WORDS.is_match(nxt.trim()) {
+                    format!("`|| {}` hides the exit code", nxt.trim())
+                } else {
+                    let w = word(nxt);
+                    format!("`|| {w}` runs when it fails, so the exit code may be `{w}`'s")
+                }
+            }
+            "|" => format!("a later pipe to `{}` sets the exit code", token_or_word(nxt)),
+            ";" => {
+                if EXIT_ZERO.is_match(nxt.trim()) {
+                    "`; exit 0` hides the exit code".to_string()
+                } else {
+                    let w = word(nxt);
+                    format!("`{w}` runs after it (`;`), so the exit code is `{w}`'s")
+                }
+            }
+            other => format!("`{other}` after it hides the exit code"),
+        };
+        return (Some(note), j);
+    }
+    (None, j)
+}
+
+re!(
+    INSTALL,
+    concat!(
+        r"^\s*(?:sudo\s+)?(?:npm|pnpm|yarn|bun|pip3?|pipx|uv(?:\s+pip)?|poetry|cargo|go|brew|apt(?:-get)?",
+        r"|gem|composer|dotnet)\s+(?:install|add|i|ci|get|remove|uninstall|update|upgrade|sync|",
+        r"init|create|new)\b"
+    )
+);
+
+/// The kind of check a segment runs, or None (read-only inspection, installs, anything else).
+pub fn classify_segment(segment: &str) -> Option<&'static str> {
+    if read_only(&first_token(segment)) || INSTALL.is_match(segment) {
+        return None;
+    }
+    KIND_PATTERNS.iter().find(|(_, pat)| py_search(pat, segment)).map(|(kind, _)| *kind)
+}
+
+/// What a command checks: its kind, the expected check it runs, why its exit code cannot be trusted, and
+/// the text to show on the card (the check segment and any pipe after it, never the rest of a long
+/// compound command; heredoc bodies and inline code stay out).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckMatch<'a> {
+    pub kind: String,
+    pub expected: Option<&'a ExpectedCheck>,
+    pub note: Option<String>,
+    pub shown: String,
+}
+
+/// The check a command runs, or None when it is not a check (read-only inspection, editing, git...).
+pub fn command_check<'a>(command: &str, expected: &'a [ExpectedCheck]) -> Option<CheckMatch<'a>> {
+    let command = clean_command(command);
+    let (segs, ops) = shell_split_ops(&command);
+    let mut best: Option<(String, Option<&'a ExpectedCheck>, usize)> = None;
+    for (i, seg) in segs.iter().enumerate() {
+        if read_only(&first_token(seg)) {
+            continue;
+        }
+        let exp = expected.iter().find(|e| e.kind != "preview" && e.matches(seg));
+        let kind = match exp {
+            Some(e) => Some(e.kind.clone()),
+            None => classify_segment(seg).map(String::from),
+        };
+        if let Some(kind) = kind.filter(|k| !k.is_empty()) {
+            best = Some((kind, exp, i));
+            if exp.is_some() {
+                break;
+            }
+        }
+    }
+    let (kind, exp, idx) = best?;
+    let (note, last) = exit_code_note(&segs, &ops, idx);
+    let shown = segs[idx..=last]
+        .iter()
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    Some(CheckMatch { kind, expected: exp, note, shown })
+}
+
+// ---------------------------------------------------------------- expected checks
+
+const PM_RUN: &str = r"(?:npm|pnpm|yarn|bun)\s+(?:run(?:-script)?\s+)?";
+const WRAPPERS: &[&str] =
+    &["npx", "bunx", "pnpx", "cross-env", "dotenv", "env", "node", "uv", "poetry", "pipenv", "hatch"];
+const TWO_WORD_TOOLS: &[&str] = &[
+    "cargo", "go", "make", "next", "vite", "turbo", "nx", "deno", "bun", "python", "python3", "py", "dotnet", "mvn",
+    "gradle", "./gradlew", "gradlew", "swift", "mix", "astro", "biome", "ruff", "playwright", "cypress",
+];
+pub const PACKAGE_SCRIPT_KINDS: &[(&str, &str)] = &[
+    ("test", "test"),
+    ("lint", "lint"),
+    ("typecheck", "typecheck"),
+    ("type-check", "typecheck"),
+    ("build", "build"),
+    ("check", "check"),
+    ("e2e", "e2e"),
+    ("test:e2e", "e2e"),
+    ("format:check", "format"),
+];
+re!(TOOL_NAME, r"^[A-Za-z][\w.-]+$");
+
+/// Regexes for the tools a script body or CI `run:` line calls, e.g. 'vitest run' -> `\bvitest\b`.
+pub fn tool_patterns(body: &str) -> Vec<String> {
+    let esc = regex::escape;
+    let mut pats = Vec::new();
+    for seg in split_segments(body) {
+        let mut toks: Vec<&str> = seg.split_whitespace().filter(|t| !ENV_ASSIGN.is_match(t)).collect();
+        while toks.first().is_some_and(|t| WRAPPERS.contains(t)) {
+            toks.remove(0);
+            while toks.first().is_some_and(|t| t.starts_with('-')) {
+                toks.remove(0);
+            }
+            if toks.first() == Some(&"run") {
+                toks.remove(0); // uv run / poetry run
+            }
+        }
+        let Some(first) = toks.first() else { continue };
+        let t0 = first.rsplit('/').next().unwrap_or(first);
+        let pm3 = ["npm", "pnpm", "yarn"].contains(&t0);
+        if read_only(t0) || (pm3 && toks.len() > 1 && ["ci", "install", "i"].contains(&toks[1])) {
+            continue;
+        }
+        if (pm3 || t0 == "bun") && toks.len() >= 2 {
+            let name = if (toks[1] == "run" || toks[1] == "run-script") && toks.len() >= 3 { toks[2] } else { toks[1] };
+            if ["install", "ci", "i", "add"].contains(&name) {
+                continue;
+            }
+            pats.push(format!(r"\b{PM_RUN}{}(?![\w:-])", esc(name)));
+            continue;
+        }
+        if ["python", "python3", "py"].contains(&t0) && toks.len() >= 3 && toks[1] == "-m" {
+            pats.push(format!(r"\b{}\b", esc(toks[2])));
+            continue;
+        }
+        if (t0 == "turbo" || t0 == "nx") && toks.len() >= 3 && toks[1] == "run" {
+            pats.push(format!(r"\b{}\b.*\b{}\b", esc(t0), esc(toks[2])));
+            continue;
+        }
+        if TWO_WORD_TOOLS.contains(&t0) && toks.len() >= 2 && !toks[1].starts_with('-') {
+            pats.push(format!(r"\b{}\b.*\b{}\b", esc(t0), esc(toks[1])));
+            continue;
+        }
+        if TOOL_NAME.is_match(t0) {
+            pats.push(format!(r"\b{}\b", esc(t0)));
+        }
+    }
+    pats
+}
+
+fn dedupe(items: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for i in items {
+        if !out.contains(&i) {
+            out.push(i);
+        }
+    }
+    out
+}
+
+fn package_checks(root: &Path) -> Vec<ExpectedCheck> {
+    let mut out = Vec::new();
+    let p = root.join("package.json");
+    if !p.is_file() {
+        return out;
+    }
+    let Ok(bytes) = std::fs::read(&p) else { return out };
+    let Ok(data) = serde_json::from_str::<serde_json::Value>(&String::from_utf8_lossy(&bytes)) else { return out };
+    let Some(scripts) = data.get("scripts").and_then(|s| s.as_object()) else { return out };
+    let pm = if root.join("pnpm-lock.yaml").is_file() {
+        "pnpm"
+    } else if root.join("yarn.lock").is_file() {
+        "yarn"
+    } else if root.join("bun.lockb").is_file() || root.join("bun.lock").is_file() {
+        "bun"
+    } else {
+        "npm"
+    };
+    let mut taken: HashSet<&str> = HashSet::new();
+    for &(script, kind) in PACKAGE_SCRIPT_KINDS {
+        let Some(body) = scripts.get(script).and_then(|b| b.as_str()) else { continue };
+        if taken.contains(kind) && kind != "check" {
+            continue;
+        }
+        if script == "test" && body.contains("no test specified") {
+            continue;
+        }
+        taken.insert(kind);
+        let mut pats = vec![format!(r"\b{PM_RUN}{}(?![\w:-])", regex::escape(script))];
+        if script == "test" {
+            pats.push(r"\bnpm\s+t\b".to_string());
+        }
+        pats.extend(tool_patterns(body));
+        let hint = if script == "test" { format!("{pm} test") } else { format!("{pm} run {script}") };
+        let name = if kind != "check" {
+            format!("{} ({hint})", kind_label(kind).unwrap_or(script))
+        } else {
+            hint.clone()
+        };
+        out.push(ExpectedCheck {
+            name,
+            kind: kind.into(),
+            source: format!("package.json scripts.{script}"),
+            patterns: dedupe(pats),
+            ci_names: Vec::new(),
+            hint: Some(hint),
+        });
+    }
+    out
+}
+
+/// One job of a GitHub Actions workflow.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowJob {
+    pub id: String,
+    pub name: Option<String>,
+    pub runs: Vec<String>,
+}
+
+re!(JOBS_LINE, r"^jobs:\s*(#.*)?$");
+re!(JOB_ID, r"^([A-Za-z0-9_\-]+)\s*:\s*$");
+re!(JOB_NAME, r"^name\s*:\s*(.+?)\s*$");
+re!(RUN_LINE, r"^(?:-\s+)?run\s*:\s*(.*)$");
+
+fn indent_of(line: &str) -> usize {
+    line.chars().take_while(|c| *c == ' ').count()
+}
+
+fn strip_quotes(s: &str) -> &str {
+    s.trim_matches(|c| c == '\'' || c == '"')
+}
+
+/// Jobs in a GitHub Actions workflow. A small indentation-based reader that understands the subset
+/// workflows use (no anchors, no flow mappings across lines).
+pub fn parse_workflow_jobs(text: &str) -> Vec<WorkflowJob> {
+    let text = text.replace('\t', "  ");
+    let lines = py_splitlines(&text);
+    let n = lines.len();
+    let mut jobs: Vec<WorkflowJob> = Vec::new();
+    let Some(start) = lines.iter().position(|l| JOBS_LINE.is_match(l)) else { return jobs };
+    let mut i = start + 1;
+    let mut job_indent: Option<usize> = None;
+    while i < n {
+        let raw = lines[i];
+        let stripped = raw.trim();
+        if stripped.is_empty() || stripped.starts_with('#') {
+            i += 1;
+            continue;
+        }
+        let indent = indent_of(raw);
+        if indent == 0 {
+            break; // left the jobs block
+        }
+        let ji = *job_indent.get_or_insert(indent);
+        if indent == ji {
+            if let Some(m) = JOB_ID.captures(stripped) {
+                jobs.push(WorkflowJob { id: m[1].to_string(), name: None, runs: Vec::new() });
+            }
+            i += 1;
+            continue;
+        }
+        let Some(cur) = jobs.last_mut() else {
+            i += 1;
+            continue;
+        };
+        if indent == ji + 2
+            && cur.name.is_none()
+            && let Some(m) = JOB_NAME.captures(stripped)
+        {
+            cur.name = Some(strip_quotes(&m[1]).to_string());
+        }
+        if let Some(m) = RUN_LINE.captures(stripped) {
+            let val = m[1].trim();
+            if ["|", ">", "|-", ">-", "|+", ">+", ""].contains(&val) {
+                let base = indent;
+                i += 1;
+                while i < n {
+                    let nxt = lines[i];
+                    if !nxt.trim().is_empty() && indent_of(nxt) <= base {
+                        break;
+                    }
+                    if !nxt.trim().is_empty() {
+                        cur.runs.push(nxt.trim().to_string());
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            cur.runs.push(strip_quotes(val).to_string());
+        }
+        i += 1;
+    }
+    jobs
+}
+
+fn read_text(p: &Path) -> String {
+    std::fs::read(p).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()
+}
+
+fn workflow_checks(root: &Path, known: &mut [ExpectedCheck]) -> Vec<ExpectedCheck> {
+    let mut out = Vec::new();
+    let wf_dir = root.join(".github").join("workflows");
+    let Ok(entries) = std::fs::read_dir(&wf_dir) else { return out };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "yml" || x == "yaml"))
+        .collect();
+    files.sort();
+    for f in files {
+        let fname = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if fname.starts_with("awaito-") {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&f) else { continue };
+        let text = String::from_utf8_lossy(&bytes);
+        for job in parse_workflow_jobs(&text) {
+            let mut label = job.name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| job.id.clone());
+            if label.contains("${{") {
+                label = job.id.clone();
+            }
+            let runs: Vec<&String> = job.runs.iter().filter(|r| !r.is_empty() && !r.starts_with('#')).collect();
+            let mut kinds: Vec<String> = Vec::new();
+            for r in &runs {
+                for seg in split_segments(r) {
+                    if let Some(k) = classify_segment(&seg).filter(|k| *k != "verify") {
+                        kinds.push(k.to_string());
+                    }
+                }
+            }
+            if kinds.is_empty() {
+                let probe = format!("{} {}", job.id.replace(['-', '_'], " "), job.name.clone().unwrap_or_default());
+                let mut k = classify_segment(&probe).map(String::from);
+                if k.is_none() {
+                    let jk = job.id.to_lowercase();
+                    k = ["test", "lint", "typecheck", "build", "e2e"]
+                        .iter()
+                        .find(|kk| jk.contains(*kk))
+                        .map(|s| s.to_string());
+                }
+                let Some(k) = k else { continue }; // deploy, release, labeler...: not a check
+                kinds.push(k);
+            }
+            // Fold into a known check when the job just runs it.
+            let mut folded = false;
+            for r in &runs {
+                let segs = split_segments(r);
+                for pc in known.iter_mut() {
+                    if segs.iter().any(|s| pc.matches(s)) {
+                        if !pc.ci_names.contains(&label) {
+                            pc.ci_names.push(label.clone());
+                        }
+                        folded = true;
+                    }
+                }
+            }
+            if folded {
+                continue;
+            }
+            let kind = kinds[0].clone();
+            let mut pats = Vec::new();
+            for r in &runs {
+                for seg in split_segments(r) {
+                    if classify_segment(&seg).is_some() {
+                        pats.extend(tool_patterns(&seg));
+                    }
+                }
+            }
+            out.push(ExpectedCheck {
+                name: format!("{} (CI job {label})", kind_label(&kind).unwrap_or(&kind)),
+                kind,
+                source: format!(".github/workflows/{fname} job {}", job.id),
+                patterns: dedupe(pats),
+                ci_names: vec![label],
+                hint: runs.first().map(|r| one_line(r, 60)),
+            });
+        }
+    }
+    out
+}
+
+re!(PYTEST_WORD, r"\bpytest\b");
+
+fn has_py_tests(root: &Path) -> bool {
+    for d in ["tests", "test"] {
+        let Ok(entries) = std::fs::read_dir(root.join(d)) else { continue };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".py") && name.len() > 3 && name.starts_with("test") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn python_checks(root: &Path) -> Vec<ExpectedCheck> {
+    let mut out = Vec::new();
+    let pyproject = read_text(&root.join("pyproject.toml"));
+    let setup_cfg = read_text(&root.join("setup.cfg"));
+    let tox = read_text(&root.join("tox.ini"));
+    let has_tests = root.join("tests").is_dir() || root.join("test").is_dir();
+    let pytest_cfg = pyproject.contains("[tool.pytest")
+        || setup_cfg.contains("[tool:pytest]")
+        || tox.contains("[pytest]")
+        || root.join("pytest.ini").is_file()
+        || root.join("conftest.py").is_file();
+    let py_project = !pyproject.is_empty()
+        || !setup_cfg.is_empty()
+        || root.join("setup.py").is_file()
+        || !tox.is_empty()
+        || root.join("requirements.txt").is_file()
+        || has_py_tests(root);
+    if pytest_cfg || (has_tests && py_project) {
+        let runner = if pytest_cfg || PYTEST_WORD.is_match(&format!("{pyproject}{setup_cfg}")) {
+            "pytest"
+        } else {
+            "pytest or unittest"
+        };
+        out.push(ExpectedCheck {
+            name: format!("Python tests ({runner})"),
+            kind: "test".into(),
+            source: if pyproject.is_empty() { "tests/" } else { "pyproject.toml / tests/" }.into(),
+            patterns: [r"\bpytest\b", r"\bunittest\b", r"\btox\b", r"\bnox\b"].map(String::from).to_vec(),
+            ci_names: Vec::new(),
+            hint: Some(if runner == "pytest" { "pytest" } else { "python -m unittest" }.into()),
+        });
+    }
+    let check = |name: &str, kind: &str, source: &str, pat: &str, hint: &str| ExpectedCheck {
+        name: name.into(),
+        kind: kind.into(),
+        source: source.into(),
+        patterns: vec![pat.into()],
+        ci_names: Vec::new(),
+        hint: Some(hint.into()),
+    };
+    if pyproject.contains("[tool.ruff") || root.join("ruff.toml").is_file() || root.join(".ruff.toml").is_file() {
+        out.push(check("Lint (ruff)", "lint", "ruff config", r"\bruff\b(?!\s+format)", "ruff check ."));
+    } else if setup_cfg.contains("[flake8]") || root.join(".flake8").is_file() {
+        out.push(check("Lint (flake8)", "lint", "flake8 config", r"\bflake8\b", "flake8"));
+    }
+    if pyproject.contains("[tool.mypy") || setup_cfg.contains("[mypy") || root.join("mypy.ini").is_file() {
+        out.push(check("Typecheck (mypy)", "typecheck", "mypy config", r"\bmypy\b", "mypy ."));
+    } else if pyproject.contains("[tool.pyright") || root.join("pyrightconfig.json").is_file() {
+        out.push(check("Typecheck (pyright)", "typecheck", "pyright config", r"\bpyright\b", "pyright"));
+    }
+    out
+}
+
+re!(MAKE_TARGET, r"(?m)^([A-Za-z][\w-]*)\s*:(?:[^=]|$)");
+
+fn rust_go_make_checks(root: &Path) -> Vec<ExpectedCheck> {
+    let mut out = Vec::new();
+    let check = |name: &str, kind: &str, source: &str, pat: &str, hint: &str| ExpectedCheck {
+        name: name.into(),
+        kind: kind.into(),
+        source: source.into(),
+        patterns: vec![pat.into()],
+        ci_names: Vec::new(),
+        hint: Some(hint.into()),
+    };
+    if root.join("Cargo.toml").is_file() {
+        out.push(check("Tests (cargo test)", "test", "Cargo.toml", r"\bcargo\s+(?:test|nextest)\b", "cargo test"));
+        out.push(check("Lint (cargo clippy)", "lint", "Cargo.toml", r"\bcargo\s+clippy\b", "cargo clippy"));
+        out.push(check(
+            "Build (cargo check)",
+            "build",
+            "Cargo.toml",
+            r"\bcargo\s+(?:check|build|clippy)\b",
+            "cargo check",
+        ));
+    }
+    if root.join("go.mod").is_file() {
+        out.push(check("Tests (go test)", "test", "go.mod", r"\bgo\s+test\b", "go test ./..."));
+    }
+    let mut mk = read_text(&root.join("Makefile"));
+    if mk.is_empty() {
+        mk = read_text(&root.join("makefile"));
+    }
+    if !mk.is_empty() {
+        let targets: HashSet<String> = MAKE_TARGET.captures_iter(&mk).map(|c| c[1].to_string()).collect();
+        for (t, kind) in [("test", "test"), ("lint", "lint"), ("check", "check"), ("build", "build")] {
+            if targets.contains(t) {
+                out.push(check(
+                    &format!("{} (make {t})", kind_label(kind).unwrap_or(kind)),
+                    kind,
+                    "Makefile",
+                    &format!(r"\bmake\s+(?:-\S+\s+)*{t}\b"),
+                    &format!("make {t}"),
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Make targets that duplicate a package script of the same kind are dropped.
+fn merge_same_kind(primary: Vec<ExpectedCheck>, extra: Vec<ExpectedCheck>) -> Vec<ExpectedCheck> {
+    let kinds: HashSet<String> = primary.iter().map(|c| c.kind.clone()).collect();
+    let mut out = primary;
+    out.extend(extra.into_iter().filter(|c| !(kinds.contains(&c.kind) && c.source == "Makefile")));
+    out
+}
+
+re!(DEPLOY_CHECK, r"(?i)vercel|netlify|cloudflare|pages|render|railway|fly|deploy|preview");
+const DEPLOY_CONFIGS: &[&str] = &[
+    "vercel.json", "netlify.toml", "wrangler.toml", "wrangler.json", "wrangler.jsonc", "render.yaml", "fly.toml",
+    "railway.json", "railway.toml",
+];
+
+/// Every check this repo expects, in card order.
+pub fn detect_expected_checks(repo_root: &Path, pr: Option<&PrInfo>) -> Vec<ExpectedCheck> {
+    let mut extra = python_checks(repo_root);
+    extra.extend(rust_go_make_checks(repo_root));
+    let mut base = merge_same_kind(package_checks(repo_root), extra);
+    let ci = workflow_checks(repo_root, &mut base); // CI jobs that just run a known check fold into it
+    base.extend(ci);
+    let has_deploy_cfg = DEPLOY_CONFIGS.iter().any(|f| repo_root.join(f).is_file());
+    let pr_deploy =
+        pr.is_some_and(|p| !p.deploys.is_empty() || p.checks.iter().any(|c| DEPLOY_CHECK.is_match(&c.name)));
+    if has_deploy_cfg || pr_deploy {
+        base.push(ExpectedCheck::new(
+            "Preview deploy",
+            "preview",
+            if pr_deploy { "PR deploy check or comment" } else { "deploy config in repo" },
+        ));
+    }
+    base
+}
+
+// ---------------------------------------------------------------- CI cross-check
+
+fn ci_for<'a>(check: Option<&ExpectedCheck>, kind: Option<&str>, pr: Option<&'a PrInfo>) -> Vec<&'a CiCheck> {
+    let Some(pr) = pr.filter(|p| !p.checks.is_empty()) else { return Vec::new() };
+    let names: Vec<String> = check.map(|c| c.ci_names.iter().map(|n| n.to_lowercase()).collect()).unwrap_or_default();
+    let hits: Vec<&CiCheck> = pr
+        .checks
+        .iter()
+        .filter(|c| {
+            let cn = c.name.to_lowercase();
+            names.iter().any(|n| cn == *n || cn.starts_with(&format!("{n} ")) || cn.starts_with(&format!("{n}(")))
+        })
+        .collect();
+    if !hits.is_empty() || !names.is_empty() {
+        return hits;
+    }
+    let Some(kind) = kind.filter(|k| *k != "verify" && *k != "preview") else { return Vec::new() };
+    let words: Vec<&str> = match kind {
+        "test" => vec!["test"],
+        "lint" => vec!["lint", "clippy", "ruff", "eslint"],
+        "typecheck" => vec!["type", "tsc", "mypy"],
+        "build" => vec!["build"],
+        "e2e" => vec!["e2e", "playwright", "cypress"],
+        "format" => vec!["format", "prettier", "fmt"],
+        "check" => vec!["check"],
+        other => vec![other],
+    };
+    pr.checks.iter().filter(|c| words.iter().any(|w| c.name.to_lowercase().contains(w))).collect()
+}
+
+/// "CI: fail" beats "CI: pending" beats "CI: pass"; None when CI did not run it.
+pub fn ci_label(runs: &[&CiCheck]) -> Option<&'static str> {
+    let outs: Vec<&str> = runs.iter().map(|r| r.outcome()).collect();
+    if outs.contains(&"fail") {
+        Some("CI: fail")
+    } else if outs.contains(&"pending") {
+        Some("CI: pending")
+    } else if outs.contains(&"pass") {
+        Some("CI: pass")
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------- the four states
+
+fn ts_of(c: &CommandRun) -> Option<&str> {
+    nonempty(&c.ended_at).or(nonempty(&c.started_at))
+}
+
+/// When the check started; a run that began before a code change did not test that change, even if it
+/// finished after it.
+fn start_of(c: &CommandRun) -> Option<&str> {
+    nonempty(&c.started_at).or(nonempty(&c.ended_at))
+}
+
+/// True when the committed tree differs between `sha` and HEAD (`git diff --quiet <sha>..HEAD` exits
+/// non-zero). An unknown commit or a git error also counts as changed: nothing is assumed.
+pub fn code_changed_since(repo_root: Option<&str>, sha: &str) -> bool {
+    let Some(root) = repo_root.filter(|r| !r.is_empty()) else { return true };
+    let range = format!("{sha}..HEAD");
+    git(&["diff", "--quiet", &range, "--"], root).0 != 0
+}
+
+fn same_sha(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a.filter(|s| !s.is_empty()), b.filter(|s| !s.is_empty())) {
+        (Some(a), Some(b)) => {
+            let (a, b) = (a.to_lowercase(), b.to_lowercase());
+            a.starts_with(&b) || b.starts_with(&a)
+        }
+        _ => false,
+    }
+}
+
+fn effective_last_edit(session: Option<&SessionRecord>, git: &GitInfo) -> (Option<String>, Option<String>) {
+    let mut edit = session.and_then(|s| nonempty(&s.last_edit_at)).map(String::from);
+    let mut source = edit.as_ref().map(|_| "agent edit".to_string());
+    if let Some(disk) = nonempty(&git.latest_dirty_mtime_iso) {
+        let start = session.and_then(|s| nonempty(&s.started_at)).map_or(f64::NEG_INFINITY, |s| tsv(Some(s)));
+        let d = tsv(Some(disk));
+        if d >= start && d > tsv(edit.as_deref()) + 1.0 {
+            edit = Some(disk.to_string());
+            source = Some(match nonempty(&git.latest_dirty_file) {
+                Some(f) => format!("file on disk ({f})"),
+                None => "file on disk".into(),
+            });
+        }
+    }
+    (edit, source)
+}
+
+fn derive_state(pr: Option<&PrInfo>, git: &GitInfo, deploys: &[DeployLink]) -> String {
+    let has = |kind: &str| deploys.iter().any(|d| d.kind == kind);
+    let s = match pr.map(|p| p.state.as_str()) {
+        Some("MERGED") => {
+            if has("live") {
+                "Merged, live"
+            } else {
+                "Merged"
+            }
+        }
+        Some("OPEN") if pr.is_some_and(|p| p.is_draft) => {
+            if has("preview") {
+                "On preview"
+            } else {
+                "Pushed (draft PR)"
+            }
+        }
+        Some("OPEN") => {
+            if has("preview") {
+                "In review, on preview"
+            } else {
+                "In review"
+            }
+        }
+        Some("CLOSED") => "PR closed without merge",
+        _ if git.upstream.is_some() && git.ahead_of_upstream == Some(0) => "Pushed",
+        _ => "Written",
+    };
+    s.to_string()
+}
+
+fn state_detail(git: &GitInfo) -> Option<String> {
+    let mut bits = Vec::new();
+    match git.ahead_of_upstream {
+        Some(n) if n != 0 => bits.push(format!("{n} local commit{} not pushed", if n != 1 { "s" } else { "" })),
+        _ if git.upstream.is_none() && git.is_repo && git.branch.is_some() => bits.push("branch not pushed".into()),
+        _ => {}
+    }
+    if !git.dirty_files.is_empty() {
+        let n = git.dirty_files.len();
+        bits.push(format!("{n} uncommitted file{}", plural(n)));
+    }
+    (!bits.is_empty()).then(|| bits.join(", "))
+}
+
+fn what_changed(pr: Option<&PrInfo>, git: &GitInfo) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(p) = pr.filter(|p| !p.title.is_empty()) {
+        out.push(p.title.clone());
+    }
+    let subjects: Vec<&String> = git.commit_subjects.iter().filter(|s| pr.is_none_or(|p| **s != p.title)).collect();
+    if !subjects.is_empty() {
+        let shown: Vec<&String> = subjects.iter().take(3).copied().collect();
+        let total = git.commit_subjects.len() as i64;
+        let more = if git.commits_since_base <= total {
+            total - shown.len() as i64
+        } else {
+            git.commits_since_base - shown.len() as i64
+        };
+        let mut line =
+            format!("Commits: {}", shown.iter().map(|s| one_line(s, 70)).collect::<Vec<_>>().join("; "));
+        if more > 0 {
+            line.push_str(&format!(" (+{more} more)"));
+        }
+        out.push(line);
+    }
+    if !git.changed_files.is_empty() {
+        let n = git.changed_files.len();
+        let shown: Vec<String> = git.changed_files.iter().take(5).map(|f| format!("`{f}`")).collect();
+        let mut line = format!("{n} file{} changed: {}", plural(n), shown.join(", "));
+        if n > 5 {
+            line.push_str(&format!(" (+{} more)", n - 5));
+        }
+        out.push(line);
+    }
+    if out.is_empty() {
+        out.push("No changes found in git".into());
+    }
+    out
+}
+
+struct Group<'s> {
+    exp: Option<ExpectedCheck>,
+    kind: String,
+    runs: Vec<(&'s CommandRun, Option<String>, String)>,
+}
+
+/// Build the evidence. `git` and `expected` are collected when None; `now` defaults to the current time.
+pub fn build_evidence(
+    cwd: &str,
+    session: Option<&SessionRecord>,
+    pr: Option<&PrInfo>,
+    git: Option<GitInfo>,
+    expected: Option<Vec<ExpectedCheck>>,
+    now: Option<&str>,
+) -> HandoffEvidence {
+    build_evidence_with(cwd, session, pr, git, expected, now, &code_changed_since)
+}
+
+/// [`build_evidence`] with the HEAD-drift check injected (tests replace `git diff --quiet`).
+pub fn build_evidence_with(
+    cwd: &str,
+    session: Option<&SessionRecord>,
+    pr: Option<&PrInfo>,
+    git: Option<GitInfo>,
+    expected: Option<Vec<ExpectedCheck>>,
+    now: Option<&str>,
+    changed_since: &dyn Fn(Option<&str>, &str) -> bool,
+) -> HandoffEvidence {
+    let git = git.unwrap_or_else(|| collect_git_info(cwd, pr.and_then(|p| p.base_ref.as_deref())));
+    let root = PathBuf::from(nonempty(&git.repo_root).unwrap_or(cwd));
+    let expected = expected.unwrap_or_else(|| detect_expected_checks(&root, pr));
+    let generated = now.filter(|n| !n.is_empty()).map(String::from).unwrap_or_else(now_iso);
+    let (edit_at, edit_source) = effective_last_edit(session, &git);
+    let edit_v = tsv(edit_at.as_deref());
+
+    // Group check commands by what they check; the latest run of each decides its bucket.
+    let mut groups: Vec<Group> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    for c in session.map(|s| s.commands.as_slice()).unwrap_or(&[]) {
+        let Some(m) = command_check(&c.command, &expected) else { continue };
+        let key = match m.expected {
+            Some(e) => e.name.clone(),
+            None => format!("cmd:{}", one_line(if m.shown.is_empty() { &c.command } else { &m.shown }, 200)),
+        };
+        let gi = *index.entry(key).or_insert_with(|| {
+            groups.push(Group { exp: m.expected.cloned(), kind: m.kind.clone(), runs: Vec::new() });
+            groups.len() - 1
+        });
+        groups[gi].runs.push((c, m.note, m.shown));
+    }
+
+    let mut ran: Vec<CheckEntry> = Vec::new();
+    let mut unverified: Vec<CheckEntry> = Vec::new();
+    let mut covered: HashSet<String> = HashSet::new();
+    for g in &mut groups {
+        g.runs.sort_by(|a, b| tsv(ts_of(a.0)).total_cmp(&tsv(ts_of(b.0))));
+        let (c, note, shown) = g.runs.last().expect("a group has runs");
+        let exp = g.exp.as_ref();
+        let name = match exp {
+            Some(e) => e.name.clone(),
+            None => kind_label(&g.kind).unwrap_or("Check").to_string(),
+        };
+        let ci = ci_label(&ci_for(exp, Some(&g.kind), pr)).unwrap_or("local only");
+        let at = ts_of(c).map(String::from);
+        let shown_cmd = if shown.is_empty() { &c.command } else { shown };
+        let mut entry = CheckEntry {
+            name,
+            kind: Some(g.kind.clone()),
+            command: Some(one_line(&redact_text(shown_cmd), 90)),
+            exit_code: c.exit_code,
+            status: Some(c.status.as_str().to_string()),
+            at,
+            ci: Some(ci.to_string()),
+            runs: g.runs.len() as u32,
+            source: exp.map(|e| e.source.clone()),
+            ..Default::default()
+        };
+        if let Some(e) = exp {
+            covered.insert(e.name.clone());
+        }
+        let start = start_of(c);
+        if c.status == CommandStatus::Unknown || (c.exit_code.is_none() && c.status != CommandStatus::Failed) {
+            entry.reason = Some("no exit code in the session log".into());
+            unverified.push(entry);
+        } else if let Some(n) = note {
+            entry.reason = Some(n.clone());
+            unverified.push(entry);
+        } else if edit_at.is_some() && tsv(start) < edit_v {
+            let mut when = fmt_time(start, false);
+            if let (Some(_), Some(end)) = (nonempty(&c.started_at), nonempty(&c.ended_at))
+                && tsv(Some(end)) >= edit_v
+            {
+                when = format!("{when} to {}", fmt_time(Some(end), false));
+            }
+            let mut reason = format!("ran {when}, code changed {}", fmt_time(edit_at.as_deref(), false));
+            if let Some(src) = edit_source.as_deref().filter(|s| *s != "agent edit") {
+                reason.push_str(&format!(" ({src})"));
+            }
+            entry.reason = Some(reason);
+            unverified.push(entry);
+        } else if let (Some(h), Some(head)) = (nonempty(&c.head), nonempty(&git.head_sha))
+            && !same_sha(Some(h), Some(head))
+            && changed_since(git.repo_root.as_deref(), h)
+        {
+            let now_short = nonempty(&git.short_sha).map(String::from).unwrap_or_else(|| first_chars(head, 7));
+            entry.reason = Some(format!("ran at {}, HEAD is now {now_short}", first_chars(h, 7)));
+            unverified.push(entry);
+        } else {
+            ran.push(entry);
+        }
+    }
+
+    let pr_head = pr.and_then(|p| nonempty(&p.head_sha));
+    let head_mismatch = matches!((pr_head, nonempty(&git.head_sha)), (Some(a), Some(b)) if a != b);
+    let short_display = git.short_sha.clone().unwrap_or_else(|| "None".into());
+
+    let mut not_run: Vec<CheckEntry> = Vec::new();
+    for exp in &expected {
+        if exp.kind == "preview" {
+            if pr.is_some_and(|p| p.deploys.iter().any(|d| d.kind == "preview")) {
+                continue;
+            }
+            let reason = if pr.is_some() { "no preview URL found on the PR" } else { "no PR, so no preview to check" };
+            not_run.push(CheckEntry {
+                name: exp.name.clone(),
+                kind: Some("preview".into()),
+                origin: "expected".into(),
+                reason: Some(reason.into()),
+                source: Some(exp.source.clone()),
+                ..Default::default()
+            });
+            continue;
+        }
+        if covered.contains(&exp.name) {
+            continue;
+        }
+        let ci_runs = if exp.ci_names.is_empty() { Vec::new() } else { ci_for(Some(exp), Some(&exp.kind), pr) };
+        let label = ci_label(&ci_runs);
+        if let Some(label @ ("CI: pass" | "CI: fail")) = label {
+            let names: BTreeSet<&str> = ci_runs.iter().map(|r| r.name.as_str()).collect();
+            let joined = names.into_iter().collect::<Vec<_>>().join(", ");
+            let mut entry = CheckEntry {
+                name: exp.name.clone(),
+                kind: Some(exp.kind.clone()),
+                origin: "ci".into(),
+                ci: Some(label.into()),
+                status: Some(if label == "CI: pass" { "ci-pass" } else { "ci-fail" }.into()),
+                command: Some(first_chars(&joined, 90)),
+                source: Some(exp.source.clone()),
+                ..Default::default()
+            };
+            if head_mismatch {
+                entry.reason = Some(format!(
+                    "CI ran on PR head `{}`, local HEAD is `{short_display}`",
+                    first_chars(pr_head.unwrap_or(""), 7)
+                ));
+                unverified.push(entry);
+            } else if !git.dirty_files.is_empty() && label == "CI: pass" {
+                let n = git.dirty_files.len();
+                entry.reason = Some(format!(
+                    "CI tested the pushed commit; {n} uncommitted local file{} {} not in it, not run locally",
+                    plural(n),
+                    if n != 1 { "are" } else { "is" }
+                ));
+                unverified.push(entry);
+            } else {
+                entry.reason = Some("not run locally".into());
+                ran.push(entry);
+            }
+            continue;
+        }
+        not_run.push(CheckEntry {
+            name: exp.name.clone(),
+            kind: Some(exp.kind.clone()),
+            origin: "expected".into(),
+            source: Some(exp.source.clone()),
+            command: exp.hint.clone(),
+            reason: (label == Some("CI: pending")).then(|| "CI still running".to_string()),
+            ..Default::default()
+        });
+    }
+
+    if head_mismatch {
+        unverified.insert(
+            0,
+            CheckEntry {
+                name: "PR head".into(),
+                origin: "git".into(),
+                reason: Some(format!(
+                    "PR head is `{}` but local HEAD is `{short_display}`: push or pull before trusting CI results",
+                    first_chars(pr_head.unwrap_or(""), 7)
+                )),
+                ..Default::default()
+            },
+        );
+    }
+
+    let claims: Vec<String> = session.map(|s| s.claims.iter().map(|c| redact_text(&c.text)).collect()).unwrap_or_default();
+    let claims = claims[claims.len().saturating_sub(CLAIMS_ON_CARD)..].to_vec();
+    let todos: Vec<String> = session
+        .map(|s| {
+            s.todos
+                .iter()
+                .filter(|t| t.status == "pending" || t.status == "in_progress")
+                .map(|t| redact_text(&t.text))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let deploys: Vec<DeployLink> = pr.map(|p| p.deploys.clone()).unwrap_or_default();
+    let reviewers: Vec<String> = pr.map(|p| p.requested_reviewers.clone()).unwrap_or_default();
+    let (waiting, next_person) = if reviewers.is_empty() {
+        ("Unassigned".to_string(), "Unassigned".to_string())
+    } else {
+        let who = reviewers.iter().map(|r| format!("@{r}")).collect::<Vec<_>>().join(", ");
+        (format!("{who} for review, since {}", fmt_time(Some(&generated), true)), who)
+    };
+
+    let local_ran = ran.iter().any(|e| e.origin == "local");
+    let age = if head_mismatch {
+        "Unverified: local HEAD differs from PR HEAD".to_string()
+    } else if unverified.iter().any(|e| e.origin == "local" && e.reason.as_deref().is_some_and(|r| r.starts_with("ran ")))
+    {
+        "Unverified: code changed after the last check run".to_string()
+    } else if local_ran {
+        format!("Fresh (matches HEAD {})", nonempty(&git.short_sha).unwrap_or("?"))
+    } else if !unverified.is_empty() {
+        "Unverified: no exit code for the checks that ran".to_string()
+    } else {
+        "No checks ran in this session".to_string()
+    };
+
+    HandoffEvidence {
+        state: derive_state(pr, &git, &deploys),
+        state_detail: state_detail(&git),
+        what_changed: what_changed(pr, &git),
+        generated_at: generated,
+        pr: pr.cloned(),
+        deploys,
+        ran,
+        unverified,
+        not_run,
+        agent_says: claims,
+        still_open: todos,
+        waiting_on: waiting,
+        expected_result_date: "Not set".into(),
+        next_person,
+        evidence_age: age,
+        effective_last_edit_at: edit_at,
+        last_edit_source: edit_source,
+        session_agent: session.map(|s| s.agent.clone()),
+        session_id: session.map(|s| s.session_id.clone()),
+        session_path: session.map(|s| s.path.clone()),
+        git,
+        expected,
+    }
+}
