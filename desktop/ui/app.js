@@ -90,7 +90,7 @@ const S = {
   /* setup of all repos of one owner */
   bulk: null,
   sess: 'loading', diffs: {}, filter: 'all', sel: 0, note: null,
-  cur: null, curLogin: null, phase: 'loading', viewMode: 'preview', card: null, rv: null, warnings: [], waitOpts: [], dateOpts: [],
+  cur: null, curLogin: null, phase: 'loading', viewMode: 'preview', card: null, rv: null, warnings: [], waitOpts: [], dateOpts: [], pick: null, calOn: false, calMonth: null, calFocus: 0, waitExtra: [],
   postErr: '', posted: null, updated: false, refreshed: false, cardErr: '',
   st: null,
   /* agent folders: rows from the app, the agent being added, the last error, and a change not yet scanned */
@@ -790,8 +790,8 @@ function editForm() {
     <label class="f"><span>What changed</span><input data-f="what_changed" value="${esc(joinList(c.what_changed))}" spellcheck="false"></label>
     <label class="f"><span>Still open</span><input data-f="still_open" value="${esc(joinList(c.still_open))}" spellcheck="false"></label>
     <div class="two">
-      <button class="cyc" data-act="wait" aria-label="Change who it waits on"><span class="k">Waiting on</span><span class="cv">${esc(shortWait(c.waiting_on))}</span>${ic('cycle', 'sm')}</button>
-      <button class="cyc" data-act="date" aria-label="Change expected date"><span class="k">Result by</span><span class="cv">${esc(c.expected_result_date || 'Not set')}</span>${ic('cycle', 'sm')}</button>
+      <button class="cyc" data-act="wait" aria-haspopup="menu" aria-expanded="${S.pick === 'wait'}" aria-label="Change who it waits on"><span class="k">Waiting on</span><span class="cv">${esc(shortWait(c.waiting_on))}</span>${ic('chev', 'sm')}</button>
+      <button class="cyc" data-act="date" aria-haspopup="dialog" aria-expanded="${S.pick === 'date'}" aria-label="Change expected date"><span class="k">Result by</span><span class="cv">${esc(c.expected_result_date || 'Not set')}</span>${ic('chev', 'sm')}</button>
     </div>
   </div>`;
 }
@@ -848,6 +848,136 @@ function cycleOpts(card, pr) {
   const uniq = a => [...new Set(a.filter(Boolean))];
   const byWho = a => a.filter((v, i) => a.findIndex(x => shortWait(x) === shortWait(v)) === i);
   return { wait: byWho(uniq(people)), date: uniq(dates) };
+}
+/* ---------- Waiting on / Result by pickers: one popover, sized to the room left above the dock ---------- */
+const DOCK_H = 64;
+const startOfDay = d => new Date(d.getFullYear(), d.getMonth(), d.getDate());
+const addDays = (d, n) => new Date(d.getFullYear(), d.getMonth(), d.getDate() + n);
+const addMonths = (d, n) => new Date(d.getFullYear(), d.getMonth() + n, 1);
+const MONTHS_LONG = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+/* labels are "Mon 14 Dec"; read one back as the next such date from today */
+function parseDayLabel(v) {
+  const m = /^[A-Z][a-z]{2} (\d{1,2}) ([A-Z][a-z]{2})$/.exec(String(v || '')); if (!m) return null;
+  const mo = MONTHS.indexOf(m[2]); if (mo < 0) return null;
+  const t = startOfDay(new Date());
+  let d = new Date(t.getFullYear(), mo, +m[1]);
+  if (d < addDays(t, -31)) d = new Date(t.getFullYear() + 1, mo, +m[1]);
+  return d;
+}
+function waitGroups() {
+  const c = S.card, pr = c.pr || {}, seen = new Set(), add = (arr, v) => { const k = shortWait(v).toLowerCase(); if (!seen.has(k)) { seen.add(k); arr.push(v); } };
+  const rev = [], ppl = [], you = [];
+  (pr.requested_reviewers || []).forEach(p => add(rev, `@${p} for review`));
+  if (pr.author) add(ppl, `@${pr.author}`);
+  (S.waitExtra || []).forEach(v => add(ppl, v));
+  const owner = S.cur && S.cur.repo && S.cur.repo.owner;
+  (owner ? ownerLogins(owner) : []).forEach(l => add(you, `@${l}`));
+  const cur = c.waiting_on && !/^unassigned$/i.test(c.waiting_on) && !seen.has(shortWait(c.waiting_on).toLowerCase()) ? [c.waiting_on] : [];
+  return [['Current', cur], ['Reviewers', rev], ['On this PR', ppl], ['Your logins', you], ['', ['Unassigned']]].filter(g => g[1].length);
+}
+function dateOpts() {
+  const t = startOfDay(new Date()), out = [['Not set', '']], seen = new Set(['Not set']);
+  const push = (v, hint) => { if (!seen.has(v)) { seen.add(v); out.push([v, hint]); } else if (hint) { const o = out.find(x => x[0] === v); if (o && !o[1]) o[1] = hint; } };
+  push(dayLabel(t), 'Today');
+  push(dayLabel(addDays(t, 1)), 'Tomorrow');
+  nextWorkdays(3).forEach(v => push(v, ''));
+  const mon = addDays(t, ((8 - t.getDay()) % 7) || 7);
+  push(dayLabel(mon), 'Next week');
+  push(dayLabel(addDays(t, 14)), 'In 2 weeks');
+  return out;
+}
+function pickRow(v, cur, hint = '') {
+  const on = v === cur;
+  return `<div class="mrow" aria-current="${on}"><button class="mi" role="menuitemradio" aria-checked="${on}" data-act="pick-val" data-v="${esc(v)}">${on ? ic('check', 'sm') : '<span></span>'}<span class="t1">${esc(v)}</span>${hint ? `<span class="hint">${esc(hint)}</span>` : ''}</button></div>`;
+}
+function paintPick() {
+  const m = $('#pmenu'), c = S.card; if (!m || !S.pick || !c) return;
+  S.calOn = false;
+  if (S.pick === 'wait') {
+    const cur = c.waiting_on || 'Unassigned';
+    m.setAttribute('role', 'menu'); m.setAttribute('aria-label', 'Waiting on');
+    m.innerHTML = `<div class="pscroll">${waitGroups().map(([lab, vs]) => `<div class="mgrp">${lab ? `<p class="mlab">${lab}</p>` : ''}${vs.map(v => pickRow(v, cur)).join('')}</div>`).join('')}</div>
+      <form class="padd" data-form="wait-add"><input id="waitIn" placeholder="Someone else, like @maya" spellcheck="false" autocomplete="off" aria-label="Someone else"><button class="btn sm" data-act="wait-add" type="button">Add</button></form>`;
+  } else {
+    const cur = c.expected_result_date || 'Not set';
+    m.setAttribute('role', 'dialog'); m.setAttribute('aria-label', 'Result by');
+    const custom = cur !== 'Not set' && !dateOpts().some(o => o[0] === cur);
+    m.innerHTML = `<div class="pscroll"><div class="mgrp">${dateOpts().map(([v, h]) => pickRow(v, cur, h)).join('')}${custom ? pickRow(cur, cur, 'Picked') : ''}</div>
+      <div class="mgrp"><div class="mrow"><button class="mi" data-act="cal-open">${ic('calendar', 'sm')}<span class="t1">Pick a date</span>${ic('chev', 'sm go')}</button></div></div></div>`;
+  }
+  placePick();
+  const f = m.querySelector('[aria-checked="true"]') || m.querySelector('button'); if (f) f.focus({ preventScroll: true });
+  if (f) f.scrollIntoView({ block: 'nearest' });
+}
+function showCal() {
+  const cur = parseDayLabel(S.card.expected_result_date);
+  S.calMonth = addMonths(cur || new Date(), 0);
+  S.calFocus = (cur || startOfDay(new Date())).getTime();
+  paintCal();
+}
+function paintCal() {
+  const m = $('#pmenu'); if (!m) return;
+  S.calOn = true;
+  const mo = S.calMonth, t = startOfDay(new Date()), sel = parseDayLabel(S.card.expected_result_date);
+  const first = new Date(mo.getFullYear(), mo.getMonth(), 1), lead = (first.getDay() + 6) % 7; /* weeks start on Monday */
+  const start = addDays(first, -lead), cells = [];
+  for (let i = 0; i < 42; i++) {
+    const d = addDays(start, i), out = d.getMonth() !== mo.getMonth(), past = d < t;
+    const on = sel && sameDay(d, sel), today = sameDay(d, t), foc = d.getTime() === S.calFocus;
+    cells.push(`<button class="cday${out ? ' out' : ''}${today ? ' today' : ''}" role="gridcell" data-act="cal-day" data-t="${d.getTime()}" aria-selected="${!!on}" ${past ? 'disabled' : ''} tabindex="${foc ? 0 : -1}" aria-label="${DAYS[d.getDay()]} ${d.getDate()} ${MONTHS_LONG[d.getMonth()]}${today ? ', today' : ''}">${d.getDate()}</button>`);
+  }
+  const canBack = addMonths(mo, -1) >= addMonths(t, -1) && !(mo.getFullYear() === t.getFullYear() && mo.getMonth() === t.getMonth());
+  m.innerHTML = `<div class="cal">
+    <div class="chead"><button class="ghost cnav" data-act="cal-back" aria-label="Back to the list">${ic('back', 'sm')}</button><span class="cmon" aria-live="polite">${MONTHS_LONG[mo.getMonth()]} ${mo.getFullYear()}</span>
+      <button class="ghost cnav" data-act="cal-nav" data-d="-1" aria-label="Previous month" ${canBack ? '' : 'disabled'}>${ic('back', 'sm')}</button><button class="ghost cnav" data-act="cal-nav" data-d="1" aria-label="Next month">${ic('back', 'sm flip')}</button></div>
+    <div class="cgrid" role="grid">${['Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa', 'Su'].map(w => `<span class="cwd" aria-hidden="true">${w}</span>`).join('')}${cells.join('')}</div>
+  </div>`;
+  placePick();
+  const f = m.querySelector('.cday[tabindex="0"]:not([disabled])') || m.querySelector('.cday[aria-selected="true"]') || m.querySelector('.cday.today') || m.querySelector('.cday:not([disabled])');
+  if (f) f.focus({ preventScroll: true });
+}
+/* open below the chip when it fits, else above; never past the dock or the title bar, the list scrolls instead */
+function placePick() {
+  const m = $('#pmenu'), btn = $(`[data-act="${S.pick}"]`); if (!m || !btn) return closePick();
+  const r = btn.getBoundingClientRect(), w = $('#win').getBoundingClientRect(), top0 = $('.tbar').getBoundingClientRect().bottom + 8;
+  const below = w.bottom - DOCK_H - 8 - (r.bottom + 6), above = r.top - 6 - top0;
+  m.hidden = false; m.style.maxHeight = 'none'; m.style.top = '0px'; m.style.bottom = 'auto';
+  m.style.width = `${Math.max(280, Math.round(r.width))}px`;
+  m.style.left = `${Math.round(Math.min(r.left, w.right - 12 - Math.max(280, r.width)) - w.left)}px`; m.style.right = 'auto';
+  const need = m.scrollHeight, down = need <= below || below >= above, room = Math.max(160, Math.floor(down ? below : above));
+  const h = Math.min(need, room);
+  m.style.maxHeight = `${room}px`;
+  m.style.top = `${Math.round((down ? r.bottom + 6 : r.top - 6 - h) - w.top)}px`;
+  m.dataset.side = down ? 'down' : 'up';
+}
+function togglePick(kind, btn) {
+  if (S.pick === kind) return closePick();
+  toggleLoginMenu(null);
+  S.pick = kind; syncPickChips(); paintPick();
+}
+function closePick(refocus) {
+  const m = $('#pmenu'); const k = S.pick; S.pick = null; S.calOn = false;
+  if (m) { m.hidden = true; m.innerHTML = ''; }
+  syncPickChips();
+  if (refocus && k) { const b = $(`[data-act="${k}"]`); if (b) b.focus(); }
+}
+function syncPickChips() { $$('[data-act="wait"],[data-act="date"]').forEach(b => b.setAttribute('aria-expanded', String(S.pick === b.dataset.act))); }
+function setPick(v) {
+  const k = S.pick, c = S.card; if (!k || !c) return;
+  const field = k === 'wait' ? 'waiting_on' : 'expected_result_date';
+  closePick(true);
+  if (c[field] === v) return;
+  c[field] = v;
+  render(false);
+  rerender();
+  const b = $(`[data-act="${k}"]`); if (b) b.focus();
+}
+function addWaitCustom() {
+  const i = $('#waitIn'); if (!i) return;
+  let v = i.value.trim(); if (!v) return i.focus();
+  if (/^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(v)) v = '@' + v;
+  S.waitExtra = [...new Set([...(S.waitExtra || []), v])];
+  setPick(v);
 }
 function takeDraft(d) {
   S.card = d.draft.card; S.rv = d.view; S.warnings = d.draft.warnings || [];
@@ -1130,6 +1260,7 @@ document.addEventListener('scroll', e => { if (e.target.id === 'pvb') pvEnd(e.ta
 /* keyboard actions repaint in place: no fade, no resize motion */
 let viaKey = false;
 function render(fade) {
+  if (S.pick && S.screen !== 'card') closePick();
   const key = S.screen + (S.screen === 'card' ? S.phase : '');
   const out = { setup: scrSetup, bulk: scrBulk, sessions: scrSessions, card: scrCard, stale: scrStale, folders: scrFolders }[S.screen]();
   const fromW = panel.offsetWidth, fromH = panel.offsetHeight;
@@ -1184,6 +1315,7 @@ document.addEventListener('click', e => {
   const b = t.closest('button');
   /* a click anywhere outside the switcher closes it */
   if (S.lmenu && !t.closest('#lmenu') && !(b && b.dataset.act === 'login')) toggleLoginMenu(null);
+  if (S.pick && !t.closest('#pmenu') && !(b && (b.dataset.act === 'wait' || b.dataset.act === 'date'))) closePick();
   if (S.menu && !t.closest('#menu') && !t.closest('#lmenu') && !(b && b.dataset.act === 'menu')) toggleMenu(false);
   const row = t.closest('.srow:not(.sk)');
   if (row) { S.sel = +row.dataset.i; paintSel(); return openRow(S.sel); }
@@ -1213,8 +1345,13 @@ document.addEventListener('click', e => {
   if (a === 'filter') { const o = ['all', 'claude', 'codex']; S.filter = o[(o.indexOf(S.filter) + 1) % 3]; S.sel = 0; return render(false); }
   if (a === 'open-sel') return openRow(S.sel);
   if (a === 'rescan') { dropRepoData(); loadAccess(true); return goSessions(); }
-  if (a === 'wait') return cycle('waiting_on', S.waitOpts);
-  if (a === 'date') return cycle('expected_result_date', S.dateOpts);
+  if (a === 'wait' || a === 'date') return togglePick(a, b);
+  if (a === 'pick-val') return setPick(b.dataset.v);
+  if (a === 'cal-open') return showCal();
+  if (a === 'cal-back') return paintPick();
+  if (a === 'cal-nav') { S.calMonth = addMonths(S.calMonth, +b.dataset.d); return paintCal(); }
+  if (a === 'cal-day') return setPick(dayLabel(new Date(+b.dataset.t)));
+  if (a === 'wait-add') return addWaitCustom();
   if (a === 'post') return post();
   if (a === 'refresh') return refreshCard();
 });
@@ -1236,6 +1373,29 @@ document.addEventListener('keydown', e => {
       e.preventDefault(); const bs = $$('#lmenu button'), i = bs.indexOf(document.activeElement);
       const n = e.key === 'ArrowDown' ? (i + 1) % bs.length : (i - 1 + bs.length) % bs.length; if (bs[n]) bs[n].focus();
     }
+    return;
+  }
+  if (S.pick) {
+    const m = $('#pmenu');
+    if (e.key === 'Escape') { e.preventDefault(); if (S.calOn) return paintPick(); return closePick(true); }
+    if (e.key === 'Enter' && e.target.id === 'waitIn') { e.preventDefault(); return addWaitCustom(); }
+    if (S.calOn && e.target.classList.contains('cday') && /^Arrow|^Page|^Home$|^End$/.test(e.key)) {
+      e.preventDefault();
+      const d0 = new Date(+e.target.dataset.t), step = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -7, ArrowDown: 7 }[e.key];
+      let d = step ? addDays(d0, step) : e.key === 'PageUp' ? new Date(d0.getFullYear(), d0.getMonth() - 1, d0.getDate()) : e.key === 'PageDown' ? new Date(d0.getFullYear(), d0.getMonth() + 1, d0.getDate())
+        : e.key === 'Home' ? addDays(d0, -((d0.getDay() + 6) % 7)) : addDays(d0, 6 - ((d0.getDay() + 6) % 7));
+      const t = startOfDay(new Date()); if (d < t) d = t;
+      S.calFocus = d.getTime();
+      if (d.getMonth() !== S.calMonth.getMonth() || d.getFullYear() !== S.calMonth.getFullYear()) { S.calMonth = addMonths(d, 0); return paintCal(); }
+      const nb = m.querySelector(`.cday[data-t="${d.getTime()}"]`); if (nb) { m.querySelectorAll('.cday').forEach(x => x.tabIndex = -1); nb.tabIndex = 0; nb.focus(); }
+      return;
+    }
+    if (!S.calOn && (e.key === 'ArrowDown' || e.key === 'ArrowUp') && e.target.id !== 'waitIn') {
+      e.preventDefault(); const bs = $$('#pmenu .mi'), i = bs.indexOf(document.activeElement);
+      const n = e.key === 'ArrowDown' ? (i + 1) % bs.length : (i - 1 + bs.length) % bs.length; if (bs[n]) { bs[n].focus(); bs[n].scrollIntoView({ block: 'nearest' }); }
+      return;
+    }
+    if (e.key === 'Tab' && m && !m.contains(document.activeElement)) return closePick();
     return;
   }
   if (e.key === 'Escape' && !$('#toast').hidden) { e.preventDefault(); return hideToast(); }
@@ -1275,7 +1435,8 @@ window.addEventListener('resize', () => { setWidth(); refit(); });
 setTheme(); setWidth(); initWinCtl();
 /* the login picker is placed under its chip, so any scroll or resize closes it */
 document.addEventListener('scroll', e => { if (S.lmenu && !(e.target.closest && e.target.closest('#lmenu'))) toggleLoginMenu(null); }, true);
-window.addEventListener('resize', () => { if (S.lmenu) toggleLoginMenu(null); });
+window.addEventListener('resize', () => { if (S.lmenu) toggleLoginMenu(null); if (S.pick) closePick(); });
+document.addEventListener('scroll', e => { if (S.pick && !(e.target.closest && e.target.closest('#pmenu'))) closePick(); }, true);
 
 /* boot: paint the inbox from the last scan at once, then scan again (cached by file time), then read
    setup states and which GitHub login sees each repo in the background */
