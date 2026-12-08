@@ -115,7 +115,7 @@ h1{font-size:var(--fs-h1);line-height:1.22;letter-spacing:-.02em}
 
 /* buttons */
 .btn{height:38px;padding:0 15px;border-radius:var(--r-sm);border:1px solid var(--line);display:inline-flex;align-items:center;gap:9px;font-size:var(--fs);font-weight:500;color:var(--fg);white-space:nowrap;background:var(--panel)}
-.btn:hover,.btn:focus-visible{border-color:var(--line-2)}
+.btn:hover{opacity:.85}
 .btn.sm{height:30px;padding:0 10px;font-size:13.5px;gap:6px}
 .btn.fill{background:var(--fill);color:var(--fill-ink);border-color:transparent}
 .btn.acc{background:var(--acc);color:var(--acc-ink);border-color:transparent}
@@ -124,16 +124,16 @@ h1{font-size:var(--fs-h1);line-height:1.22;letter-spacing:-.02em}
 .btn[disabled]{opacity:.5;cursor:default}
 .btn[disabled]:hover{opacity:.5}
 .ghost{color:var(--fg-2);display:inline-flex;align-items:center;gap:6px;font-size:14px;height:30px;padding:0 6px;border-radius:var(--r-xs);border:1px solid transparent}
-.ghost:hover,.ghost:focus-visible{color:var(--fg);border-color:var(--line)}
+.ghost:hover{opacity:.75}
 
 /* setup */
 .repo{display:grid;grid-template-columns:32px minmax(0,1fr) auto;gap:14px;align-items:center;padding:12px 14px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--sunk);width:100%;text-align:left}
-.repo:hover,.repo:focus-visible{border-color:var(--line-2)}
+.repo:hover{opacity:.85}
 .repo .end{display:flex;align-items:center;gap:8px;color:var(--fg-3);font-size:14px}
 
 /* sessions */
 .cyc{height:34px;padding:0 12px;border-radius:var(--r-sm);border:1px solid var(--line);display:inline-flex;align-items:center;gap:8px;font-size:14px;background:var(--sunk);white-space:nowrap}
-.cyc:hover,.cyc:focus-visible{border-color:var(--line-2)}
+.cyc:hover{opacity:.85}
 .cyc .ic{color:var(--fg-3)}
 .srow{cursor:pointer;position:relative;grid-template-columns:var(--disc) minmax(0,1fr) var(--c-pr) var(--srt)}
 .sgroup+.sgroup{margin-top:22px}
@@ -154,7 +154,7 @@ h1{font-size:var(--fs-h1);line-height:1.22;letter-spacing:-.02em}
 .seg button{height:30px;padding:0 12px;border-radius:7px;display:flex;align-items:center;gap:6px;font-size:14px;color:var(--fg-2);border:1px solid transparent}
 .seg button[aria-selected="true"]{color:var(--fg);border-color:var(--line-2);background:var(--raise)}
 .back{width:34px;height:34px;border-radius:var(--r-sm);border:1px solid var(--line);display:grid;place-items:center;color:var(--fg-2);flex:none;margin-top:1px}
-.back:hover,.back:focus-visible{border-color:var(--line-2);color:var(--fg)}
+.back:hover{opacity:.75}
 .split{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:28px;align-items:start}
 :root[data-w="1024"] .split{gap:22px}
 .rcol{display:grid;gap:12px}
@@ -374,3 +374,36 @@ button{user-select:none;-webkit-user-select:none}
 .btn.fill[disabled],.btn.acc[disabled],.btn.fill[disabled]:hover,.btn.acc[disabled]:hover{background:var(--raise);color:var(--fg-3);border-color:var(--line);opacity:1}
 .skel{background:var(--line-2)}
 .sk .disc{border-color:var(--line-2)}
+
+/* ---------- Multi-repo: header switcher, owner groups, setup of many repos ---------- */
+.win{position:relative}
+.wsw{display:flex;align-items:center;gap:6px;height:28px;padding:0 8px 0 9px;border:1px solid var(--line);border-radius:var(--r-xs);color:var(--fg-2);font-size:13px;white-space:nowrap}
+.wsw:hover{opacity:.8}
+.wsw .repo-n{max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wsw[aria-expanded="true"]{color:var(--fg);border-color:var(--line-2)}
+.menu{position:absolute;top:44px;right:12px;z-index:10;width:400px;max-height:calc(100vh - 128px);overflow:auto;padding:6px;border:1px solid var(--line-2);border-radius:var(--r);background:var(--panel);font-size:15px}
+.menu[hidden]{display:none}
+.mgrp+.mgrp{border-top:1px solid var(--line);margin-top:6px;padding-top:6px}
+.mrow{display:flex;align-items:center;gap:2px;border-radius:var(--r-xs)}
+.mrow[aria-current="true"]{background:var(--raise)}
+.mi{flex:1;min-width:0;display:grid;grid-template-columns:16px minmax(0,1fr);align-items:center;column-gap:10px;padding:7px 8px;border-radius:var(--r-xs);text-align:left;color:var(--fg);font-size:15px}
+.mi>.ic{color:var(--fg-3)}
+.mi .t1{font-weight:400;line-height:1.35}
+.mi .t2{font-size:14px;line-height:1.35}
+.mh .mi .t1{font-weight:500}
+.mi:hover,.mic:hover{opacity:.75}
+.mi[disabled]{opacity:.5}
+.mic{width:30px;height:30px;flex:none;display:grid;place-items:center;border-radius:var(--r-xs);color:var(--fg-3)}
+.mic[aria-pressed="true"]{color:var(--fg)}
+.mrow .ghost{margin-right:4px}
+.mrow .cyc.sm,.mrow .lg{margin-right:6px}
+.mlab{font-size:14px;color:var(--fg-3);padding:6px 8px 4px}
+.cyc.sm{height:28px;padding:0 9px;gap:6px;font-size:14px}
+.lg{font-size:14px;color:var(--fg-3);white-space:nowrap}
+.hacts{display:flex;align-items:center;gap:10px;flex:none}
+.hacts .btn{height:34px;font-size:14px;padding:0 12px}
+div.sec-l{min-height:28px}
+.sec-l .ghost{font-weight:400;font-size:14px}
+.gnote{font-weight:400;font-size:14px;color:var(--fg-3);white-space:nowrap}
+.t2 .rn{color:var(--fg-2);font-weight:500}
+.cmp .frow .t2{white-space:normal}

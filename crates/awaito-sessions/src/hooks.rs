@@ -79,6 +79,12 @@ fn git_dir(start: &str) -> Option<(PathBuf, PathBuf)> {
     None
 }
 
+/// The common git dir of the repo that holds `start` (the `.git` folder of the main checkout, shared by its
+/// linked worktrees), read without running git. None when `start` is not in a repo.
+pub fn common_git_dir(start: &str) -> Option<PathBuf> {
+    git_dir(start).map(|(_, common)| resolve_lenient(&common))
+}
+
 /// Every checkout of the repo that holds `start`: the main checkout and each linked worktree (`git worktree
 /// add`, which T3 Code, Conductor and Cursor use), read from `<common git dir>/worktrees/*/gitdir` without
 /// running git. Only folders that still exist are returned, main checkout first. Empty when `start` is not in

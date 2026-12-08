@@ -335,7 +335,7 @@ fn slug_variants(cwd: &str) -> Vec<String> {
 }
 
 /// The first `cwd` field in a Claude Code transcript, reading at most `max_lines` lines.
-fn first_cwd(jsonl: &Path, max_lines: usize) -> Option<String> {
+pub(crate) fn first_cwd(jsonl: &Path, max_lines: usize) -> Option<String> {
     use std::io::BufRead;
     let f = std::fs::File::open(jsonl).ok()?;
     let mut reader = std::io::BufReader::new(f);

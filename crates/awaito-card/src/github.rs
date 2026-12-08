@@ -45,7 +45,7 @@ static DEPLOY_CHECK: LazyLock<Regex> = LazyLock::new(|| {
 static LIVE_WORDS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:production|prod|live)\b").unwrap());
 static OWNER_REPO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^https?://[^/]+/([^/]+/[^/]+)/pull/\d+").unwrap());
 static LOGIN_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$").unwrap());
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,38})(?:\[bot\])?$").unwrap());
 
 const PROVIDERS: &[(&str, &str)] = &[
     ("vercel", "Vercel"), ("netlify", "Netlify"), ("pages.dev", "Cloudflare Pages"), ("cloudflare", "Cloudflare Pages"),
@@ -78,15 +78,53 @@ pub trait CommandRunner {
     fn which(&self, program: &str) -> Option<PathBuf>;
 }
 
-/// The real runner: `std::process` with a timeout.
-#[derive(Debug, Clone)]
+/// The real runner: `std::process` with a timeout, plus extra environment for every command it runs (for
+/// example `GH_TOKEN` to act as one signed-in GitHub account without switching the active one).
+#[derive(Clone)]
 pub struct SystemRunner {
     pub timeout: Duration,
+    env: Vec<(String, String)>,
+    /// When set, every command runs here, whatever folder the caller asks for.
+    fixed_cwd: Option<PathBuf>,
+}
+
+impl SystemRunner {
+    /// Add `key=value` to the environment of every command this runner starts.
+    #[must_use]
+    pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.push((key.into(), value.into()));
+        self
+    }
+
+    /// Run every command in `dir`, ignoring the folder a caller passes. A runner that carries a token uses a
+    /// neutral folder, so the git calls gh makes never read a repo's own `.git/config` with the token set.
+    #[must_use]
+    pub fn with_fixed_cwd(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.fixed_cwd = Some(dir.into());
+        self
+    }
+
+    /// The folder every command runs in, when fixed.
+    pub fn fixed_cwd(&self) -> Option<&Path> {
+        self.fixed_cwd.as_deref()
+    }
+}
+
+/// Debug names the extra variables but never prints their values: they can hold a token.
+impl std::fmt::Debug for SystemRunner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let keys: Vec<&str> = self.env.iter().map(|(k, _)| k.as_str()).collect();
+        f.debug_struct("SystemRunner")
+            .field("timeout", &self.timeout)
+            .field("env", &keys)
+            .field("fixed_cwd", &self.fixed_cwd)
+            .finish()
+    }
 }
 
 impl Default for SystemRunner {
     fn default() -> Self {
-        SystemRunner { timeout: GH_TIMEOUT }
+        SystemRunner { timeout: GH_TIMEOUT, env: Vec::new(), fixed_cwd: None }
     }
 }
 
@@ -100,8 +138,11 @@ impl CommandRunner for SystemRunner {
             .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if let Some(dir) = cwd {
+        if let Some(dir) = self.fixed_cwd.as_deref().or(cwd) {
             cmd.current_dir(dir);
+        }
+        for (k, v) in &self.env {
+            cmd.env(k, v);
         }
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -478,12 +519,21 @@ impl<R: CommandRunner> GhClient<R> {
 
     /// [`Self::fetch_pr_info`] with GitHub Deployments optional.
     pub fn fetch_pr_info_with(&self, cwd: &Path, pr: Option<&str>, with_deployments: bool) -> Option<PrInfo> {
+        self.fetch_pr_info_in(cwd, None, pr, with_deployments)
+    }
+
+    /// [`Self::fetch_pr_info_with`] for `repo` (`owner/repo`, passed as `-R`) when given. With a repo the
+    /// PR must be named: gh cannot find the current branch's PR from outside the checkout.
+    pub fn fetch_pr_info_in(&self, cwd: &Path, repo: Option<&str>, pr: Option<&str>, with_deployments: bool) -> Option<PrInfo> {
         if !self.gh_available() {
             return None;
         }
         let mut args = vec!["pr", "view"];
         if let Some(p) = pr.filter(|p| !p.is_empty()) {
             args.push(p);
+        }
+        if let Some(r) = repo.filter(|r| !r.is_empty()) {
+            args.extend(["-R", r]);
         }
         args.extend(["--json", PR_FIELDS]);
         let data = self.gh_json(&args, Some(cwd))?;
@@ -852,6 +902,17 @@ mod tests {
         assert_eq!(json_chunks("[1] garbage").len(), 1);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn system_runner_env_reaches_the_command_and_stays_out_of_debug() {
+        let r = SystemRunner::default().with_env("AWAITO_TEST_SECRET", "s3cret-value");
+        let out = r.run(&["sh".into(), "-c".into(), "printf %s \"$AWAITO_TEST_SECRET\"".into()], None, None);
+        assert_eq!(out.stdout, "s3cret-value");
+        let dbg = format!("{r:?}");
+        assert!(dbg.contains("AWAITO_TEST_SECRET"), "{dbg}");
+        assert!(!dbg.contains("s3cret"), "{dbg}");
+    }
+
     #[test]
     fn system_runner_missing_binary_and_io() {
         let r = SystemRunner::default();
@@ -860,7 +921,7 @@ mod tests {
         if cfg!(unix) {
             let out = r.run(&["sh".into(), "-c".into(), "cat; echo err >&2; exit 3".into()], None, Some("hi"));
             assert_eq!(out, CmdOutput::new(3, "hi", "err\n"));
-            let slow = SystemRunner { timeout: Duration::from_millis(200) };
+            let slow = SystemRunner { timeout: Duration::from_millis(200), ..Default::default() };
             let out = slow.run(&["sh".into(), "-c".into(), "sleep 5".into()], None, None);
             assert_eq!(out.code, 124);
         }
