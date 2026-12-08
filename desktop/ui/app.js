@@ -730,6 +730,12 @@ function goSessions() {
   loadView();
 }
 function paintSel() { $$('#slist .srow').forEach(r => r.setAttribute('aria-selected', String(+r.dataset.i === S.sel))); const b = $('#openBtn'); if (b) b.outerHTML = openBtn(); }
+/* Open a GitHub link in the default browser; the button press is the feedback, a failure says why */
+function openUrl(url) {
+  if (!url) return;
+  invoke('open_url', { url }).catch(e => toast('Could not open the link', errText(e)));
+}
+
 /* ---------- Toast: one at a time, auto-hides, click or swipe down to dismiss ---------- */
 /* toastT = time left to live, goneT = fade-out finishing; kept apart so one never cancels or fires over the other */
 let toastT = 0, goneT = 0, toastHover = false;
@@ -739,10 +745,13 @@ function hideToast() {
   el.classList.remove('on'); el.style.transform = '';
   clearTimeout(goneT); goneT = setTimeout(() => { el.hidden = true; }, 160);
 }
-function toast(title, body = '', ms = 4500) {
+/* opts.url adds an "Open" button that opens the link in the default browser; opts.ok swaps the warning icon for a check */
+function toast(title, body = '', ms = 4500, opts = {}) {
   const el = $('#toast'); if (!el) return;
   clearTimeout(toastT); clearTimeout(goneT);
-  el.innerHTML = `${ic('alert', 'sm')}<span class="tx"><b>${esc(title)}</b>${body ? `<span>${esc(body)}</span>` : ''}</span>`;
+  const go = opts.url ? `<button class="btn sm go" data-act="open-url" data-url="${esc(opts.url)}" aria-label="${esc(opts.aria || 'Open on GitHub')}"><span>${esc(opts.label || 'Open')}</span>${ic('ext', 'sm')}</button>` : '';
+  el.classList.toggle('ok', !!opts.ok);
+  el.innerHTML = `${ic(opts.ok ? 'check' : 'alert', 'sm')}<span class="tx"><b>${esc(title)}</b>${body ? `<span>${esc(body)}</span>` : ''}</span>${go}`;
   el.style.transform = '';
   el.hidden = false;
   el.classList.remove('on'); void el.offsetWidth; el.classList.add('on');
@@ -754,10 +763,11 @@ function toast(title, body = '', ms = 4500) {
   let y0 = null;
   el.addEventListener('pointerenter', () => { toastHover = true; clearTimeout(toastT); });
   el.addEventListener('pointerleave', () => { toastHover = false; if (el.classList.contains('on') && y0 === null) { clearTimeout(toastT); toastT = setTimeout(hideToast, 2000); } });
-  el.addEventListener('pointerdown', e => { y0 = e.clientY; el.setPointerCapture(e.pointerId); el.style.transition = 'none'; });
+  el.addEventListener('pointerdown', e => { if (e.target.closest('button')) return; y0 = e.clientY; el.setPointerCapture(e.pointerId); el.style.transition = 'none'; });
   el.addEventListener('pointermove', e => { if (y0 !== null) el.style.transform = `translate(-50%, ${Math.max(0, e.clientY - y0)}px)`; });
   el.addEventListener('pointerup', e => {
-    const dy = y0 === null ? 0 : e.clientY - y0; y0 = null; el.style.transition = '';
+    if (y0 === null) return; /* the press began on the Open button */
+    const dy = e.clientY - y0; y0 = null; el.style.transition = '';
     if (dy > 24 || Math.abs(dy) < 4) hideToast(); else el.style.transform = '';
   });
   el.addEventListener('pointercancel', () => { y0 = null; el.style.transition = ''; el.style.transform = ''; });
@@ -822,7 +832,7 @@ function pvInner() {
 function ghHead() {
   const gh = (S.cur && (S.curLogin || activeLogin())) || '', login = gh || 'you';
   const edited = S.cur && S.cur.card;
-  const ed = edited ? `<i class="sep"></i><span class="ghc-ed">edited${ic('chev')}</span>` : '';
+  const ed = edited ? `<i class="sep"></i><span class="ghc-ed">edited${ic('chev')}</span>${edited.url ? `<button class="lnk ghc-open" data-act="open-url" data-url="${esc(edited.url)}" aria-label="Open the posted comment on GitHub"><span>Open</span>${ic('ext', 'sm')}</button>` : ''}` : '';
   return `<div class="ghc-h">${av(gh, 'gh')} <b>${esc(login)}</b> <span>${edited ? 'updates the comment' : 'commented now'}</span> ${ed}<span class="ghc-k">${ic('kebab')}</span></div>`;
 }
 function previewBox() {
@@ -1082,6 +1092,8 @@ async function post() {
     r.pr.card = { comment_id: p.result.id, url: p.result.url, sha: c.commit_sha, posted_at: new Date().toISOString(), stale: false,
       counts: { ran: c.ran.length, not_run: c.not_run.length, unverified: c.unverified.length }, body: '' };
     r.card = r.pr.card;
+    if (p.result.url) toast(S.updated ? `Comment updated on PR #${r.pr.number}` : `Comment posted on PR #${r.pr.number}`,
+      `${r.repo.name} #issuecomment-${p.result.id}`, 8000, { ok: true, url: p.result.url, aria: 'Open the comment on GitHub' });
   } catch (e) {
     if (my !== seq) return;
     S.phase = 'edit'; S.postErr = errText(e);
@@ -1103,7 +1115,7 @@ function scrPost() {
     const left = `<div class="post"><span class="ring">${ic('check')}</span><div class="head flush"><h1>Your card is on PR #${n}</h1><p class="sub">Reviewers on the PR can read it&nbsp;now.</p></div>
       <div><p class="sec-l">What happens next</p><div class="list nx">${next.map((t, i) => `<div class="row"><span class="n">${i + 1}</span><span class="t1">${t}</span></div>`).join('')}</div></div></div>`;
     const rc = `<div class="list rcpt">
-      <div class="kv"><span class="k">Comment</span><span class="v"><span class="mono">#issuecomment-${esc(p.result.id)}</span></span><button class="btn sm" data-act="copy" data-copy="url" aria-label="Copy the comment link">${ic('copy', 'sm')}<span>Copy</span></button></div>
+      <div class="kv"><span class="k">Comment</span><span class="v"><button class="lnk mono" data-act="open-url" data-url="${esc(p.result.url)}" title="${esc(p.result.url)}">#issuecomment-${esc(p.result.id)}</button></span><span class="bt2"><button class="btn sm" data-act="copy" data-copy="url" aria-label="Copy the comment link">${ic('copy', 'sm')}<span>Copy</span></button><button class="btn sm" data-act="open-url" data-url="${esc(p.result.url)}" aria-label="Open the comment on GitHub"><span>Open</span>${ic('ext', 'sm')}</button></span></div>
       <div class="kv"><span class="k">Commit</span><span class="v">${ic('commit', 'sm')}<code>${esc(short(p.sha))}</code><span class="dim">${esc(p.subject || '')}</span></span></div>
       <div class="kv"><span class="k">Posted</span><span class="v">${S.updated ? 'Updated today' : 'Today'} at ${now}${(p.login || S.curLogin || activeLogin()) ? ` as @${esc(p.login || S.curLogin || activeLogin())}` : ''}</span></div>
       <div class="kv"><span class="k">Secrets</span><span class="v">${p.secrets_removed ? 'Removed before posting' : 'None found in the text'}</span></div>
@@ -1112,7 +1124,7 @@ function scrPost() {
     body = `<div class="g2">${left}<div><p class="sec-l">Receipt</p>${rc}</div></div>`;
   }
   const d = posting ? dock('pulse', '2', 'of 3 steps done', `<button class="btn fill" disabled>Posting ${RET}</button>`)
-    : dock('ok', '1', `comment on PR #${n}`, `<button class="btn fill" data-act="to-sessions">Back to sessions ${RET}</button>`);
+    : dock('ok', '1', `comment on PR #${n}`, `${S.posted && S.posted.result.url ? `<button class="btn" data-act="open-url" data-url="${esc(S.posted.result.url)}"><span>Open on GitHub</span>${ic('ext', 'sm')}</button>` : ''}<button class="btn fill" data-act="to-sessions">Back to sessions ${RET}</button>`);
   return { w: PW, html: prog(3, { allDone: !posting }) + `<div class="pbody">${body}</div>`, dock: d };
 }
 
@@ -1399,6 +1411,7 @@ document.addEventListener('click', e => {
   if (a === 'rm-folder') return removeFolder(+b.dataset.i);
   if (a === 'to-repo') return toRepo();
   if (a === 'copy') return copyFrom(b);
+  if (a === 'open-url') return openUrl(b.dataset.url);
   if (a === 'filter') { const o = ['all', 'claude', 'codex']; S.filter = o[(o.indexOf(S.filter) + 1) % 3]; S.sel = 0; return render(false); }
   if (a === 'open-sel') return openRow(S.sel);
   if (a === 'rescan') { dropRepoData(); loadAccess(true); return goSessions(); }
