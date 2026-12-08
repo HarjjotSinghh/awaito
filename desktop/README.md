@@ -17,6 +17,7 @@ A small Tauri 2 app for reviewing agent sessions and posting handoff cards. It l
 - Pin a repo to sort it first. Mute a repo to hide it from All; muted repos stay in the switcher and unmute with one click.
 - Each owner uses a GitHub login from `gh auth status`. By default it is a login that can see the repo; click the login chip to cycle through the others. Posting runs `gh` with that login's token in its environment for one command. The token is never stored or logged, and the active `gh` account is never switched.
 - A repo with no GitHub remote says "Cards post to GitHub PRs only". A repo no signed-in login can see says so on its row before you draft.
+- Owners, logins and people in the card pickers show their GitHub avatars, loaded from github.com. Offline, or for a name GitHub does not know, the first letter shows instead.
 - Setup writes only the hook and workflow files. It never commits or pushes in your repos.
 - Pins, mutes, the chosen view and the chosen logins are saved in `state.json` in the app config folder, next to the discovery cache.
 

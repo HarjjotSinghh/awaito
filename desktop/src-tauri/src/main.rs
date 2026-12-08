@@ -718,6 +718,40 @@ async fn compare(
     .await
 }
 
+/// Only a plain https link on github.com may leave the app; anything else is refused.
+fn checked_github_url(url: &str) -> Res<String> {
+    let ok = url.len() <= 2048
+        && url.starts_with("https://github.com/")
+        && url.chars().all(|c| c.is_ascii_graphic() && !matches!(c, '"' | '\'' | '`' | '<' | '>' | '\\' | '^' | '|' | '{' | '}'));
+    if ok { Ok(url.to_string()) } else { Err(ApiError::new("bad_url", "only github.com links open from here")) }
+}
+
+/// Open a GitHub link (a posted comment) in the default browser.
+#[tauri::command]
+async fn open_url(url: String) -> Res<()> {
+    let url = checked_github_url(&url)?;
+    blocking(move || {
+        #[cfg(target_os = "macos")]
+        let mut cmd = std::process::Command::new("open");
+        #[cfg(target_os = "windows")]
+        let mut cmd = {
+            let mut c = std::process::Command::new("rundll32");
+            c.arg("url.dll,FileProtocolHandler");
+            c
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let mut cmd = std::process::Command::new("xdg-open");
+        cmd.arg(&url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| ApiError::new("open_failed", format!("could not open the browser: {e}")))
+    })
+    .await
+}
+
 /// Claude Code and Codex run `<this binary> hook claude|codex` on every hook event when the desktop app
 /// installed the hook and `awaito` is not on PATH (`hooks::hook_command` falls back to the running
 /// executable). Those calls must record the event and exit: never start Tauri or open a window.
@@ -778,6 +812,7 @@ fn main() {
             draft,
             render,
             post,
+            open_url,
             compare,
             agent_folders,
             add_agent_folder,
@@ -792,6 +827,24 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_plain_github_links_open() {
+        let ok = "https://github.com/acme/web/pull/2#issuecomment-7531386891";
+        assert_eq!(checked_github_url(ok).unwrap(), ok);
+        for bad in [
+            "http://github.com/acme/web",
+            "https://github.com.evil.io/x",
+            "https://evil.io/https://github.com/",
+            "file:///etc/passwd",
+            "https://github.com/a b",
+            "https://github.com/a\"&calc",
+            "https://github.com/a\nb",
+            "",
+        ] {
+            assert!(checked_github_url(bad).is_err(), "{bad} must be refused");
+        }
+    }
 
     #[test]
     fn hook_args_never_start_the_app() {

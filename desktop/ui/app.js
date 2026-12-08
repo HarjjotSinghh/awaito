@@ -10,6 +10,21 @@ const ic = (id, cls = '') => `<svg class="ic ${cls}" aria-hidden="true"><use hre
 /* Agent logos are real brand marks (filled, b-* symbols); every other icon is a stroked line icon. */
 const BRANDS = new Set(['claude', 'codex', 'cursor', 'gemini', 'copilot', 'opencode', 'amp', 'cline', 'windsurf', 'kiro', 'roo', 'goose', 'kilo']);
 const brand = (a, cls = '') => BRANDS.has(a) ? `<svg class="ic brand ${cls}" aria-hidden="true"><use href="#b-${a}"/></svg>` : ic('term', cls);
+/* GitHub avatar for a user or org login. The first letter shows until the image loads and stays if it fails
+   (offline, or a name GitHub does not know). One size per login, so every place shares one cached image.
+   People are round, owners (users or orgs) are rounded squares. */
+const GH_LOGIN = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/;
+const AV_OK = new Set(), AV_BAD = new Set();
+function av(login, size = 'sm', shape = '') {
+  const l = String(login || '').trim().replace(/^@/, ''), cls = `av ${size}${shape ? ' ' + shape : ''}`;
+  if (!GH_LOGIN.test(l)) return `<span class="${cls} none" aria-hidden="true">${ic('owner', 'sm')}</span>`;
+  const k = l.toLowerCase(), ini = `<i>${esc(l[0].toUpperCase())}</i>`;
+  if (AV_BAD.has(k)) return `<span class="${cls}" aria-hidden="true">${ini}</span>`;
+  const src = `https://github.com/${l}.png?size=64`;
+  return `<span class="${cls}${AV_OK.has(k) ? ' ok' : ''}" aria-hidden="true">${ini}<img alt="" decoding="async" draggable="false" src="${esc(src)}" data-k="${esc(k)}"></span>`;
+}
+document.addEventListener('load', e => { const t = e.target; if (t.tagName === 'IMG' && t.dataset.k) { AV_OK.add(t.dataset.k); t.parentNode.classList.add('ok'); } }, true);
+document.addEventListener('error', e => { const t = e.target; if (t.tagName === 'IMG' && t.dataset.k) { AV_BAD.add(t.dataset.k); t.remove(); } }, true);
 const mark = a => BRANDS.has(a) ? brand(a, 'sm') : ic(a, 'sm');
 const RET = '<kbd aria-label="Enter"><svg class="kk"><use href="#k-ret"/></svg></kbd>';
 /* Which computer the copy names: the sessions are read from this machine, whatever the OS. */
@@ -90,7 +105,7 @@ const S = {
   /* setup of all repos of one owner */
   bulk: null,
   sess: 'loading', diffs: {}, filter: 'all', sel: 0, note: null,
-  cur: null, curLogin: null, phase: 'loading', viewMode: 'preview', card: null, rv: null, warnings: [], waitOpts: [], dateOpts: [],
+  cur: null, curLogin: null, phase: 'loading', viewMode: 'preview', card: null, rv: null, warnings: [], waitOpts: [], dateOpts: [], pick: null, calOn: false, calMonth: null, calFocus: 0, waitExtra: [],
   postErr: '', posted: null, updated: false, refreshed: false, cardErr: '',
   st: null,
   /* agent folders: rows from the app, the agent being added, the last error, and a change not yet scanned */
@@ -291,15 +306,15 @@ const backBtn = (act, label) => `<button class="back" data-act="${act}" aria-lab
 /* ---------- Header switcher: all repos, one owner, one repo ---------- */
 function paintWhere() {
   const k = viewKind();
-  $('#where').innerHTML = `<button class="wsw" data-act="menu" aria-haspopup="menu" aria-expanded="${S.menu}" aria-label="Switch repos">${ic(k === 'all' ? 'stack' : k === 'owner' ? 'owner' : 'folder', 'sm')}<span class="repo-n">${esc(viewLabel())}</span>${ic('chev', 'sm')}</button>`;
+  $('#where').innerHTML = `<button class="wsw" data-act="menu" aria-haspopup="menu" aria-expanded="${S.menu}" aria-label="Switch repos">${k === 'owner' ? av(viewLabel(), 'xs', 'sq') : ic(k === 'all' ? 'stack' : 'folder', 'sm')}<span class="repo-n">${esc(viewLabel())}</span>${ic('chev', 'sm')}</button>`;
 }
 function loginChip(owner) {
   const opts = ownerLogins(owner), cur = shownLogin({ owner });
   /* no signed-in login sees this owner: the rows say so, a chip would only mislead */
   if (!cur || (S.access && !opts.length && !S.ownerLogins[lc(owner)])) return '';
-  if (opts.length < 2) return `<span class="lg">@${esc(cur)}</span>`;
+  if (opts.length < 2) return `<span class="lg">${av(cur, 'xs')}@${esc(cur)}</span>`;
   const open = S.lmenu && lc(S.lmenu) === lc(owner);
-  return `<button class="cyc sm" data-act="login" data-owner="${esc(owner)}" aria-haspopup="menu" aria-expanded="${!!open}" aria-label="GitHub login for ${esc(owner)}: @${esc(cur)}">@${esc(cur)}${ic('chev', 'sm')}</button>`;
+  return `<button class="cyc sm" data-act="login" data-owner="${esc(owner)}" aria-haspopup="menu" aria-expanded="${!!open}" aria-label="GitHub login for ${esc(owner)}: @${esc(cur)}">${av(cur, 'xs')}@${esc(cur)}${ic('chev', 'sm')}</button>`;
 }
 function menuRepo(r) {
   const cur = S.view === `repo:${r.root}`;
@@ -314,7 +329,7 @@ function menuHtml() {
   let h = `<div class="mgrp"><div class="mrow" aria-current="${S.view === 'all'}"><button class="mi" role="menuitem" data-act="view" data-to="all">${ic('stack', 'sm')}<span><span class="t1">All repos</span><span class="t2">${plural(n, 'repo', 'repos')} with sessions in 30&nbsp;days</span></span></button></div></div>`;
   for (const g of S.inbox.groups) {
     const head = g.owner
-      ? `<div class="mrow mh" aria-current="${lc(S.view) === lc(`owner:${g.owner}`)}"><button class="mi" role="menuitem" data-act="view" data-to="owner:${esc(g.owner)}">${ic('owner', 'sm')}<span class="t1">${esc(g.label)}</span></button>${loginChip(g.owner)}</div>`
+      ? `<div class="mrow mh" aria-current="${lc(S.view) === lc(`owner:${g.owner}`)}"><button class="mi" role="menuitem" data-act="view" data-to="owner:${esc(g.owner)}">${av(g.owner, 'sm', 'sq')}<span class="t1">${esc(g.label)}</span></button>${loginChip(g.owner)}</div>`
       : `<p class="mlab">${esc(g.label)}</p>`;
     h += `<div class="mgrp">${head}${g.repos.map(menuRepo).join('')}</div>`;
   }
@@ -330,7 +345,7 @@ function paintMenu() {
 }
 function toggleMenu(on) { S.menu = on === undefined ? !S.menu : on; paintMenu(); }
 function setView(to) {
-  S.view = to; fixView(); S.sel = 0; S.note = null; S.menu = false; paintMenu();
+  S.view = to; fixView(); S.sel = 0; S.menu = false; paintMenu();
   invoke('set_view', { view: S.view }).catch(() => {});
   goSessions();
 }
@@ -367,7 +382,7 @@ function toggleLoginMenu(owner, btn) {
   const opts = ownerLogins(owner); if (opts.length < 2) return;
   const cur = lc(shownLogin({ owner }));
   S.lmenu = owner;
-  m.innerHTML = `<p class="mlab">Post as</p>` + opts.map(l => `<div class="mrow" aria-current="${lc(l) === cur}"><button class="mi" role="menuitemradio" aria-checked="${lc(l) === cur}" data-act="pick-login" data-owner="${esc(owner)}" data-login="${esc(l)}">${lc(l) === cur ? ic('check', 'sm') : '<span></span>'}<span class="t1">@${esc(l)}</span></button></div>`).join('');
+  m.innerHTML = `<p class="mlab">Post as</p>` + opts.map(l => `<div class="mrow" aria-current="${lc(l) === cur}"><button class="mi" role="menuitemradio" aria-checked="${lc(l) === cur}" data-act="pick-login" data-owner="${esc(owner)}" data-login="${esc(l)}"><span class="ck">${lc(l) === cur ? ic('check', 'sm') : ''}</span>${av(l)}<span class="t1">@${esc(l)}</span></button></div>`).join('');
   m.hidden = false;
   const r = btn.getBoundingClientRect(), w = $('#win').getBoundingClientRect();
   m.style.top = `${Math.round(r.bottom - w.top + 6)}px`;
@@ -577,8 +592,7 @@ function sessRow(r, i, multi) {
   const s = r.s, ds = S.diffs[dk(r)];
   const meta = [durTxt(s.minutes), s.ended_at ? `ended ${when(s.ended_at)}` : ''].filter(Boolean).join(', ');
   const rn = multi ? `<span class="rn">${esc(r.repo.name)}</span> · ` : '';
-  const t2 = S.note && S.note.path === s.path ? `<span class="t2 note">${esc(S.note.text)}</span>`
-    : `<span class="t2">${rn}${esc(s.agent_name)}${s.branch ? ` on <span class="br">${esc(s.branch)}</span>` : ''}${meta ? `, ${esc(meta)}` : ''}</span>`;
+  const t2 = `<span class="t2">${rn}${esc(s.agent_name)}${s.branch ? ` on <span class="br">${esc(s.branch)}</span>` : ''}${meta ? `, ${esc(meta)}` : ''}</span>`;
   const diff = r.wait ? skel('70%') : ds === undefined ? (r.key ? skel('70%') : '<span class="t2">No branch</span>')
     : ds ? `<span class="t2">${diffStat(ds.added, ds.removed)} in ${plural(ds.files, 'file', 'files')}</span>` : '<span class="t2">No changes found</span>';
   const prl = r.wait ? skel('46%') : r.pr ? `${ic(r.pr.is_draft ? 'prdraft' : 'pr', 'sm')}PR #${r.pr.number}<span class="st-l">${r.pr.is_draft ? 'Draft' : 'Open'}</span>` : `${ic('branch', 'sm')}No PR yet`;
@@ -597,7 +611,7 @@ function groupHead(x) {
   if (!g) return `<p class="sec-l${x.dim ? ' dim' : ''}">${x.label}</p>`;
   if (!g.owner) return `<div class="sec-l">${esc(g.label)}<span class="sp"></span><span class="gnote">Cards post to GitHub PRs&nbsp;only</span></div>`;
   const unready = g.repos.filter(r => S.setupSt[r.root] && !isReady(r.root)).length;
-  return `<div class="sec-l">${esc(g.label)}<span class="sp"></span>${unready ? `<button class="ghost" data-act="bulk" data-owner="${esc(g.owner)}">Set up all repos in ${esc(g.owner)}</button>` : ''}${loginChip(g.owner)}</div>`;
+  return `<div class="sec-l">${av(g.owner, 'xs', 'sq')}${esc(g.label)}<span class="sp"></span>${unready ? `<button class="ghost" data-act="bulk" data-owner="${esc(g.owner)}">Set up all repos in ${esc(g.owner)}</button>` : ''}${loginChip(g.owner)}</div>`;
 }
 function sessRows() {
   const secs = sections(), multi = viewKind() !== 'repo';
@@ -627,7 +641,7 @@ function headSub() {
 function headActs() {
   const k = viewKind(), repos = viewRepos();
   const fl = { all: 'All agents', claude: 'Claude Code', codex: 'Codex' }[S.filter];
-  const filter = rowsAll().length ? `<button class="cyc" data-act="filter" aria-label="Change agent filter">${esc(fl)}${ic('cycle', 'sm')}</button>` : '';
+  const filter = rowsAll().length ? `<button class="cyc fpick" data-act="filter" aria-haspopup="menu" aria-expanded="${S.pick === 'filter'}" aria-label="Agent filter: ${esc(fl)}">${S.filter === 'all' ? ic('stack', 'sm') : mark(S.filter)}<span class="cv">${esc(fl)}</span>${ic('chev', 'sm')}</button>` : '';
   let setup = '';
   if (k === 'repo' && repos[0] && S.setupSt[repos[0].root] && !isReady(repos[0].root)) setup = `<button class="btn" data-act="setup" data-root="${esc(repos[0].root)}">Set up this repo</button>`;
   if (k === 'owner' && repos.some(r => S.setupSt[r.root] && !isReady(r.root))) setup = `<button class="btn" data-act="bulk" data-owner="${esc(viewLabel())}">Set up all repos in ${esc(viewLabel())}</button>`;
@@ -709,21 +723,63 @@ async function loadDiffs(repo, my) {
   if (my === seq && S.screen === 'sessions') schedulePaint(true);
 }
 function goSessions() {
-  S.screen = 'sessions'; S.note = null; S.refreshed = false;
+  S.screen = 'sessions'; S.refreshed = false;
   const repos = viewRepos(), limit = viewKind() === 'repo' ? 30 : 10;
   S.sess = repos.some(r => RD[r.root] && RD[r.root].state !== 'loading' && RD[r.root].limit >= limit) ? 'list' : 'loading';
   render();
   loadView();
 }
 function paintSel() { $$('#slist .srow').forEach(r => r.setAttribute('aria-selected', String(+r.dataset.i === S.sel))); const b = $('#openBtn'); if (b) b.outerHTML = openBtn(); }
+/* Open a GitHub link in the default browser; the button press is the feedback, a failure says why */
+function openUrl(url) {
+  if (!url) return;
+  invoke('open_url', { url }).catch(e => toast('Could not open the link', errText(e)));
+}
+
+/* ---------- Toast: one at a time, auto-hides, click or swipe down to dismiss ---------- */
+/* toastT = time left to live, goneT = fade-out finishing; kept apart so one never cancels or fires over the other */
+let toastT = 0, goneT = 0, toastHover = false;
+function hideToast() {
+  const el = $('#toast'); clearTimeout(toastT);
+  if (!el || el.hidden || !el.classList.contains('on')) return;
+  el.classList.remove('on'); el.style.transform = '';
+  clearTimeout(goneT); goneT = setTimeout(() => { el.hidden = true; }, 160);
+}
+/* opts.url adds an "Open" button that opens the link in the default browser; opts.ok swaps the warning icon for a check */
+function toast(title, body = '', ms = 4500, opts = {}) {
+  const el = $('#toast'); if (!el) return;
+  clearTimeout(toastT); clearTimeout(goneT);
+  const go = opts.url ? `<button class="btn sm go" data-act="open-url" data-url="${esc(opts.url)}" aria-label="${esc(opts.aria || 'Open on GitHub')}"><span>${esc(opts.label || 'Open')}</span>${ic('ext', 'sm')}</button>` : '';
+  el.classList.toggle('ok', !!opts.ok);
+  el.innerHTML = `${ic(opts.ok ? 'check' : 'alert', 'sm')}<span class="tx"><b>${esc(title)}</b>${body ? `<span>${esc(body)}</span>` : ''}</span>${go}`;
+  el.style.transform = '';
+  el.hidden = false;
+  el.classList.remove('on'); void el.offsetWidth; el.classList.add('on');
+  el.dataset.ms = ms;
+  if (!toastHover) toastT = setTimeout(hideToast, ms); /* hovered: wait for pointerleave */
+}
+(() => {
+  const el = $('#toast'); if (!el) return;
+  let y0 = null;
+  el.addEventListener('pointerenter', () => { toastHover = true; clearTimeout(toastT); });
+  el.addEventListener('pointerleave', () => { toastHover = false; if (el.classList.contains('on') && y0 === null) { clearTimeout(toastT); toastT = setTimeout(hideToast, 2000); } });
+  el.addEventListener('pointerdown', e => { if (e.target.closest('button')) return; y0 = e.clientY; el.setPointerCapture(e.pointerId); el.style.transition = 'none'; });
+  el.addEventListener('pointermove', e => { if (y0 !== null) el.style.transform = `translate(-50%, ${Math.max(0, e.clientY - y0)}px)`; });
+  el.addEventListener('pointerup', e => {
+    if (y0 === null) return; /* the press began on the Open button */
+    const dy = e.clientY - y0; y0 = null; el.style.transition = '';
+    if (dy > 24 || Math.abs(dy) < 4) hideToast(); else el.style.transform = '';
+  });
+  el.addEventListener('pointercancel', () => { y0 = null; el.style.transition = ''; el.style.transform = ''; });
+})();
 function openRow(i) {
   const r = orderedRows()[i]; if (!r) return;
-  let note = '';
-  if (r.wait) note = 'Still reading the pull requests for this repo';
-  else if (!r.repo.owner) note = 'Cards post to GitHub PRs only. This repo has no GitHub remote';
-  else if (noAccess(r.repo)) note = `No signed-in GitHub account can see ${r.repo.owner_repo}`;
-  else if (!r.pr) note = 'Push the branch and open a PR first';
-  if (note) { S.note = { path: r.s.path, text: note }; const rows = $('#rows'); if (rows) rows.innerHTML = sessRows(); return; }
+  let t = null;
+  if (r.wait) t = ['Still reading pull requests', `Awaito is checking ${r.repo.name} on GitHub. Try again in a moment.`];
+  else if (!r.repo.owner) t = ['Cards post to GitHub PRs only', `${r.repo.name} has no GitHub remote, so there is nowhere to post.`];
+  else if (noAccess(r.repo)) t = ['No access to this repo', `None of your GitHub logins can see ${r.repo.owner_repo}.`];
+  else if (!r.pr) t = ['Push the branch and open a PR first', /^(main|master|trunk|develop)$/.test(r.s.branch || '') ? `This session ran on ${r.s.branch}. Cards need a branch with an open PR.` : r.s.branch ? `${r.s.branch} has no open pull request yet.` : 'This session has no branch with an open pull request.'];
+  if (t) return toast(t[0], t[1]);
   if (r.card && r.card.stale && !r.older) return goStale(r);
   openCard(r);
 }
@@ -752,6 +808,10 @@ function proofCol() {
 }
 /* the chip shows who, the card keeps the full line ("@maya for review, since 14:06") */
 const shortWait = v => String(v || 'Unassigned').replace(/,\s*since\b.*$/, '').replace(/ for review$/, '');
+/* "@maya for review" -> maya; anything that is not one GitHub handle -> null */
+const waitLogin = v => { const m = /^@([A-Za-z0-9][A-Za-z0-9-]{0,38})$/.exec(shortWait(v)); return m ? m[1] : null; };
+const waitName = v => waitLogin(v) || shortWait(v);
+const waitIcon = (v, size = 'sm') => /^unassigned$/i.test(shortWait(v)) ? `<span class="av ${size} none" aria-hidden="true">${ic('nobody', 'sm')}</span>` : av(waitLogin(v) || '', size);
 const joinList = a => (a || []).join(' · ');
 const splitList = t => t.split('·').map(x => x.trim()).filter(Boolean);
 function editForm() {
@@ -760,8 +820,8 @@ function editForm() {
     <label class="f"><span>What changed</span><input data-f="what_changed" value="${esc(joinList(c.what_changed))}" spellcheck="false"></label>
     <label class="f"><span>Still open</span><input data-f="still_open" value="${esc(joinList(c.still_open))}" spellcheck="false"></label>
     <div class="two">
-      <button class="cyc" data-act="wait" aria-label="Change who it waits on"><span class="k">Waiting on</span><span class="cv">${esc(shortWait(c.waiting_on))}</span>${ic('cycle', 'sm')}</button>
-      <button class="cyc" data-act="date" aria-label="Change expected date"><span class="k">Result by</span><span class="cv">${esc(c.expected_result_date || 'Not set')}</span>${ic('cycle', 'sm')}</button>
+      <button class="cyc" data-act="wait" aria-haspopup="menu" aria-expanded="${S.pick === 'wait'}" aria-label="Change who it waits on"><span class="k">Waiting on</span>${waitIcon(c.waiting_on || 'Unassigned', 'xs')}<span class="cv">${esc(waitName(c.waiting_on))}</span>${ic('chev', 'sm')}</button>
+      <button class="cyc" data-act="date" aria-haspopup="dialog" aria-expanded="${S.pick === 'date'}" aria-label="Change expected date"><span class="k">Result by</span><span class="cv">${esc(c.expected_result_date || 'Not set')}</span>${ic('chev', 'sm')}</button>
     </div>
   </div>`;
 }
@@ -770,10 +830,10 @@ function pvInner() {
   return S.viewMode === 'markdown' ? `<pre>${esc(S.rv.markdown)}</pre>` : `<div class="ghm">${S.rv.html}</div>`;
 }
 function ghHead() {
-  const login = (S.cur && (S.curLogin || activeLogin())) || 'you';
+  const gh = (S.cur && (S.curLogin || activeLogin())) || '', login = gh || 'you';
   const edited = S.cur && S.cur.card;
-  const ed = edited ? `<i class="sep"></i><span class="ghc-ed">edited${ic('chev')}</span>` : '';
-  return `<div class="ghc-h"><span class="ghc-av" aria-hidden="true">${esc(login.charAt(0).toUpperCase())}</span> <b>${esc(login)}</b> <span>${edited ? 'updates the comment' : 'commented now'}</span> ${ed}<span class="ghc-k">${ic('kebab')}</span></div>`;
+  const ed = edited ? `<i class="sep"></i><span class="ghc-ed">edited${ic('chev')}</span>${edited.url ? `<button class="lnk ghc-open" data-act="open-url" data-url="${esc(edited.url)}" aria-label="Open the posted comment on GitHub"><span>Open</span>${ic('ext', 'sm')}</button>` : ''}` : '';
+  return `<div class="ghc-h">${av(gh, 'gh')} <b>${esc(login)}</b> <span>${edited ? 'updates the comment' : 'commented now'}</span> ${ed}<span class="ghc-k">${ic('kebab')}</span></div>`;
 }
 function previewBox() {
   const n = S.cur.pr.number;
@@ -818,6 +878,180 @@ function cycleOpts(card, pr) {
   const uniq = a => [...new Set(a.filter(Boolean))];
   const byWho = a => a.filter((v, i) => a.findIndex(x => shortWait(x) === shortWait(v)) === i);
   return { wait: byWho(uniq(people)), date: uniq(dates) };
+}
+/* ---------- Waiting on / Result by pickers: one popover, sized to the room left above the dock ---------- */
+const DOCK_H = 64;
+const startOfDay = d => new Date(d.getFullYear(), d.getMonth(), d.getDate());
+const addDays = (d, n) => new Date(d.getFullYear(), d.getMonth(), d.getDate() + n);
+const addMonths = (d, n) => new Date(d.getFullYear(), d.getMonth() + n, 1);
+const MONTHS_LONG = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+/* labels are "Mon 14 Dec"; read one back as the next such date from today */
+function parseDayLabel(v) {
+  const m = /^[A-Z][a-z]{2} (\d{1,2}) ([A-Z][a-z]{2})$/.exec(String(v || '')); if (!m) return null;
+  const mo = MONTHS.indexOf(m[2]); if (mo < 0) return null;
+  const t = startOfDay(new Date());
+  let d = new Date(t.getFullYear(), mo, +m[1]);
+  if (d < addDays(t, -31)) d = new Date(t.getFullYear() + 1, mo, +m[1]);
+  return d;
+}
+function waitGroups() {
+  const c = S.card, pr = c.pr || {}, seen = new Set(), add = (arr, v, hint) => { const k = shortWait(v).toLowerCase(); if (!seen.has(k)) { seen.add(k); arr.push([v, hint]); } };
+  const sug = [], you = [];
+  (pr.requested_reviewers || []).forEach(p => add(sug, `@${p} for review`, 'Requested reviewer'));
+  if (pr.author) add(sug, `@${pr.author}`, 'Opened this PR');
+  (S.waitExtra || []).forEach(v => add(sug, v, 'Added by you'));
+  const owner = S.cur && S.cur.repo && S.cur.repo.owner;
+  (owner ? ownerLogins(owner) : []).forEach(l => add(you, `@${l}`, 'Your login'));
+  if (c.waiting_on && !/^unassigned$/i.test(c.waiting_on) && !seen.has(shortWait(c.waiting_on).toLowerCase())) sug.unshift([c.waiting_on, 'Current']);
+  return [['Suggestions', sug], ['Your logins', you], ['', [['Unassigned', 'Nobody yet']]]].filter(g => g[1].length);
+}
+function dateOpts() {
+  const t = startOfDay(new Date()), out = [['Not set', '']], seen = new Set(['Not set']);
+  const push = (v, hint) => { if (!seen.has(v)) { seen.add(v); out.push([v, hint]); } else if (hint) { const o = out.find(x => x[0] === v); if (o && !o[1]) o[1] = hint; } };
+  push(dayLabel(t), 'Today');
+  push(dayLabel(addDays(t, 1)), 'Tomorrow');
+  nextWorkdays(3).forEach(v => push(v, ''));
+  const mon = addDays(t, ((8 - t.getDay()) % 7) || 7);
+  push(dayLabel(mon), 'Next week');
+  push(dayLabel(addDays(t, 14)), 'In 2 weeks');
+  return out;
+}
+/* people rows put the hint under the name, like GitHub's reviewer picker; date rows keep it on the right */
+function pickRow(v, cur, hint = '', icon = '', label = v, stack = false) {
+  const on = v === cur;
+  const txt = stack ? `<span class="tt"><span class="t1">${esc(label)}</span>${hint ? `<span class="t2">${esc(hint)}</span>` : ''}</span>` : `<span class="t1">${esc(label)}</span>${hint ? `<span class="hint">${esc(hint)}</span>` : ''}`;
+  return `<div class="mrow" aria-current="${on}"><button class="mi${stack ? ' pp' : ''}" role="menuitemradio" aria-checked="${on}" data-act="pick-val" data-v="${esc(v)}" data-q="${esc(String(label).toLowerCase())}"><span class="ck">${on ? ic('check', 'sm') : ''}</span>${icon}${txt}</button></div>`;
+}
+/* the typed name as a row of its own when nobody listed matches it exactly; its avatar waits for a pause in typing */
+let newAvT = 0;
+function filterWait() {
+  const i = $('#waitIn'), m = $('#pmenu'); if (!i || !m) return;
+  const raw = i.value.trim(), q = raw.replace(/^@/, '').toLowerCase();
+  let exact = false;
+  m.querySelectorAll('.mgrp[data-g]').forEach(g => {
+    let any = false;
+    g.querySelectorAll('.mi[data-q]').forEach(b => { const hit = !q || b.dataset.q.includes(q); if (b.dataset.q === q) exact = true; b.parentNode.hidden = !hit; any = any || hit; });
+    g.hidden = !any;
+  });
+  const nw = m.querySelector('[data-g-new]'), handle = GH_LOGIN.test(q);
+  clearTimeout(newAvT);
+  if (nw) {
+    nw.hidden = !raw || exact;
+    if (!nw.hidden) {
+      const label = handle ? '@' + raw.replace(/^@/, '') : raw;
+      nw.querySelector('.mi').innerHTML = `<span class="ck"></span>${handle ? `<span class="av sm" aria-hidden="true"><i>${esc(q[0].toUpperCase())}</i></span>` : `<span class="av sm none" aria-hidden="true">${ic('owner', 'sm')}</span>`}<span class="tt"><span class="t1">${esc(label)}</span><span class="t2">${handle ? 'Add this GitHub user' : 'Add as written'}</span></span>`;
+      if (handle) newAvT = setTimeout(() => { const s = nw.querySelector('.av'); if (s && $('#waitIn') && $('#waitIn').value.trim().replace(/^@/, '').toLowerCase() === q) s.outerHTML = av(q); }, 300);
+    }
+  }
+  const empty = m.querySelector('.pempty'); if (empty) empty.hidden = $$('#pmenu .pscroll .mi').some(b => b.offsetParent !== null);
+  const sc = m.querySelector('.pscroll'); if (sc) edgeFade(sc);
+}
+function paintPick() {
+  const m = $('#pmenu'), c = S.card; if (!m || !S.pick || (S.pick !== 'filter' && !c)) return;
+  S.calOn = false;
+  if (S.pick === 'filter') {
+    const all = rowsAll(), n = a => all.filter(r => a === 'all' || r.s.agent === a).length;
+    m.setAttribute('role', 'menu'); m.setAttribute('aria-label', 'Agent filter');
+    m.innerHTML = `<div class="pscroll"><div class="mgrp">${[['all', 'All agents', ic('stack', 'sm')], ['claude', 'Claude Code', mark('claude')], ['codex', 'Codex', mark('codex')]]
+      .map(([v, l, i]) => pickRow(v, S.filter, String(n(v)), i, l)).join('')}</div></div>`;
+  } else if (S.pick === 'wait') {
+    const cur = c.waiting_on || 'Unassigned';
+    m.setAttribute('role', 'menu'); m.setAttribute('aria-label', 'Waiting on');
+    m.innerHTML = `<div class="psearch">${ic('search', 'sm')}<input id="waitIn" placeholder="Type or choose a user" spellcheck="false" autocomplete="off" aria-label="Find or add who it waits on"></div>
+      <div class="pscroll">${waitGroups().map(([lab, vs]) => `<div class="mgrp" data-g>${lab ? `<p class="mlab">${lab}</p>` : ''}${vs.map(([v, h]) => pickRow(v, cur, h, waitIcon(v), waitName(v), true)).join('')}</div>`).join('')}
+      <div class="mgrp" data-g-new hidden><div class="mrow"><button class="mi pp" data-act="wait-add"></button></div></div><p class="pempty" hidden>Type a GitHub username to add someone</p></div>`;
+  } else {
+    const cur = c.expected_result_date || 'Not set';
+    m.setAttribute('role', 'dialog'); m.setAttribute('aria-label', 'Result by');
+    const custom = cur !== 'Not set' && !dateOpts().some(o => o[0] === cur);
+    const dIc = v => v === 'Not set' ? ic('nobody', 'sm') : ic('clock', 'sm');
+    m.innerHTML = `<div class="pscroll"><div class="mgrp">${dateOpts().map(([v, h]) => pickRow(v, cur, h, dIc(v))).join('')}${custom ? pickRow(cur, cur, 'Picked', ic('calendar', 'sm')) : ''}</div>
+      <div class="mgrp"><div class="mrow"><button class="mi" data-act="cal-open"><span class="ck"></span>${ic('calendar', 'sm')}<span class="t1">Pick a date</span>${ic('chev', 'sm go')}</button></div></div></div>`;
+  }
+  placePick();
+  const f = m.querySelector('[aria-checked="true"]') || m.querySelector('button');
+  const fi = $('#waitIn') || f; if (fi) fi.focus({ preventScroll: true });
+  if ($('#waitIn')) m.querySelector('.pscroll').scrollTop = 0; /* search first, list from the top */
+  else if (f) f.scrollIntoView({ block: 'nearest' });
+  const sc = m.querySelector('.pscroll'); if (sc) { edgeFade(sc); sc.addEventListener('scroll', () => edgeFade(sc), { passive: true }); }
+}
+/* fade the edge a list can still scroll toward, so a cut-off row reads as more, not as a bug */
+function edgeFade(el) { el.classList.toggle('ft', el.scrollTop > 2); el.classList.toggle('fb', el.scrollTop + el.clientHeight < el.scrollHeight - 2); }
+function showCal() {
+  const cur = parseDayLabel(S.card.expected_result_date);
+  S.calMonth = addMonths(cur || new Date(), 0);
+  S.calFocus = (cur || startOfDay(new Date())).getTime();
+  paintCal();
+}
+function paintCal() {
+  const m = $('#pmenu'); if (!m) return;
+  S.calOn = true;
+  const mo = S.calMonth, t = startOfDay(new Date()), sel = parseDayLabel(S.card.expected_result_date);
+  const first = new Date(mo.getFullYear(), mo.getMonth(), 1), lead = (first.getDay() + 6) % 7; /* weeks start on Monday */
+  const start = addDays(first, -lead), cells = [];
+  for (let i = 0; i < 42; i++) {
+    const d = addDays(start, i), out = d.getMonth() !== mo.getMonth(), past = d < t;
+    const on = sel && sameDay(d, sel), today = sameDay(d, t), foc = d.getTime() === S.calFocus;
+    cells.push(`<button class="cday${out ? ' out' : ''}${today ? ' today' : ''}" role="gridcell" data-act="cal-day" data-t="${d.getTime()}" aria-selected="${!!on}" ${past ? 'disabled' : ''} tabindex="${foc ? 0 : -1}" aria-label="${DAYS[d.getDay()]} ${d.getDate()} ${MONTHS_LONG[d.getMonth()]}${today ? ', today' : ''}">${d.getDate()}</button>`);
+  }
+  const canBack = addMonths(mo, -1) >= addMonths(t, -1) && !(mo.getFullYear() === t.getFullYear() && mo.getMonth() === t.getMonth());
+  m.innerHTML = `<div class="cal">
+    <div class="chead"><button class="ghost cnav" data-act="cal-back" aria-label="Back to the list">${ic('back', 'sm')}</button><span class="cmon" aria-live="polite">${MONTHS_LONG[mo.getMonth()]} ${mo.getFullYear()}</span>
+      <button class="ghost cnav" data-act="cal-nav" data-d="-1" aria-label="Previous month" ${canBack ? '' : 'disabled'}>${ic('back', 'sm')}</button><button class="ghost cnav" data-act="cal-nav" data-d="1" aria-label="Next month">${ic('back', 'sm flip')}</button></div>
+    <div class="cgrid" role="grid">${['Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa', 'Su'].map(w => `<span class="cwd" aria-hidden="true">${w}</span>`).join('')}${cells.join('')}</div>
+  </div>`;
+  placePick();
+  const f = m.querySelector('.cday[tabindex="0"]:not([disabled])') || m.querySelector('.cday[aria-selected="true"]') || m.querySelector('.cday.today') || m.querySelector('.cday:not([disabled])');
+  if (f) f.focus({ preventScroll: true });
+}
+/* open below the chip when it fits, else above; never past the dock or the title bar, the list scrolls instead */
+function placePick() {
+  const m = $('#pmenu'), btn = $(`[data-act="${S.pick}"]`); if (!m || !btn) return closePick();
+  const r = btn.getBoundingClientRect(), w = $('#win').getBoundingClientRect(), top0 = $('.tbar').getBoundingClientRect().bottom + 8;
+  const below = w.bottom - DOCK_H - 8 - (r.bottom + 6), above = r.top - 6 - top0;
+  m.hidden = false; m.style.maxHeight = 'none'; m.style.top = '0px'; m.style.bottom = 'auto';
+  const mw = Math.round(S.calOn ? Math.max(264, r.width) : r.width);
+  m.style.width = `${mw}px`;
+  m.style.left = `${Math.round(Math.min(r.left, w.right - 12 - mw) - w.left)}px`; m.style.right = 'auto';
+  /* a narrow chip: hints that would be cut drop under their date instead */
+  m.classList.remove('narrow');
+  if ([...m.querySelectorAll('.mi .hint')].some(x => x.scrollWidth > x.clientWidth + 1)) m.classList.add('narrow');
+  const need = m.scrollHeight, down = need <= below || below >= above, room = Math.max(160, Math.floor(down ? below : above));
+  const h = Math.min(need, room);
+  m.style.maxHeight = `${room}px`;
+  m.style.top = `${Math.round((down ? r.bottom + 6 : r.top - 6 - h) - w.top)}px`;
+  m.dataset.side = down ? 'down' : 'up';
+}
+function togglePick(kind, btn) {
+  if (S.pick === kind) return closePick();
+  toggleLoginMenu(null);
+  S.pick = kind; syncPickChips(); paintPick();
+}
+function closePick(refocus) {
+  const m = $('#pmenu'); const k = S.pick; S.pick = null; S.calOn = false;
+  if (m) { m.hidden = true; m.innerHTML = ''; }
+  syncPickChips();
+  if (refocus && k) { const b = $(`[data-act="${k}"]`); if (b) b.focus(); }
+}
+function syncPickChips() { $$('[data-act="wait"],[data-act="date"],[data-act="filter"]').forEach(b => b.setAttribute('aria-expanded', String(S.pick === b.dataset.act))); }
+function setPick(v) {
+  const k = S.pick, c = S.card; if (!k) return;
+  if (k === 'filter') { closePick(true); if (S.filter !== v) { if (S.filter === 'all') S.fMinH = panel.offsetHeight; if (v === 'all') S.fMinH = 0; S.filter = v; S.sel = 0; render(false); const b = $('[data-act="filter"]'); if (b) b.focus(); } return; }
+  if (!c) return;
+  const field = k === 'wait' ? 'waiting_on' : 'expected_result_date';
+  closePick(true);
+  if (c[field] === v) return;
+  c[field] = v;
+  render(false);
+  rerender();
+  const b = $(`[data-act="${k}"]`); if (b) b.focus();
+}
+function addWaitCustom() {
+  const i = $('#waitIn'); if (!i) return;
+  let v = i.value.trim(); if (!v) return i.focus();
+  if (/^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(v)) v = '@' + v;
+  S.waitExtra = [...new Set([...(S.waitExtra || []), v])];
+  setPick(v);
 }
 function takeDraft(d) {
   S.card = d.draft.card; S.rv = d.view; S.warnings = d.draft.warnings || [];
@@ -865,6 +1099,8 @@ async function post() {
     r.pr.card = { comment_id: p.result.id, url: p.result.url, sha: c.commit_sha, posted_at: new Date().toISOString(), stale: false,
       counts: { ran: c.ran.length, not_run: c.not_run.length, unverified: c.unverified.length }, body: '' };
     r.card = r.pr.card;
+    if (p.result.url) toast(S.updated ? `Comment updated on PR #${r.pr.number}` : `Comment posted on PR #${r.pr.number}`,
+      `${r.repo.name} #issuecomment-${p.result.id}`, 8000, { ok: true, url: p.result.url, aria: 'Open the comment on GitHub' });
   } catch (e) {
     if (my !== seq) return;
     S.phase = 'edit'; S.postErr = errText(e);
@@ -886,7 +1122,7 @@ function scrPost() {
     const left = `<div class="post"><span class="ring">${ic('check')}</span><div class="head flush"><h1>Your card is on PR #${n}</h1><p class="sub">Reviewers on the PR can read it&nbsp;now.</p></div>
       <div><p class="sec-l">What happens next</p><div class="list nx">${next.map((t, i) => `<div class="row"><span class="n">${i + 1}</span><span class="t1">${t}</span></div>`).join('')}</div></div></div>`;
     const rc = `<div class="list rcpt">
-      <div class="kv"><span class="k">Comment</span><span class="v"><span class="mono">#issuecomment-${esc(p.result.id)}</span></span><button class="btn sm" data-act="copy" data-copy="url" aria-label="Copy the comment link">${ic('copy', 'sm')}<span>Copy</span></button></div>
+      <div class="kv"><span class="k">Comment</span><span class="v"><button class="lnk mono" data-act="open-url" data-url="${esc(p.result.url)}" title="${esc(p.result.url)}">#issuecomment-${esc(p.result.id)}</button></span><span class="bt2"><button class="btn sm" data-act="copy" data-copy="url" aria-label="Copy the comment link">${ic('copy', 'sm')}<span>Copy</span></button><button class="btn sm" data-act="open-url" data-url="${esc(p.result.url)}" aria-label="Open the comment on GitHub"><span>Open</span>${ic('ext', 'sm')}</button></span></div>
       <div class="kv"><span class="k">Commit</span><span class="v">${ic('commit', 'sm')}<code>${esc(short(p.sha))}</code><span class="dim">${esc(p.subject || '')}</span></span></div>
       <div class="kv"><span class="k">Posted</span><span class="v">${S.updated ? 'Updated today' : 'Today'} at ${now}${(p.login || S.curLogin || activeLogin()) ? ` as @${esc(p.login || S.curLogin || activeLogin())}` : ''}</span></div>
       <div class="kv"><span class="k">Secrets</span><span class="v">${p.secrets_removed ? 'Removed before posting' : 'None found in the text'}</span></div>
@@ -895,7 +1131,7 @@ function scrPost() {
     body = `<div class="g2">${left}<div><p class="sec-l">Receipt</p>${rc}</div></div>`;
   }
   const d = posting ? dock('pulse', '2', 'of 3 steps done', `<button class="btn fill" disabled>Posting ${RET}</button>`)
-    : dock('ok', '1', `comment on PR #${n}`, `<button class="btn fill" data-act="to-sessions">Back to sessions ${RET}</button>`);
+    : dock('ok', '1', `comment on PR #${n}`, `${S.posted && S.posted.result.url ? `<button class="btn" data-act="open-url" data-url="${esc(S.posted.result.url)}"><span>Open on GitHub</span>${ic('ext', 'sm')}</button>` : ''}<button class="btn fill" data-act="to-sessions">Back to sessions ${RET}</button>`);
   return { w: PW, html: prog(3, { allDone: !posting }) + `<div class="pbody">${body}</div>`, dock: d };
 }
 
@@ -906,7 +1142,7 @@ const FSRC = { default: 'Default folder', shell: 'From your shell profile', adde
 /* the folders searched, for the empty states, with a way to change them */
 function searched() {
   const on = S.folders.filter(f => f.on);
-  const shown = on.slice(0, 4).map(f => `<li>${ic(f.agent, 'sm')}<code>${esc(f.path)}</code></li>`).join('');
+  const shown = on.slice(0, 4).map(f => `<li>${mark(f.agent)}<code>${esc(f.path)}</code></li>`).join('');
   const more = on.length > 4 ? `<li class="more">and ${plural(on.length - 4, 'more folder', 'more folders')}</li>` : '';
   return `${shown || more ? `<ul class="flist">${shown}${more}</ul>` : ''}<button class="btn" data-act="folders">${ic('folder', 'sm')}<span>Change folders</span></button>`;
 }
@@ -915,7 +1151,7 @@ function folderRow(f, i) {
   const act = f.source === 'shell' ? `<button class="btn" data-act="shell-folder" data-i="${i}">${f.on ? 'Turn off' : 'Turn on'}</button>`
     : f.source === 'added' ? `<button class="btn" data-act="rm-folder" data-i="${i}">Remove</button>`
     : '<span class="stat">Always on</span>';
-  return `<div class="row frow2${f.on ? '' : ' off'}"><span class="disc">${ic(f.agent, 'sm')}</span><span><code class="t1 fp">${esc(f.path)}</code><span class="t2">${FSRC[f.source] || ''}${note}</span></span>${act}</div>`;
+  return `<div class="row frow2${f.on ? '' : ' off'}"><span class="disc">${mark(f.agent)}</span><span><code class="t1 fp">${esc(f.path)}</code><span class="t2">${FSRC[f.source] || ''}${note}</span></span>${act}</div>`;
 }
 function scrFolders() {
   const col = agent => {
@@ -1100,6 +1336,7 @@ document.addEventListener('scroll', e => { if (e.target.id === 'pvb') pvEnd(e.ta
 /* keyboard actions repaint in place: no fade, no resize motion */
 let viaKey = false;
 function render(fade) {
+  if (S.pick && S.screen !== (S.pick === 'filter' ? 'sessions' : 'card')) closePick();
   const key = S.screen + (S.screen === 'card' ? S.phase : '');
   const out = { setup: scrSetup, bulk: scrBulk, sessions: scrSessions, card: scrCard, stale: scrStale, folders: scrFolders }[S.screen]();
   const fromW = panel.offsetWidth, fromH = panel.offsetHeight;
@@ -1112,7 +1349,9 @@ function render(fade) {
   pin.style.width = w + 'px';
   pin.style.height = 'auto';
   fitCard();
-  const h = Math.min(pin.offsetHeight + 2, maxH());
+  let h = Math.min(pin.offsetHeight + 2, maxH());
+  /* a filtered list keeps the panel's unfiltered height, so the filter chip stays under the pointer */
+  if (S.screen === 'sessions' && S.filter !== 'all' && S.fMinH) h = Math.max(h, Math.min(S.fMinH, maxH()));
   snapPv();
   pin.style.height = '100%';
   if (fade !== false && !viaKey && key !== lastScreen) { pin.classList.remove('enter'); void pin.offsetWidth; pin.classList.add('enter'); }
@@ -1120,6 +1359,7 @@ function render(fade) {
   panel.style.transition = 'none'; panel.style.width = fromW + 'px'; panel.style.height = fromH + 'px'; void panel.offsetWidth;
   if (!viaKey && !reduce.matches) panel.style.transition = '';
   panel.style.width = (w + 2) + 'px'; panel.style.height = h + 'px';
+  if (S.pick === 'filter') placePick();
 }
 function refit() { render(false); }
 
@@ -1154,6 +1394,7 @@ document.addEventListener('click', e => {
   const b = t.closest('button');
   /* a click anywhere outside the switcher closes it */
   if (S.lmenu && !t.closest('#lmenu') && !(b && b.dataset.act === 'login')) toggleLoginMenu(null);
+  if (S.pick && !t.closest('#pmenu') && !(b && (b.dataset.act === 'wait' || b.dataset.act === 'date' || b.dataset.act === 'filter'))) closePick();
   if (S.menu && !t.closest('#menu') && !t.closest('#lmenu') && !(b && b.dataset.act === 'menu')) toggleMenu(false);
   const row = t.closest('.srow:not(.sk)');
   if (row) { S.sel = +row.dataset.i; paintSel(); return openRow(S.sel); }
@@ -1180,11 +1421,17 @@ document.addEventListener('click', e => {
   if (a === 'rm-folder') return removeFolder(+b.dataset.i);
   if (a === 'to-repo') return toRepo();
   if (a === 'copy') return copyFrom(b);
-  if (a === 'filter') { const o = ['all', 'claude', 'codex']; S.filter = o[(o.indexOf(S.filter) + 1) % 3]; S.sel = 0; S.note = null; return render(false); }
+  if (a === 'open-url') return openUrl(b.dataset.url);
+  if (a === 'filter') return togglePick('filter', b);
   if (a === 'open-sel') return openRow(S.sel);
   if (a === 'rescan') { dropRepoData(); loadAccess(true); return goSessions(); }
-  if (a === 'wait') return cycle('waiting_on', S.waitOpts);
-  if (a === 'date') return cycle('expected_result_date', S.dateOpts);
+  if (a === 'wait' || a === 'date') return togglePick(a, b);
+  if (a === 'pick-val') return setPick(b.dataset.v);
+  if (a === 'cal-open') return showCal();
+  if (a === 'cal-back') return paintPick();
+  if (a === 'cal-nav') { S.calMonth = addMonths(S.calMonth, +b.dataset.d); return paintCal(); }
+  if (a === 'cal-day') return setPick(dayLabel(new Date(+b.dataset.t)));
+  if (a === 'wait-add') return addWaitCustom();
   if (a === 'post') return post();
   if (a === 'refresh') return refreshCard();
 });
@@ -1197,6 +1444,7 @@ function toRepo() {
 document.addEventListener('input', e => {
   const t = e.target;
   if (t.dataset.f && S.card) { S.card[t.dataset.f] = splitList(t.value); rerender(); }
+  if (t.id === 'waitIn') filterWait();
 });
 document.addEventListener('keydown', e => {
   viaKey = true; setTimeout(() => { viaKey = false; }, 0);
@@ -1208,6 +1456,36 @@ document.addEventListener('keydown', e => {
     }
     return;
   }
+  if (S.pick) {
+    const m = $('#pmenu');
+    if (e.key === 'Escape') { e.preventDefault(); if (S.calOn) return paintPick(); return closePick(true); }
+    if (e.key === 'Enter' && e.target.id === 'waitIn') {
+      e.preventDefault(); if (!e.target.value.trim()) return;
+      const first = $$('#pmenu .pscroll .mi').find(b => b.offsetParent !== null); if (first) first.click(); return;
+    }
+    if (S.calOn && e.target.classList.contains('cday') && /^Arrow|^Page|^Home$|^End$/.test(e.key)) {
+      e.preventDefault();
+      const d0 = new Date(+e.target.dataset.t), step = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -7, ArrowDown: 7 }[e.key];
+      let d = step ? addDays(d0, step) : e.key === 'PageUp' ? new Date(d0.getFullYear(), d0.getMonth() - 1, d0.getDate()) : e.key === 'PageDown' ? new Date(d0.getFullYear(), d0.getMonth() + 1, d0.getDate())
+        : e.key === 'Home' ? addDays(d0, -((d0.getDay() + 6) % 7)) : addDays(d0, 6 - ((d0.getDay() + 6) % 7));
+      const t = startOfDay(new Date()); if (d < t) d = t;
+      S.calFocus = d.getTime();
+      if (d.getMonth() !== S.calMonth.getMonth() || d.getFullYear() !== S.calMonth.getFullYear()) { S.calMonth = addMonths(d, 0); return paintCal(); }
+      const nb = m.querySelector(`.cday[data-t="${d.getTime()}"]`); if (nb) { m.querySelectorAll('.cday').forEach(x => x.tabIndex = -1); nb.tabIndex = 0; nb.focus(); }
+      return;
+    }
+    if (!S.calOn && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+      e.preventDefault(); const bs = $$('#pmenu .mi').filter(b => b.offsetParent !== null), i = bs.indexOf(document.activeElement), box = $('#waitIn');
+      if (!bs.length) return;
+      if (box && ((e.key === 'ArrowUp' && i === 0) || (e.key === 'ArrowDown' && i === bs.length - 1))) return box.focus();
+      const n = e.target === box ? (e.key === 'ArrowDown' ? 0 : bs.length - 1) : e.key === 'ArrowDown' ? (i + 1) % bs.length : (i - 1 + bs.length) % bs.length;
+      if (bs[n]) { bs[n].focus(); bs[n].scrollIntoView({ block: 'nearest' }); }
+      return;
+    }
+    if (e.key === 'Tab' && m && !m.contains(document.activeElement)) return closePick();
+    return;
+  }
+  if (e.key === 'Escape' && !$('#toast').hidden) { e.preventDefault(); return hideToast(); }
   if (S.menu) { if (e.key === 'Escape') { e.preventDefault(); toggleMenu(false); } return; }
   const inField = e.target.matches('input, textarea');
   const onBtn = e.target.matches('button');
@@ -1244,7 +1522,8 @@ window.addEventListener('resize', () => { setWidth(); refit(); });
 setTheme(); setWidth(); initWinCtl();
 /* the login picker is placed under its chip, so any scroll or resize closes it */
 document.addEventListener('scroll', e => { if (S.lmenu && !(e.target.closest && e.target.closest('#lmenu'))) toggleLoginMenu(null); }, true);
-window.addEventListener('resize', () => { if (S.lmenu) toggleLoginMenu(null); });
+window.addEventListener('resize', () => { if (S.lmenu) toggleLoginMenu(null); if (S.pick) closePick(); });
+document.addEventListener('scroll', e => { if (S.pick && !(e.target.closest && e.target.closest('#pmenu'))) closePick(); }, true);
 
 /* boot: paint the inbox from the last scan at once, then scan again (cached by file time), then read
    setup states and which GitHub login sees each repo in the background */
