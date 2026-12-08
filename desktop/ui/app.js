@@ -908,7 +908,10 @@ function paintPick() {
   placePick();
   const f = m.querySelector('[aria-checked="true"]') || m.querySelector('button'); if (f) f.focus({ preventScroll: true });
   if (f) f.scrollIntoView({ block: 'nearest' });
+  const sc = m.querySelector('.pscroll'); if (sc) { edgeFade(sc); sc.addEventListener('scroll', () => edgeFade(sc), { passive: true }); }
 }
+/* fade the edge a list can still scroll toward, so a cut-off row reads as more, not as a bug */
+function edgeFade(el) { el.classList.toggle('ft', el.scrollTop > 2); el.classList.toggle('fb', el.scrollTop + el.clientHeight < el.scrollHeight - 2); }
 function showCal() {
   const cur = parseDayLabel(S.card.expected_result_date);
   S.calMonth = addMonths(cur || new Date(), 0);

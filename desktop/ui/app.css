@@ -501,3 +501,11 @@ div.sec-l{min-height:28px}
 :root[data-w="1024"] .cday{height:29px}
 :root[data-w="1024"] .cal{padding:8px 8px 10px}
 :root[data-w="1024"] .chead{margin-bottom:4px}
+.pmenu .pscroll.ft{-webkit-mask-image:linear-gradient(to bottom,transparent 0,#000 20px)}
+.pmenu .pscroll.fb{-webkit-mask-image:linear-gradient(to top,transparent 0,#000 20px)}
+.pmenu .pscroll.ft.fb{-webkit-mask-image:linear-gradient(to bottom,transparent 0,#000 20px,#000 calc(100% - 20px),transparent 100%)}
+.pmenu .pscroll::-webkit-scrollbar-thumb{background-color:var(--fg-3)}
+.pmenu .mrow[aria-current="true"]{background:var(--acc-soft)}
+.pmenu .mrow[aria-current="true"] .mi>.ic{color:var(--acc)}
+:root[data-theme="light"] .pmenu{border-color:rgba(16,22,32,.3);box-shadow:0 8px 24px rgba(16,22,32,.14)}
+:root[data-theme="dark"] .pmenu{box-shadow:0 10px 28px rgba(0,0,0,.5)}
