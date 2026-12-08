@@ -4,11 +4,11 @@
 mod common;
 
 use awaito_sessions::models::{CommandRun, CommandStatus, SessionRecord, status_for_exit};
-use awaito_sessions::paths::{claude_project_slug, normalize_cwd};
+use awaito_sessions::paths::{AgentFolders, claude_project_slug, normalize_cwd};
 use awaito_sessions::sessions::{
     self, FindOptions, SessionHit, codex_output_exit, detect_agent, extract_claims, find_sessions_with,
     merge_session_with_hooks, parse_claude_session, parse_codex_session, parse_hook_log, patch_files,
-    read_latest_session, read_session_in, ts_value,
+    read_latest_session, read_latest_session_with, read_session_in, ts_value,
 };
 use awaito_sessions::time::iso_from_ms;
 use common::*;
@@ -472,7 +472,7 @@ fn disc() -> Disc {
 
 impl Disc {
     fn find(&self, cwd: &Path, agent: &str, limit: usize) -> Vec<SessionHit> {
-        let opts = FindOptions { codex_root: Some(self.codex.clone()), claude_config_dirs: Some(vec![self.cfg.clone()]),
+        let opts = FindOptions { codex_roots: Some(vec![self.codex.clone()]), claude_config_dirs: Some(vec![self.cfg.clone()]),
                                  codex_scan: 400 };
         find_sessions_with(&cwd.to_string_lossy(), agent, limit, &opts)
     }
@@ -491,6 +491,40 @@ fn discovery_newest_first_both_agents() {
     let agents: Vec<&str> = got.iter().map(|g| g.agent.as_str()).collect();
     assert_eq!(agents, vec!["claude", "codex", "claude"]);
     assert_eq!(name(&d.c_old), "old.jsonl");
+}
+
+#[test]
+fn search_reads_extra_agent_folders() {
+    // A Claude Code config folder and a Codex home outside the defaults, as CLAUDE_CONFIG_DIR and CODEX_HOME
+    // would name them.
+    let d = disc();
+    let b = d.tmp.path();
+    let repo_n = normalize_cwd(&d.repo.to_string_lossy());
+    let extra_cfg = b.join("custom-claude");
+    let c_extra = write_jsonl(
+        &extra_cfg.join("projects").join(claude_project_slug(&repo_n)).join("extra.jsonl"),
+        &claude_rows(),
+    );
+    let extra_home = b.join("custom-codex");
+    let x_extra = write_jsonl(
+        &extra_home.join("sessions").join("2026").join("12").join("02").join("rollout-2026-12-02T09-00-00-ccc.jsonl"),
+        &codex_modern_rows(&repo_n),
+    );
+    set_mtime(&c_extra, 5);
+    set_mtime(&x_extra, 50);
+    let base = AgentFolders { claude: vec![d.cfg.clone()], codex: vec![b.join("codex")] };
+    let only_base = find_sessions_with(&repo_n, "auto", 0, &FindOptions::in_folders(&base));
+    assert_eq!(only_base.len(), 3);
+    let all = AgentFolders {
+        claude: vec![d.cfg.clone(), extra_cfg.clone()],
+        codex: vec![b.join("codex"), extra_home.clone()],
+    };
+    let hits = find_sessions_with(&repo_n, "auto", 0, &FindOptions::in_folders(&all));
+    let names: Vec<String> = hits.iter().map(|g| name(&g.path)).collect();
+    assert_eq!(names, vec!["extra.jsonl".to_string(), "new.jsonl".into(), name(&x_extra), name(&d.x_hit), "old.jsonl".into()]);
+    // The latest session comes from the extra Claude Code folder.
+    let rec = read_latest_session_with(&repo_n, "auto", None, &FindOptions::in_folders(&all)).unwrap();
+    assert_eq!(name(Path::new(&rec.path)), "extra.jsonl");
 }
 
 #[test]

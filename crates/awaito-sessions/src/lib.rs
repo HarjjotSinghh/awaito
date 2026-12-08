@@ -17,5 +17,6 @@ pub use models::{AgentClaim, CommandRun, CommandStatus, FileEdit, SessionRecord,
 pub use redact::{REDACTED, has_secret, redact_text};
 pub use sessions::{
     FindOptions, SessionHit, detect_agent, extract_claims, find_sessions, find_sessions_with, merge_session_with_hooks,
-    parse_claude_session, parse_codex_session, parse_hook_log, read_latest_session, read_session, read_session_in,
+    parse_claude_session, parse_codex_session, parse_hook_log, read_latest_session, read_latest_session_with, read_session,
+    read_session_in,
 };

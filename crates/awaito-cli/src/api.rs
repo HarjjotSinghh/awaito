@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use awaito_card::types::{HandoffCardData, PostResult};
 use awaito_card::{GhClient, install_stale_workflow, mark_card_stale, parse_card_marker, render_card, render_stale_workflow};
-use awaito_sessions::paths::{claude_config_dir, codex_home, find_repo_root, is_within, normalize_cwd};
-use awaito_sessions::{SessionHit, SessionRecord, find_sessions, hooks, read_latest_session};
+use awaito_sessions::paths::{AgentFolders, find_repo_root, is_within, normalize_cwd};
+use awaito_sessions::{FindOptions, SessionHit, SessionRecord, find_sessions_with, hooks, read_latest_session_with};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -108,16 +108,24 @@ pub fn settings_have_hook(path: &Path) -> bool {
 
 /// Agents, gh, hook and workflow state for the repo at `cwd`.
 pub fn check_repo_status(cwd: &str) -> RepoStatus {
+    check_repo_status_in(cwd, &AgentFolders::defaults())
+}
+
+/// [`check_repo_status`] reading sessions from `folders`. An agent counts as installed when any of its
+/// folders exists; `config_dir` is the first that does (else the first listed).
+pub fn check_repo_status_in(cwd: &str, folders: &AgentFolders) -> RepoStatus {
     let root = repo_root(cwd);
     let root_s = root.to_string_lossy().into_owned();
     let git = collect_git_info(&root_s, None);
+    let opts = FindOptions::in_folders(folders);
     let mut agents = Vec::new();
-    for (agent, dir) in [("claude", claude_config_dir()), ("codex", codex_home())] {
+    for (agent, dirs) in [("claude", &folders.claude), ("codex", &folders.codex)] {
+        let dir = dirs.iter().find(|d| d.is_dir()).or(dirs.first());
         agents.push(AgentStatus {
             agent: agent.into(),
-            installed: dir.is_dir(),
-            config_dir: dir.to_string_lossy().into_owned(),
-            sessions_for_repo: find_sessions(&root_s, agent, STATUS_SESSION_SCAN).len(),
+            installed: dir.is_some_and(|d| d.is_dir()),
+            config_dir: dir.map(|d| d.to_string_lossy().into_owned()).unwrap_or_default(),
+            sessions_for_repo: find_sessions_with(&root_s, agent, STATUS_SESSION_SCAN, &opts).len(),
         });
     }
     let gh = GhClient::system();
@@ -248,8 +256,13 @@ pub fn py_json_str(s: &str) -> String {
 
 /// Recent agent sessions for the repo at `cwd`, newest first. `agent` is auto, claude or codex.
 pub fn list_repo_sessions(cwd: &str, agent: &str, limit: usize) -> Vec<SessionHit> {
+    list_repo_sessions_in(cwd, agent, limit, &AgentFolders::defaults())
+}
+
+/// [`list_repo_sessions`] reading the agent folders in `folders`.
+pub fn list_repo_sessions_in(cwd: &str, agent: &str, limit: usize, folders: &AgentFolders) -> Vec<SessionHit> {
     let root = repo_root(cwd);
-    find_sessions(&root.to_string_lossy(), agent, limit)
+    find_sessions_with(&root.to_string_lossy(), agent, limit, &FindOptions::in_folders(folders))
 }
 
 // ---------------------------------------------------------------- draft
@@ -293,9 +306,21 @@ pub fn draft_card_as(
     pr: Option<&str>,
     token: Option<&GhToken>,
 ) -> ApiResult<DraftResult> {
+    draft_card_in(cwd, agent, session_path, pr, token, &AgentFolders::defaults())
+}
+
+/// [`draft_card_as`] looking for the latest session (when no `session_path` is given) in `folders`.
+pub fn draft_card_in(
+    cwd: &str,
+    agent: &str,
+    session_path: Option<&str>,
+    pr: Option<&str>,
+    token: Option<&GhToken>,
+    folders: &AgentFolders,
+) -> ApiResult<DraftResult> {
     let cwd = normalize_cwd(cwd);
     let mut warnings = Vec::new();
-    let session = load_session(&cwd, agent, session_path, &mut warnings)?;
+    let session = load_session_in(&cwd, agent, session_path, &mut warnings, folders)?;
     // A session from another checkout of this repo (a linked worktree) is drafted there: that is where its
     // branch is checked out, so git and gh read the right HEAD.
     let cwd = session
@@ -376,8 +401,19 @@ pub fn load_session(
     session_path: Option<&str>,
     warnings: &mut Vec<String>,
 ) -> ApiResult<Option<SessionRecord>> {
+    load_session_in(cwd, agent, session_path, warnings, &AgentFolders::defaults())
+}
+
+/// [`load_session`] looking for the latest session in `folders`.
+pub fn load_session_in(
+    cwd: &str,
+    agent: &str,
+    session_path: Option<&str>,
+    warnings: &mut Vec<String>,
+    folders: &AgentFolders,
+) -> ApiResult<Option<SessionRecord>> {
     let explicit = session_path.filter(|s| !s.is_empty());
-    let session = match read_latest_session(cwd, agent, explicit) {
+    let session = match read_latest_session_with(cwd, agent, explicit, &FindOptions::in_folders(folders)) {
         Ok(s) => Some(s),
         Err(e) if explicit.is_some() => return Err(ApiError::new("no_session", e.to_string())),
         Err(e) => {
@@ -697,7 +733,12 @@ pub fn summarize_session(rec: &SessionRecord) -> SessionSummary {
 
 /// [`list_repo_sessions`], each read and summarized. A file that fails to parse still gets a row.
 pub fn list_session_summaries(cwd: &str, agent: &str, limit: usize) -> Vec<SessionSummary> {
-    list_repo_sessions(cwd, agent, limit)
+    list_session_summaries_in(cwd, agent, limit, &AgentFolders::defaults())
+}
+
+/// [`list_session_summaries`] reading the agent folders in `folders`.
+pub fn list_session_summaries_in(cwd: &str, agent: &str, limit: usize, folders: &AgentFolders) -> Vec<SessionSummary> {
+    list_repo_sessions_in(cwd, agent, limit, folders)
         .into_iter()
         .map(|hit| match awaito_sessions::read_session(&hit.path, &hit.agent, true) {
             Ok(rec) => summarize_session(&rec),
