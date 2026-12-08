@@ -20,7 +20,7 @@ use awaito_cli::api::{
     RepoStatus, RepoSummary, SessionSummary, SetupPlanItem, SetupResult, SetupState,
 };
 use awaito_sessions::discover::{DiscoverOptions, DiscoveryCache};
-use awaito_sessions::paths::AgentFolders;
+use awaito_sessions::paths::{AgentFolders, folder_key};
 use folders::FolderRow;
 use serde::Serialize;
 use state::Saved;
@@ -402,17 +402,27 @@ struct ShellRefresh {
     changed: bool,
 }
 
+/// Run `f` on the saved state away from the main thread. Folder rows check each folder on disk, and a dead
+/// network mount must not freeze the window.
+async fn with_saved<T: Send + 'static>(app: &AppHandle, f: impl FnOnce(&mut Saved) -> T + Send + 'static) -> Res<T> {
+    let app = app.clone();
+    blocking(move || {
+        let state = app.state::<AppState>();
+        Ok(state.with(&app, f))
+    })
+    .await
+}
+
 /// Every agent folder, with its source (default, shell or added), for Settings and the empty states.
 #[tauri::command]
-fn agent_folders(app: AppHandle, state: State<'_, AppState>) -> Vec<FolderRow> {
-    let defaults = AgentFolders::defaults();
-    state.with(&app, |s| s.folder_rows(&defaults))
+async fn agent_folders(app: AppHandle) -> Res<Vec<FolderRow>> {
+    with_saved(&app, |s| s.folder_rows(&AgentFolders::defaults())).await
 }
 
 /// Add a Claude Code config folder (`agent` claude) or a Codex home (`agent` codex) with the folder dialog.
 /// The folder must hold `projects` or `sessions`. None when the dialog is cancelled.
 #[tauri::command]
-async fn add_agent_folder(agent: String, app: AppHandle, state: State<'_, AppState>) -> Res<Option<Vec<FolderRow>>> {
+async fn add_agent_folder(agent: String, app: AppHandle) -> Res<Option<Vec<FolderRow>>> {
     let title = match agent.as_str() {
         "claude" => "Add a Claude Code config folder",
         "codex" => "Add a Codex home folder",
@@ -424,35 +434,42 @@ async fn add_agent_folder(agent: String, app: AppHandle, state: State<'_, AppSta
     })
     .await?;
     let Some(dir) = picked else { return Ok(None) };
-    let defaults = AgentFolders::defaults();
-    let rows = state.with(&app, |s| s.folder_rows(&defaults));
+    let rows = with_saved(&app, |s| s.folder_rows(&AgentFolders::defaults())).await?;
     let extra = blocking(move || folders::check_new_folder(&agent, &dir, &rows)).await?;
-    Ok(Some(state.with(&app, |s| {
-        s.extra_folders.push(extra);
+    // Checked again under the lock: two adds of one folder at once must not both land.
+    let rows = with_saved(&app, move |s| {
+        let defaults = AgentFolders::defaults();
+        let key = folder_key(Path::new(&extra.path));
+        let listed = s.folder_rows(&defaults).iter().any(|r| r.agent == extra.agent && folder_key(Path::new(&r.path)) == key);
+        if !listed {
+            s.extra_folders.push(extra);
+        }
         s.folder_rows(&defaults)
-    })))
+    })
+    .await?;
+    Ok(Some(rows))
 }
 
 #[tauri::command]
-fn remove_agent_folder(path: String, app: AppHandle, state: State<'_, AppState>) -> Vec<FolderRow> {
-    let defaults = AgentFolders::defaults();
-    state.with(&app, |s| {
+async fn remove_agent_folder(path: String, app: AppHandle) -> Res<Vec<FolderRow>> {
+    with_saved(&app, move |s| {
         s.remove_extra_folder(&path);
-        s.folder_rows(&defaults)
+        s.folder_rows(&AgentFolders::defaults())
     })
+    .await
 }
 
 /// Turn a folder found through the login shell on or off.
 #[tauri::command]
-fn set_shell_folder(path: String, on: bool, app: AppHandle, state: State<'_, AppState>) -> Res<Vec<FolderRow>> {
-    let defaults = AgentFolders::defaults();
-    state.with(&app, |s| {
+async fn set_shell_folder(path: String, on: bool, app: AppHandle) -> Res<Vec<FolderRow>> {
+    with_saved(&app, move |s| {
         if s.set_shell_folder(&path, on) {
-            Ok(s.folder_rows(&defaults))
+            Ok(s.folder_rows(&AgentFolders::defaults()))
         } else {
             Err(ApiError::new("not_shell_folder", "That folder did not come from your shell"))
         }
     })
+    .await?
 }
 
 /// Ask the login shell for `CLAUDE_CONFIG_DIR` and `CODEX_HOME`, once per launch. The saved answer is used
@@ -462,7 +479,7 @@ async fn refresh_shell_folders(app: AppHandle, state: State<'_, AppState>) -> Re
     let defaults = AgentFolders::defaults();
     let skip = cfg!(windows) || folders::env_has_both() || state.shell_checked.swap(true, Ordering::SeqCst);
     let read = if skip { None } else { blocking(|| Ok(folders::read_login_shell(Duration::from_secs(3)))).await? };
-    Ok(state.with(&app, |s| {
+    with_saved(&app, move |s| {
         let changed = match read {
             Some(f) if f != s.shell_folders => {
                 s.shell_folders = f;
@@ -471,7 +488,8 @@ async fn refresh_shell_folders(app: AppHandle, state: State<'_, AppState>) -> Re
             _ => false,
         };
         ShellRefresh { rows: s.folder_rows(&defaults), changed }
-    }))
+    })
+    .await
 }
 
 // ---------------------------------------------------------------- setup

@@ -897,7 +897,8 @@ async function rescanFolders() {
   try {
     takeInbox(await invoke('discover')); S.scanErr = '';
   } catch (e) { S.scanErr = `Could not look for repos: ${errText(e)}`; }
-  dropRepoData();
+  /* an open card keeps the rows it was opened from; they go stale and are read again later */
+  if (S.screen !== 'card' && S.screen !== 'stale') dropRepoData();
   if (S.screen === 'sessions') goSessions();
 }
 function leaveFolders() {

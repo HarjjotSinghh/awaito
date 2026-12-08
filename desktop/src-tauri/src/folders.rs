@@ -91,7 +91,11 @@ pub fn check_new_folder(agent: &str, dir: &Path, rows: &[FolderRow]) -> Result<E
         "codex" => "sessions",
         _ => return Err(ApiError::new("bad_agent", "Pick Claude Code or Codex")),
     };
-    if !is_agent_folder(agent, dir) {
+    // A marker that links out of the picked folder would widen which session files may be read.
+    let inside = std::fs::canonicalize(dir)
+        .and_then(|d| std::fs::canonicalize(dir.join(marker)).map(|m| m.starts_with(d)))
+        .unwrap_or(false);
+    if !is_agent_folder(agent, dir) || !inside {
         let kind = if agent == "claude" { "Claude Code config folder" } else { "Codex home folder" };
         return Err(ApiError::new(
             "not_agent_folder",
@@ -109,12 +113,15 @@ pub fn check_new_folder(agent: &str, dir: &Path, rows: &[FolderRow]) -> Result<E
 // ---------------------------------------------------------------- login shell
 
 /// Marks where the values start, so anything a shell profile prints first is skipped.
+#[cfg_attr(not(unix), allow(dead_code))]
 const MARK: &str = "awaito-env";
 
 /// The command the login shell runs: a NUL, the mark, then each value ending in a NUL.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub const SHELL_SCRIPT: &str = r#"printf '\000awaito-env\000%s\000%s\000' "$CLAUDE_CONFIG_DIR" "$CODEX_HOME""#;
 
 /// Read the two values from what the shell printed. None when the mark or the values are missing.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub fn parse_shell_output(out: &[u8]) -> Option<ShellFolders> {
     let mark = format!("\0{MARK}\0");
     let at = out.windows(mark.len()).position(|w| w == mark.as_bytes())?;
@@ -141,7 +148,8 @@ pub fn env_has_both() -> bool {
 }
 
 /// Ask the login shell (`$SHELL`, then zsh, then bash) for the two values. Gives up on a shell after
-/// `timeout`. None when no shell answered.
+/// `timeout`. A shell that answers with neither value (one that cannot read them, such as nushell) does not
+/// stop the next one. None when no shell answered; empty values when shells answered but set nothing.
 #[cfg(unix)]
 pub fn read_login_shell(timeout: std::time::Duration) -> Option<ShellFolders> {
     let mut shells: Vec<String> = Vec::new();
@@ -155,10 +163,19 @@ pub fn read_login_shell(timeout: std::time::Duration) -> Option<ShellFolders> {
             shells.push(s.into());
         }
     }
-    shells.iter().filter(|s| Path::new(s).is_file()).find_map(|s| {
-        let out = run_with_timeout(s, &["-ilc", SHELL_SCRIPT], timeout)?;
-        parse_shell_output(&out)
-    })
+    let mut answered = false;
+    for s in shells.iter().filter(|s| Path::new(s).is_file()) {
+        let Some(got) = run_with_timeout(s, &["-ilc", SHELL_SCRIPT], timeout, |b| parse_shell_output(b).is_some())
+            .and_then(|out| parse_shell_output(&out))
+        else {
+            continue;
+        };
+        if got != ShellFolders::default() {
+            return Some(got);
+        }
+        answered = true;
+    }
+    answered.then(ShellFolders::default)
 }
 
 /// Windows apps get the user's environment from the system, so there is no shell to ask.
@@ -167,10 +184,20 @@ pub fn read_login_shell(_timeout: std::time::Duration) -> Option<ShellFolders> {
     None
 }
 
-/// Run `program` with stdin and stderr closed and return its stdout, or None when it does not finish in
-/// `timeout` (it is then killed).
+/// Most a shell may print before it is cut off.
 #[cfg(unix)]
-pub fn run_with_timeout(program: &str, args: &[&str], timeout: std::time::Duration) -> Option<Vec<u8>> {
+const MAX_OUT: usize = 64 * 1024;
+
+/// Run `program` with stdin and stderr closed and return its stdout once `done` says the output is complete
+/// or the program closes stdout. None when neither happens in `timeout`. Whatever is still running then (the
+/// program and anything it started, such as a daemon from a shell profile) is killed as one process group.
+#[cfg(unix)]
+pub fn run_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+    done: fn(&[u8]) -> bool,
+) -> Option<Vec<u8>> {
     use std::io::Read;
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
@@ -188,11 +215,31 @@ pub fn run_with_timeout(program: &str, args: &[&str], timeout: std::time::Durati
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
+        let mut chunk = [0u8; 4096];
+        // A daemon that inherits stdout keeps it open after the shell exits, so stop at a full answer
+        // instead of waiting for the end of the stream.
+        while let Ok(n) = stdout.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if done(&buf) || buf.len() >= MAX_OUT {
+                break;
+            }
+        }
         let _ = tx.send(buf);
     });
     let got = rx.recv_timeout(timeout).ok();
-    let _ = child.kill();
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        // The group id is the child's pid (process_group(0) above); a negative pid kills the whole group.
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", "--", &format!("-{}", child.id())])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = child.kill();
+    }
     let _ = child.wait();
     got
 }
@@ -229,12 +276,39 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_daemon_holding_stdout_does_not_hide_the_answer() {
+        let start = std::time::Instant::now();
+        let script = r#"sleep 5 & printf '\000awaito-env\000/a\000/b\000'"#;
+        let out = run_with_timeout("/bin/sh", &["-c", script], std::time::Duration::from_secs(3), |b| {
+            parse_shell_output(b).is_some()
+        });
+        let got = out.and_then(|o| parse_shell_output(&o)).expect("the answer is read before the daemon exits");
+        assert_eq!(got.claude.as_deref(), Some("/a"));
+        assert!(start.elapsed() < std::time::Duration::from_secs(2), "{:?}", start.elapsed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hung_shell_is_killed_with_what_it_started() {
+        let dir = tmp("group");
+        let pidfile = dir.join("pid");
+        let script = format!("sleep 30 & echo $! > '{}'; wait", pidfile.display());
+        let got = run_with_timeout("/bin/sh", &["-c", &script], std::time::Duration::from_millis(500), |_| false);
+        assert_eq!(got, None);
+        let pid = std::fs::read_to_string(&pidfile).unwrap().trim().to_string();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let alive = std::process::Command::new("/bin/kill").args(["-0", &pid]).status().unwrap().success();
+        assert!(!alive, "the shell's child {pid} is still running");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_shell_that_hangs_is_stopped() {
         let start = std::time::Instant::now();
-        let got = run_with_timeout("/bin/sh", &["-c", "sleep 5"], std::time::Duration::from_millis(300));
+        let got = run_with_timeout("/bin/sh", &["-c", "sleep 5"], std::time::Duration::from_millis(300), |_| false);
         assert_eq!(got, None);
         assert!(start.elapsed() < std::time::Duration::from_secs(3), "{:?}", start.elapsed());
-        assert_eq!(run_with_timeout("/no/such/shell", &[], std::time::Duration::from_millis(300)), None);
+        assert_eq!(run_with_timeout("/no/such/shell", &[], std::time::Duration::from_millis(300), |_| false), None);
     }
 
     #[cfg(unix)]
@@ -251,7 +325,10 @@ mod tests {
         );
         std::fs::write(&shell, script).unwrap();
         std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let out = run_with_timeout(&shell.to_string_lossy(), &["-ilc", SHELL_SCRIPT], std::time::Duration::from_secs(3)).unwrap();
+        let out = run_with_timeout(&shell.to_string_lossy(), &["-ilc", SHELL_SCRIPT], std::time::Duration::from_secs(3), |b| {
+            parse_shell_output(b).is_some()
+        })
+        .unwrap();
         let got = parse_shell_output(&out).unwrap();
         assert_eq!(got.claude.as_deref(), Some(&*claude.to_string_lossy()));
         assert_eq!(got.codex, None);
