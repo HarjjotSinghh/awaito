@@ -5,10 +5,10 @@
 </picture>
 
 <p align="center">
-  <a href="https://github.com/HarjjotSinghh/awaito/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/HarjjotSinghh/awaito/ci.yml?branch=main&style=flat-square&label=ci&labelColor=0d121b"></a>
-  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-50565e?style=flat-square&labelColor=0d121b"></a>
-  <img alt="Rust 2024 edition" src="https://img.shields.io/badge/rust-2024_edition-50565e?style=flat-square&labelColor=0d121b">
-  <img alt="Platforms: macOS, Linux, Windows" src="https://img.shields.io/badge/platforms-macOS_|_Linux_|_Windows-50565e?style=flat-square&labelColor=0d121b">
+  <a href="https://github.com/HarjjotSinghh/awaito/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/HarjjotSinghh/awaito/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <a href="LICENSE"><img alt="License: MIT" src=".github/assets/badges/license.svg"></a>
+  <img alt="Rust 2024 edition" src=".github/assets/badges/rust.svg">
+  <img alt="Platforms: macOS, Linux, Windows" src=".github/assets/badges/platforms.svg">
 </p>
 
 # Awaito
