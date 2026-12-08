@@ -487,7 +487,7 @@ mod tests {
         let stale = codex.join("2001/01/02/rollout-old.jsonl");
         write(&stale, &codex_line(&main));
         age(&stale, 45);
-        let opts = DiscoverOptions { claude_config_dirs: Some(vec![]), codex_root: Some(codex), ..Default::default() };
+        let opts = DiscoverOptions { claude_config_dirs: Some(vec![]), codex_roots: Some(vec![codex]), ..Default::default() };
         let mut cache = DiscoveryCache::default();
         let repos = discover_repos(&opts, &mut cache);
         assert_eq!(repos.len(), 1, "{repos:?}");
