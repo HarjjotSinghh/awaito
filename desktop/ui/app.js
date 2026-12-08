@@ -10,6 +10,21 @@ const ic = (id, cls = '') => `<svg class="ic ${cls}" aria-hidden="true"><use hre
 /* Agent logos are real brand marks (filled, b-* symbols); every other icon is a stroked line icon. */
 const BRANDS = new Set(['claude', 'codex', 'cursor', 'gemini', 'copilot', 'opencode', 'amp', 'cline', 'windsurf', 'kiro', 'roo', 'goose', 'kilo']);
 const brand = (a, cls = '') => BRANDS.has(a) ? `<svg class="ic brand ${cls}" aria-hidden="true"><use href="#b-${a}"/></svg>` : ic('term', cls);
+/* GitHub avatar for a user or org login. The first letter shows until the image loads and stays if it fails
+   (offline, or a name GitHub does not know). One size per login, so every place shares one cached image.
+   People are round, owners (users or orgs) are rounded squares. */
+const GH_LOGIN = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/;
+const AV_OK = new Set(), AV_BAD = new Set();
+function av(login, size = 'sm', shape = '') {
+  const l = String(login || '').trim().replace(/^@/, ''), cls = `av ${size}${shape ? ' ' + shape : ''}`;
+  if (!GH_LOGIN.test(l)) return `<span class="${cls} none" aria-hidden="true">${ic('owner', 'sm')}</span>`;
+  const k = l.toLowerCase(), ini = `<i>${esc(l[0].toUpperCase())}</i>`;
+  if (AV_BAD.has(k)) return `<span class="${cls}" aria-hidden="true">${ini}</span>`;
+  const src = `https://github.com/${l}.png?size=64`;
+  return `<span class="${cls}${AV_OK.has(k) ? ' ok' : ''}" aria-hidden="true">${ini}<img alt="" decoding="async" draggable="false" src="${esc(src)}" data-k="${esc(k)}"></span>`;
+}
+document.addEventListener('load', e => { const t = e.target; if (t.tagName === 'IMG' && t.dataset.k) { AV_OK.add(t.dataset.k); t.parentNode.classList.add('ok'); } }, true);
+document.addEventListener('error', e => { const t = e.target; if (t.tagName === 'IMG' && t.dataset.k) { AV_BAD.add(t.dataset.k); t.remove(); } }, true);
 const mark = a => BRANDS.has(a) ? brand(a, 'sm') : ic(a, 'sm');
 const RET = '<kbd aria-label="Enter"><svg class="kk"><use href="#k-ret"/></svg></kbd>';
 /* Which computer the copy names: the sessions are read from this machine, whatever the OS. */
@@ -291,15 +306,15 @@ const backBtn = (act, label) => `<button class="back" data-act="${act}" aria-lab
 /* ---------- Header switcher: all repos, one owner, one repo ---------- */
 function paintWhere() {
   const k = viewKind();
-  $('#where').innerHTML = `<button class="wsw" data-act="menu" aria-haspopup="menu" aria-expanded="${S.menu}" aria-label="Switch repos">${ic(k === 'all' ? 'stack' : k === 'owner' ? 'owner' : 'folder', 'sm')}<span class="repo-n">${esc(viewLabel())}</span>${ic('chev', 'sm')}</button>`;
+  $('#where').innerHTML = `<button class="wsw" data-act="menu" aria-haspopup="menu" aria-expanded="${S.menu}" aria-label="Switch repos">${k === 'owner' ? av(viewLabel(), 'xs', 'sq') : ic(k === 'all' ? 'stack' : 'folder', 'sm')}<span class="repo-n">${esc(viewLabel())}</span>${ic('chev', 'sm')}</button>`;
 }
 function loginChip(owner) {
   const opts = ownerLogins(owner), cur = shownLogin({ owner });
   /* no signed-in login sees this owner: the rows say so, a chip would only mislead */
   if (!cur || (S.access && !opts.length && !S.ownerLogins[lc(owner)])) return '';
-  if (opts.length < 2) return `<span class="lg">@${esc(cur)}</span>`;
+  if (opts.length < 2) return `<span class="lg">${av(cur, 'xs')}@${esc(cur)}</span>`;
   const open = S.lmenu && lc(S.lmenu) === lc(owner);
-  return `<button class="cyc sm" data-act="login" data-owner="${esc(owner)}" aria-haspopup="menu" aria-expanded="${!!open}" aria-label="GitHub login for ${esc(owner)}: @${esc(cur)}">@${esc(cur)}${ic('chev', 'sm')}</button>`;
+  return `<button class="cyc sm" data-act="login" data-owner="${esc(owner)}" aria-haspopup="menu" aria-expanded="${!!open}" aria-label="GitHub login for ${esc(owner)}: @${esc(cur)}">${av(cur, 'xs')}@${esc(cur)}${ic('chev', 'sm')}</button>`;
 }
 function menuRepo(r) {
   const cur = S.view === `repo:${r.root}`;
@@ -314,7 +329,7 @@ function menuHtml() {
   let h = `<div class="mgrp"><div class="mrow" aria-current="${S.view === 'all'}"><button class="mi" role="menuitem" data-act="view" data-to="all">${ic('stack', 'sm')}<span><span class="t1">All repos</span><span class="t2">${plural(n, 'repo', 'repos')} with sessions in 30&nbsp;days</span></span></button></div></div>`;
   for (const g of S.inbox.groups) {
     const head = g.owner
-      ? `<div class="mrow mh" aria-current="${lc(S.view) === lc(`owner:${g.owner}`)}"><button class="mi" role="menuitem" data-act="view" data-to="owner:${esc(g.owner)}">${ic('owner', 'sm')}<span class="t1">${esc(g.label)}</span></button>${loginChip(g.owner)}</div>`
+      ? `<div class="mrow mh" aria-current="${lc(S.view) === lc(`owner:${g.owner}`)}"><button class="mi" role="menuitem" data-act="view" data-to="owner:${esc(g.owner)}">${av(g.owner, 'sm', 'sq')}<span class="t1">${esc(g.label)}</span></button>${loginChip(g.owner)}</div>`
       : `<p class="mlab">${esc(g.label)}</p>`;
     h += `<div class="mgrp">${head}${g.repos.map(menuRepo).join('')}</div>`;
   }
@@ -367,7 +382,7 @@ function toggleLoginMenu(owner, btn) {
   const opts = ownerLogins(owner); if (opts.length < 2) return;
   const cur = lc(shownLogin({ owner }));
   S.lmenu = owner;
-  m.innerHTML = `<p class="mlab">Post as</p>` + opts.map(l => `<div class="mrow" aria-current="${lc(l) === cur}"><button class="mi" role="menuitemradio" aria-checked="${lc(l) === cur}" data-act="pick-login" data-owner="${esc(owner)}" data-login="${esc(l)}">${lc(l) === cur ? ic('check', 'sm') : '<span></span>'}<span class="t1">@${esc(l)}</span></button></div>`).join('');
+  m.innerHTML = `<p class="mlab">Post as</p>` + opts.map(l => `<div class="mrow" aria-current="${lc(l) === cur}"><button class="mi" role="menuitemradio" aria-checked="${lc(l) === cur}" data-act="pick-login" data-owner="${esc(owner)}" data-login="${esc(l)}"><span class="ck">${lc(l) === cur ? ic('check', 'sm') : ''}</span>${av(l)}<span class="t1">@${esc(l)}</span></button></div>`).join('');
   m.hidden = false;
   const r = btn.getBoundingClientRect(), w = $('#win').getBoundingClientRect();
   m.style.top = `${Math.round(r.bottom - w.top + 6)}px`;
@@ -596,7 +611,7 @@ function groupHead(x) {
   if (!g) return `<p class="sec-l${x.dim ? ' dim' : ''}">${x.label}</p>`;
   if (!g.owner) return `<div class="sec-l">${esc(g.label)}<span class="sp"></span><span class="gnote">Cards post to GitHub PRs&nbsp;only</span></div>`;
   const unready = g.repos.filter(r => S.setupSt[r.root] && !isReady(r.root)).length;
-  return `<div class="sec-l">${esc(g.label)}<span class="sp"></span>${unready ? `<button class="ghost" data-act="bulk" data-owner="${esc(g.owner)}">Set up all repos in ${esc(g.owner)}</button>` : ''}${loginChip(g.owner)}</div>`;
+  return `<div class="sec-l">${av(g.owner, 'xs', 'sq')}${esc(g.label)}<span class="sp"></span>${unready ? `<button class="ghost" data-act="bulk" data-owner="${esc(g.owner)}">Set up all repos in ${esc(g.owner)}</button>` : ''}${loginChip(g.owner)}</div>`;
 }
 function sessRows() {
   const secs = sections(), multi = viewKind() !== 'repo';
@@ -783,6 +798,10 @@ function proofCol() {
 }
 /* the chip shows who, the card keeps the full line ("@maya for review, since 14:06") */
 const shortWait = v => String(v || 'Unassigned').replace(/,\s*since\b.*$/, '').replace(/ for review$/, '');
+/* "@maya for review" -> maya; anything that is not one GitHub handle -> null */
+const waitLogin = v => { const m = /^@([A-Za-z0-9][A-Za-z0-9-]{0,38})$/.exec(shortWait(v)); return m ? m[1] : null; };
+const waitName = v => waitLogin(v) || shortWait(v);
+const waitIcon = (v, size = 'sm') => /^unassigned$/i.test(shortWait(v)) ? `<span class="av ${size} none" aria-hidden="true">${ic('nobody', 'sm')}</span>` : av(waitLogin(v) || '', size);
 const joinList = a => (a || []).join(' · ');
 const splitList = t => t.split('·').map(x => x.trim()).filter(Boolean);
 function editForm() {
@@ -791,7 +810,7 @@ function editForm() {
     <label class="f"><span>What changed</span><input data-f="what_changed" value="${esc(joinList(c.what_changed))}" spellcheck="false"></label>
     <label class="f"><span>Still open</span><input data-f="still_open" value="${esc(joinList(c.still_open))}" spellcheck="false"></label>
     <div class="two">
-      <button class="cyc" data-act="wait" aria-haspopup="menu" aria-expanded="${S.pick === 'wait'}" aria-label="Change who it waits on"><span class="k">Waiting on</span><span class="cv">${esc(shortWait(c.waiting_on))}</span>${ic('chev', 'sm')}</button>
+      <button class="cyc" data-act="wait" aria-haspopup="menu" aria-expanded="${S.pick === 'wait'}" aria-label="Change who it waits on"><span class="k">Waiting on</span>${waitIcon(c.waiting_on || 'Unassigned', 'xs')}<span class="cv">${esc(waitName(c.waiting_on))}</span>${ic('chev', 'sm')}</button>
       <button class="cyc" data-act="date" aria-haspopup="dialog" aria-expanded="${S.pick === 'date'}" aria-label="Change expected date"><span class="k">Result by</span><span class="cv">${esc(c.expected_result_date || 'Not set')}</span>${ic('chev', 'sm')}</button>
     </div>
   </div>`;
@@ -801,10 +820,10 @@ function pvInner() {
   return S.viewMode === 'markdown' ? `<pre>${esc(S.rv.markdown)}</pre>` : `<div class="ghm">${S.rv.html}</div>`;
 }
 function ghHead() {
-  const login = (S.cur && (S.curLogin || activeLogin())) || 'you';
+  const gh = (S.cur && (S.curLogin || activeLogin())) || '', login = gh || 'you';
   const edited = S.cur && S.cur.card;
   const ed = edited ? `<i class="sep"></i><span class="ghc-ed">edited${ic('chev')}</span>` : '';
-  return `<div class="ghc-h"><span class="ghc-av" aria-hidden="true">${esc(login.charAt(0).toUpperCase())}</span> <b>${esc(login)}</b> <span>${edited ? 'updates the comment' : 'commented now'}</span> ${ed}<span class="ghc-k">${ic('kebab')}</span></div>`;
+  return `<div class="ghc-h">${av(gh, 'gh')} <b>${esc(login)}</b> <span>${edited ? 'updates the comment' : 'commented now'}</span> ${ed}<span class="ghc-k">${ic('kebab')}</span></div>`;
 }
 function previewBox() {
   const n = S.cur.pr.number;
@@ -866,15 +885,15 @@ function parseDayLabel(v) {
   return d;
 }
 function waitGroups() {
-  const c = S.card, pr = c.pr || {}, seen = new Set(), add = (arr, v) => { const k = shortWait(v).toLowerCase(); if (!seen.has(k)) { seen.add(k); arr.push(v); } };
-  const rev = [], ppl = [], you = [];
-  (pr.requested_reviewers || []).forEach(p => add(rev, `@${p} for review`));
-  if (pr.author) add(ppl, `@${pr.author}`);
-  (S.waitExtra || []).forEach(v => add(ppl, v));
+  const c = S.card, pr = c.pr || {}, seen = new Set(), add = (arr, v, hint) => { const k = shortWait(v).toLowerCase(); if (!seen.has(k)) { seen.add(k); arr.push([v, hint]); } };
+  const sug = [], you = [];
+  (pr.requested_reviewers || []).forEach(p => add(sug, `@${p} for review`, 'Requested reviewer'));
+  if (pr.author) add(sug, `@${pr.author}`, 'Opened this PR');
+  (S.waitExtra || []).forEach(v => add(sug, v, 'Added by you'));
   const owner = S.cur && S.cur.repo && S.cur.repo.owner;
-  (owner ? ownerLogins(owner) : []).forEach(l => add(you, `@${l}`));
-  const cur = c.waiting_on && !/^unassigned$/i.test(c.waiting_on) && !seen.has(shortWait(c.waiting_on).toLowerCase()) ? [c.waiting_on] : [];
-  return [['Current', cur], ['Reviewers', rev], ['On this PR', ppl], ['Your logins', you], ['', ['Unassigned']]].filter(g => g[1].length);
+  (owner ? ownerLogins(owner) : []).forEach(l => add(you, `@${l}`, 'Your login'));
+  if (c.waiting_on && !/^unassigned$/i.test(c.waiting_on) && !seen.has(shortWait(c.waiting_on).toLowerCase())) sug.unshift([c.waiting_on, 'Current']);
+  return [['Suggestions', sug], ['Your logins', you], ['', [['Unassigned', 'Nobody yet']]]].filter(g => g[1].length);
 }
 function dateOpts() {
   const t = startOfDay(new Date()), out = [['Not set', '']], seen = new Set(['Not set']);
@@ -887,9 +906,35 @@ function dateOpts() {
   push(dayLabel(addDays(t, 14)), 'In 2 weeks');
   return out;
 }
-function pickRow(v, cur, hint = '') {
+/* people rows put the hint under the name, like GitHub's reviewer picker; date rows keep it on the right */
+function pickRow(v, cur, hint = '', icon = '', label = v, stack = false) {
   const on = v === cur;
-  return `<div class="mrow" aria-current="${on}"><button class="mi" role="menuitemradio" aria-checked="${on}" data-act="pick-val" data-v="${esc(v)}">${on ? ic('check', 'sm') : '<span></span>'}<span class="t1">${esc(v)}</span>${hint ? `<span class="hint">${esc(hint)}</span>` : ''}</button></div>`;
+  const txt = stack ? `<span class="tt"><span class="t1">${esc(label)}</span>${hint ? `<span class="t2">${esc(hint)}</span>` : ''}</span>` : `<span class="t1">${esc(label)}</span>${hint ? `<span class="hint">${esc(hint)}</span>` : ''}`;
+  return `<div class="mrow" aria-current="${on}"><button class="mi${stack ? ' pp' : ''}" role="menuitemradio" aria-checked="${on}" data-act="pick-val" data-v="${esc(v)}" data-q="${esc(String(label).toLowerCase())}"><span class="ck">${on ? ic('check', 'sm') : ''}</span>${icon}${txt}</button></div>`;
+}
+/* the typed name as a row of its own when nobody listed matches it exactly; its avatar waits for a pause in typing */
+let newAvT = 0;
+function filterWait() {
+  const i = $('#waitIn'), m = $('#pmenu'); if (!i || !m) return;
+  const raw = i.value.trim(), q = raw.replace(/^@/, '').toLowerCase();
+  let exact = false;
+  m.querySelectorAll('.mgrp[data-g]').forEach(g => {
+    let any = false;
+    g.querySelectorAll('.mi[data-q]').forEach(b => { const hit = !q || b.dataset.q.includes(q); if (b.dataset.q === q) exact = true; b.parentNode.hidden = !hit; any = any || hit; });
+    g.hidden = !any;
+  });
+  const nw = m.querySelector('[data-g-new]'), handle = GH_LOGIN.test(q);
+  clearTimeout(newAvT);
+  if (nw) {
+    nw.hidden = !raw || exact;
+    if (!nw.hidden) {
+      const label = handle ? '@' + raw.replace(/^@/, '') : raw;
+      nw.querySelector('.mi').innerHTML = `<span class="ck"></span>${handle ? `<span class="av sm" aria-hidden="true"><i>${esc(q[0].toUpperCase())}</i></span>` : `<span class="av sm none" aria-hidden="true">${ic('owner', 'sm')}</span>`}<span class="tt"><span class="t1">${esc(label)}</span><span class="t2">${handle ? 'Add this GitHub user' : 'Add as written'}</span></span>`;
+      if (handle) newAvT = setTimeout(() => { const s = nw.querySelector('.av'); if (s && $('#waitIn') && $('#waitIn').value.trim().replace(/^@/, '').toLowerCase() === q) s.outerHTML = av(q); }, 300);
+    }
+  }
+  const empty = m.querySelector('.pempty'); if (empty) empty.hidden = $$('#pmenu .pscroll .mi').some(b => b.offsetParent !== null);
+  const sc = m.querySelector('.pscroll'); if (sc) edgeFade(sc);
 }
 function paintPick() {
   const m = $('#pmenu'), c = S.card; if (!m || !S.pick || !c) return;
@@ -897,18 +942,22 @@ function paintPick() {
   if (S.pick === 'wait') {
     const cur = c.waiting_on || 'Unassigned';
     m.setAttribute('role', 'menu'); m.setAttribute('aria-label', 'Waiting on');
-    m.innerHTML = `<div class="pscroll">${waitGroups().map(([lab, vs]) => `<div class="mgrp">${lab ? `<p class="mlab">${lab}</p>` : ''}${vs.map(v => pickRow(v, cur)).join('')}</div>`).join('')}</div>
-      <form class="padd" data-form="wait-add"><input id="waitIn" placeholder="Someone else, like @maya" spellcheck="false" autocomplete="off" aria-label="Someone else"><button class="btn sm" data-act="wait-add" type="button">Add</button></form>`;
+    m.innerHTML = `<div class="psearch">${ic('search', 'sm')}<input id="waitIn" placeholder="Type or choose a user" spellcheck="false" autocomplete="off" aria-label="Find or add who it waits on"></div>
+      <div class="pscroll">${waitGroups().map(([lab, vs]) => `<div class="mgrp" data-g>${lab ? `<p class="mlab">${lab}</p>` : ''}${vs.map(([v, h]) => pickRow(v, cur, h, waitIcon(v), waitName(v), true)).join('')}</div>`).join('')}
+      <div class="mgrp" data-g-new hidden><div class="mrow"><button class="mi pp" data-act="wait-add"></button></div></div><p class="pempty" hidden>Type a GitHub username to add someone</p></div>`;
   } else {
     const cur = c.expected_result_date || 'Not set';
     m.setAttribute('role', 'dialog'); m.setAttribute('aria-label', 'Result by');
     const custom = cur !== 'Not set' && !dateOpts().some(o => o[0] === cur);
-    m.innerHTML = `<div class="pscroll"><div class="mgrp">${dateOpts().map(([v, h]) => pickRow(v, cur, h)).join('')}${custom ? pickRow(cur, cur, 'Picked') : ''}</div>
-      <div class="mgrp"><div class="mrow"><button class="mi" data-act="cal-open">${ic('calendar', 'sm')}<span class="t1">Pick a date</span>${ic('chev', 'sm go')}</button></div></div></div>`;
+    const dIc = v => v === 'Not set' ? ic('nobody', 'sm') : ic('clock', 'sm');
+    m.innerHTML = `<div class="pscroll"><div class="mgrp">${dateOpts().map(([v, h]) => pickRow(v, cur, h, dIc(v))).join('')}${custom ? pickRow(cur, cur, 'Picked', ic('calendar', 'sm')) : ''}</div>
+      <div class="mgrp"><div class="mrow"><button class="mi" data-act="cal-open"><span class="ck"></span>${ic('calendar', 'sm')}<span class="t1">Pick a date</span>${ic('chev', 'sm go')}</button></div></div></div>`;
   }
   placePick();
-  const f = m.querySelector('[aria-checked="true"]') || m.querySelector('button'); if (f) f.focus({ preventScroll: true });
-  if (f) f.scrollIntoView({ block: 'nearest' });
+  const f = m.querySelector('[aria-checked="true"]') || m.querySelector('button');
+  const fi = $('#waitIn') || f; if (fi) fi.focus({ preventScroll: true });
+  if ($('#waitIn')) m.querySelector('.pscroll').scrollTop = 0; /* search first, list from the top */
+  else if (f) f.scrollIntoView({ block: 'nearest' });
   const sc = m.querySelector('.pscroll'); if (sc) { edgeFade(sc); sc.addEventListener('scroll', () => edgeFade(sc), { passive: true }); }
 }
 /* fade the edge a list can still scroll toward, so a cut-off row reads as more, not as a bug */
@@ -946,8 +995,9 @@ function placePick() {
   const r = btn.getBoundingClientRect(), w = $('#win').getBoundingClientRect(), top0 = $('.tbar').getBoundingClientRect().bottom + 8;
   const below = w.bottom - DOCK_H - 8 - (r.bottom + 6), above = r.top - 6 - top0;
   m.hidden = false; m.style.maxHeight = 'none'; m.style.top = '0px'; m.style.bottom = 'auto';
-  m.style.width = `${Math.max(280, Math.round(r.width))}px`;
-  m.style.left = `${Math.round(Math.min(r.left, w.right - 12 - Math.max(280, r.width)) - w.left)}px`; m.style.right = 'auto';
+  const mw = Math.round(S.calOn ? Math.max(264, r.width) : r.width);
+  m.style.width = `${mw}px`;
+  m.style.left = `${Math.round(Math.min(r.left, w.right - 12 - mw) - w.left)}px`; m.style.right = 'auto';
   const need = m.scrollHeight, down = need <= below || below >= above, room = Math.max(160, Math.floor(down ? below : above));
   const h = Math.min(need, room);
   m.style.maxHeight = `${room}px`;
@@ -1368,6 +1418,7 @@ function toRepo() {
 document.addEventListener('input', e => {
   const t = e.target;
   if (t.dataset.f && S.card) { S.card[t.dataset.f] = splitList(t.value); rerender(); }
+  if (t.id === 'waitIn') filterWait();
 });
 document.addEventListener('keydown', e => {
   viaKey = true; setTimeout(() => { viaKey = false; }, 0);
@@ -1382,7 +1433,10 @@ document.addEventListener('keydown', e => {
   if (S.pick) {
     const m = $('#pmenu');
     if (e.key === 'Escape') { e.preventDefault(); if (S.calOn) return paintPick(); return closePick(true); }
-    if (e.key === 'Enter' && e.target.id === 'waitIn') { e.preventDefault(); return addWaitCustom(); }
+    if (e.key === 'Enter' && e.target.id === 'waitIn') {
+      e.preventDefault(); if (!e.target.value.trim()) return;
+      const first = $$('#pmenu .pscroll .mi').find(b => b.offsetParent !== null); if (first) first.click(); return;
+    }
     if (S.calOn && e.target.classList.contains('cday') && /^Arrow|^Page|^Home$|^End$/.test(e.key)) {
       e.preventDefault();
       const d0 = new Date(+e.target.dataset.t), step = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -7, ArrowDown: 7 }[e.key];
@@ -1394,9 +1448,12 @@ document.addEventListener('keydown', e => {
       const nb = m.querySelector(`.cday[data-t="${d.getTime()}"]`); if (nb) { m.querySelectorAll('.cday').forEach(x => x.tabIndex = -1); nb.tabIndex = 0; nb.focus(); }
       return;
     }
-    if (!S.calOn && (e.key === 'ArrowDown' || e.key === 'ArrowUp') && e.target.id !== 'waitIn') {
-      e.preventDefault(); const bs = $$('#pmenu .mi'), i = bs.indexOf(document.activeElement);
-      const n = e.key === 'ArrowDown' ? (i + 1) % bs.length : (i - 1 + bs.length) % bs.length; if (bs[n]) { bs[n].focus(); bs[n].scrollIntoView({ block: 'nearest' }); }
+    if (!S.calOn && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+      e.preventDefault(); const bs = $$('#pmenu .mi').filter(b => b.offsetParent !== null), i = bs.indexOf(document.activeElement), box = $('#waitIn');
+      if (!bs.length) return;
+      if (box && ((e.key === 'ArrowUp' && i === 0) || (e.key === 'ArrowDown' && i === bs.length - 1))) return box.focus();
+      const n = e.target === box ? (e.key === 'ArrowDown' ? 0 : bs.length - 1) : e.key === 'ArrowDown' ? (i + 1) % bs.length : (i - 1 + bs.length) % bs.length;
+      if (bs[n]) { bs[n].focus(); bs[n].scrollIntoView({ block: 'nearest' }); }
       return;
     }
     if (e.key === 'Tab' && m && !m.contains(document.activeElement)) return closePick();
