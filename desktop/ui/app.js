@@ -641,7 +641,7 @@ function headSub() {
 function headActs() {
   const k = viewKind(), repos = viewRepos();
   const fl = { all: 'All agents', claude: 'Claude Code', codex: 'Codex' }[S.filter];
-  const filter = rowsAll().length ? `<button class="cyc" data-act="filter" aria-label="Change agent filter">${S.filter === 'all' ? '' : mark(S.filter)}${esc(fl)}${ic('cycle', 'sm')}</button>` : '';
+  const filter = rowsAll().length ? `<button class="cyc fpick" data-act="filter" aria-haspopup="menu" aria-expanded="${S.pick === 'filter'}" aria-label="Agent filter: ${esc(fl)}">${S.filter === 'all' ? ic('stack', 'sm') : mark(S.filter)}<span class="cv">${esc(fl)}</span>${ic('chev', 'sm')}</button>` : '';
   let setup = '';
   if (k === 'repo' && repos[0] && S.setupSt[repos[0].root] && !isReady(repos[0].root)) setup = `<button class="btn" data-act="setup" data-root="${esc(repos[0].root)}">Set up this repo</button>`;
   if (k === 'owner' && repos.some(r => S.setupSt[r.root] && !isReady(r.root))) setup = `<button class="btn" data-act="bulk" data-owner="${esc(viewLabel())}">Set up all repos in ${esc(viewLabel())}</button>`;
@@ -947,9 +947,14 @@ function filterWait() {
   const sc = m.querySelector('.pscroll'); if (sc) edgeFade(sc);
 }
 function paintPick() {
-  const m = $('#pmenu'), c = S.card; if (!m || !S.pick || !c) return;
+  const m = $('#pmenu'), c = S.card; if (!m || !S.pick || (S.pick !== 'filter' && !c)) return;
   S.calOn = false;
-  if (S.pick === 'wait') {
+  if (S.pick === 'filter') {
+    const all = rowsAll(), n = a => all.filter(r => a === 'all' || r.s.agent === a).length;
+    m.setAttribute('role', 'menu'); m.setAttribute('aria-label', 'Agent filter');
+    m.innerHTML = `<div class="pscroll"><div class="mgrp">${[['all', 'All agents', ic('stack', 'sm')], ['claude', 'Claude Code', mark('claude')], ['codex', 'Codex', mark('codex')]]
+      .map(([v, l, i]) => pickRow(v, S.filter, String(n(v)), i, l)).join('')}</div></div>`;
+  } else if (S.pick === 'wait') {
     const cur = c.waiting_on || 'Unassigned';
     m.setAttribute('role', 'menu'); m.setAttribute('aria-label', 'Waiting on');
     m.innerHTML = `<div class="psearch">${ic('search', 'sm')}<input id="waitIn" placeholder="Type or choose a user" spellcheck="false" autocomplete="off" aria-label="Find or add who it waits on"></div>
@@ -1028,9 +1033,11 @@ function closePick(refocus) {
   syncPickChips();
   if (refocus && k) { const b = $(`[data-act="${k}"]`); if (b) b.focus(); }
 }
-function syncPickChips() { $$('[data-act="wait"],[data-act="date"]').forEach(b => b.setAttribute('aria-expanded', String(S.pick === b.dataset.act))); }
+function syncPickChips() { $$('[data-act="wait"],[data-act="date"],[data-act="filter"]').forEach(b => b.setAttribute('aria-expanded', String(S.pick === b.dataset.act))); }
 function setPick(v) {
-  const k = S.pick, c = S.card; if (!k || !c) return;
+  const k = S.pick, c = S.card; if (!k) return;
+  if (k === 'filter') { closePick(true); if (S.filter !== v) { S.filter = v; S.sel = 0; render(false); const b = $('[data-act="filter"]'); if (b) b.focus(); } return; }
+  if (!c) return;
   const field = k === 'wait' ? 'waiting_on' : 'expected_result_date';
   closePick(true);
   if (c[field] === v) return;
@@ -1384,7 +1391,7 @@ document.addEventListener('click', e => {
   const b = t.closest('button');
   /* a click anywhere outside the switcher closes it */
   if (S.lmenu && !t.closest('#lmenu') && !(b && b.dataset.act === 'login')) toggleLoginMenu(null);
-  if (S.pick && !t.closest('#pmenu') && !(b && (b.dataset.act === 'wait' || b.dataset.act === 'date'))) closePick();
+  if (S.pick && !t.closest('#pmenu') && !(b && (b.dataset.act === 'wait' || b.dataset.act === 'date' || b.dataset.act === 'filter'))) closePick();
   if (S.menu && !t.closest('#menu') && !t.closest('#lmenu') && !(b && b.dataset.act === 'menu')) toggleMenu(false);
   const row = t.closest('.srow:not(.sk)');
   if (row) { S.sel = +row.dataset.i; paintSel(); return openRow(S.sel); }
@@ -1412,7 +1419,7 @@ document.addEventListener('click', e => {
   if (a === 'to-repo') return toRepo();
   if (a === 'copy') return copyFrom(b);
   if (a === 'open-url') return openUrl(b.dataset.url);
-  if (a === 'filter') { const o = ['all', 'claude', 'codex']; S.filter = o[(o.indexOf(S.filter) + 1) % 3]; S.sel = 0; return render(false); }
+  if (a === 'filter') return togglePick('filter', b);
   if (a === 'open-sel') return openRow(S.sel);
   if (a === 'rescan') { dropRepoData(); loadAccess(true); return goSessions(); }
   if (a === 'wait' || a === 'date') return togglePick(a, b);
