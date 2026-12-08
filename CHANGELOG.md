@@ -16,5 +16,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - CLI support for macOS, Linux and Windows.
 - Desktop app (Tauri 2) in `desktop/`: repo setup, session list, card studio with a live GitHub preview, approve and post, and stale card refresh. It calls the CLI's in-process API directly.
 - In-process API helpers for the desktop app: repo status, setup steps, open PRs with their cards, diff stats and stale compare.
+- Desktop multi-repo inbox: repos found from recent Claude Code and Codex sessions (worktrees merged, cached by file time), grouped by GitHub owner, with a switcher for all repos, one owner or one repo.
+- Pin and mute repos in the desktop app; both are saved between runs.
+- Setup state per repo, and "Set up all repos in an owner" that lists every file before it writes them.
+- GitHub login per owner, picked from `gh auth status` by which login can see the repo. Posting uses that login's token for one command only.
 
 [Unreleased]: https://github.com/HarjjotSinghh/awaito/commits/main
