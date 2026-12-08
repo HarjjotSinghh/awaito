@@ -718,7 +718,43 @@ async fn compare(
     .await
 }
 
+/// Claude Code and Codex run `<this binary> hook claude|codex` on every hook event when the desktop app
+/// installed the hook and `awaito` is not on PATH (`hooks::hook_command` falls back to the running
+/// executable). Those calls must record the event and exit: never start Tauri or open a window.
+/// Returns the exit code for a hook launch, or None for a normal app launch.
+fn hook_launch(args: &[String], stdin: impl FnOnce() -> String) -> Option<i32> {
+    let (first, rest) = args.split_first()?;
+    if first != "hook" {
+        return None;
+    }
+    use awaito_sessions::hooks;
+    let code = match rest.split_first() {
+        Some((agent, _)) if agent == "claude" => hooks::handle_claude_hook(&stdin()),
+        Some((agent, pos)) if agent == "codex" => {
+            let text = if pos.is_empty() { stdin() } else { String::new() };
+            hooks::handle_codex_hook(pos, &text)
+        }
+        // an unknown agent is not an app launch either: exit quietly, never open a window
+        _ => 0,
+    };
+    Some(code.clamp(0, 255))
+}
+
+fn read_stdin_if_piped() -> String {
+    use std::io::{IsTerminal, Read};
+    if std::io::stdin().is_terminal() {
+        return String::new();
+    }
+    let mut buf = Vec::new();
+    let _ = std::io::stdin().read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = hook_launch(&args, read_stdin_if_piped) {
+        std::process::exit(code);
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
@@ -756,6 +792,17 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hook_args_never_start_the_app() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(hook_launch(&a(&[]), String::new), None);
+        assert_eq!(hook_launch(&a(&["--foo"]), String::new), None);
+        assert_eq!(hook_launch(&a(&["hook"]), String::new), Some(0));
+        assert_eq!(hook_launch(&a(&["hook", "gemini"]), String::new), Some(0));
+        // `hook claude` and `hook codex` record into the real hook folder, so they are checked by
+        // running the built binary (see the PR), not here
+    }
 
     #[test]
     fn only_known_repo_roots_pass() {
