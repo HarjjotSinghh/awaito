@@ -53,46 +53,150 @@ const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
 /* ---------- State ---------- */
 const S = {
-  screen: 'setup',
-  status: null, picking: false, repoErr: '',
-  setup: 'checking', step: 0, setupErr: '', codexLine: '',
-  sess: 'loading', sessions: [], prs: [], prsErr: '', diffs: {}, filter: 'all', sel: 0, note: null, loadedFor: null,
-  cur: null, phase: 'loading', viewMode: 'preview', card: null, view: null, warnings: [], waitOpts: [], dateOpts: [],
+  screen: 'sessions',
+  /* the inbox: repos grouped by GitHub owner, muted ones apart */
+  inbox: { groups: [], muted: [] }, scanned: false, scanning: true, scanErr: '',
+  view: 'all', ownerLogins: {}, access: null, setupSt: {}, menu: false, adding: false,
+  /* setup of one repo */
+  setupRoot: null, status: null, setup: 'checking', step: 0, setupErr: '', codexLine: '',
+  /* setup of all repos of one owner */
+  bulk: null,
+  sess: 'loading', diffs: {}, filter: 'all', sel: 0, note: null,
+  cur: null, phase: 'loading', viewMode: 'preview', card: null, rv: null, warnings: [], waitOpts: [], dateOpts: [],
   postErr: '', posted: null, updated: false, refreshed: false, cardErr: '',
   st: null,
 };
 let seq = 0; /* latest-wins token for screen loads */
 
+/* ---------- Repos, views and logins ---------- */
+const lc = s => String(s || '').toLowerCase();
+const allRepos = () => [...S.inbox.groups.flatMap(g => g.repos), ...S.inbox.muted];
+const repoBy = root => allRepos().find(r => r.root === root) || null;
+const viewKind = () => S.view.startsWith('repo:') ? 'repo' : S.view.startsWith('owner:') ? 'owner' : 'all';
+const groupOf = owner => S.inbox.groups.find(g => g.owner && lc(g.owner) === lc(owner)) || null;
+/* the repos the current view shows; a view whose repo or owner is gone falls back to all */
+function viewRepos() {
+  const k = viewKind();
+  if (k === 'repo') { const r = repoBy(S.view.slice(5)); return r ? [r] : []; }
+  if (k === 'owner') { const g = groupOf(S.view.slice(6)); return g ? g.repos : []; }
+  return S.inbox.groups.flatMap(g => g.repos);
+}
+function fixView() {
+  const k = viewKind();
+  if ((k === 'repo' && !repoBy(S.view.slice(5))) || (k === 'owner' && !groupOf(S.view.slice(6)))) S.view = 'all';
+}
+function viewLabel() {
+  const k = viewKind();
+  if (k === 'repo') { const r = repoBy(S.view.slice(5)); return r ? r.name : 'All repos'; }
+  if (k === 'owner') { const g = groupOf(S.view.slice(6)); return g ? g.owner : 'All repos'; }
+  return 'All repos';
+}
+const activeLogin = () => { const a = S.access && S.access.logins.find(l => l.active); return a ? a.login : null; };
+/* the login that posts for a repo: the user's pick for its owner, else the one that can see it */
+function loginFor(repo) {
+  if (!repo || !repo.owner) return null;
+  const k = lc(repo.owner);
+  return S.ownerLogins[k] || (S.access && S.access.defaults[k]) || null;
+}
+const shownLogin = repo => loginFor(repo) || activeLogin();
+function accessOf(repo) {
+  if (!S.access || !repo || !repo.owner_repo) return null;
+  return S.access.repos.find(a => lc(a.owner_repo) === lc(repo.owner_repo)) || null;
+}
+const noAccess = repo => { const a = accessOf(repo); return !!(a && !a.logins.length); };
+/* logins that can see any repo of an owner, in gh's order */
+function ownerLogins(owner) {
+  if (!S.access) return [];
+  const can = new Set();
+  S.access.repos.forEach(a => { if (lc(a.owner_repo.split('/')[0]) === lc(owner)) a.logins.forEach(l => can.add(lc(l))); });
+  return S.access.logins.map(l => l.login).filter(l => can.has(lc(l)));
+}
+const isReady = root => { const s = S.setupSt[root]; return !!(s && s.ready); };
+function stateText(root) {
+  const s = S.setupSt[root]; if (!s) return '';
+  if (s.ready) return 'Ready';
+  if (s.hook !== 'ready' && s.workflow !== 'ready') return 'Not set up';
+  if (s.hook !== 'ready') return 'Hook missing';
+  return s.workflow === 'differs' ? 'Workflow differs' : 'Workflow missing';
+}
+const relPath = (root, p) => String(p).startsWith(root + '/') ? String(p).slice(root.length + 1) : String(p);
+
+/* ---------- Repo data: sessions and open PRs per repo, at most 4 reads at once ---------- */
+const RD = {};
+let active = 0; const waitq = [];
+const slot = () => active < 4 ? (active++, Promise.resolve()) : new Promise(r => waitq.push(r));
+const free = () => { const n = waitq.shift(); if (n) n(); else active--; };
+function ensureRepo(repo, limit) {
+  const d = RD[repo.root], login = loginFor(repo);
+  if (d && d.limit >= limit && d.login === login && d.state !== 'error') return d.p;
+  const nd = RD[repo.root] = { state: 'loading', sessions: [], prs: [], prsErr: '', err: '', limit, login, p: null };
+  nd.p = (async () => {
+    await slot();
+    try {
+      const [sessions, prs] = await Promise.all([
+        invoke('sessions', { root: repo.root, limit }),
+        repo.owner_repo ? invoke('open_prs', { root: repo.root, login }).catch(e => { nd.prsErr = errText(e); return []; }) : Promise.resolve([]),
+      ]);
+      nd.sessions = sessions; nd.prs = prs; nd.state = 'ok';
+    } catch (e) { nd.state = 'error'; nd.err = errText(e); } finally { free(); }
+  })();
+  return nd.p;
+}
+const dropRepoData = () => { Object.keys(RD).forEach(k => delete RD[k]); S.diffs = {}; };
+
 /* ---------- Derived: sessions matched to pull requests ---------- */
-function rowsAll() {
-  const byRef = new Map(S.prs.map(p => [p.head_ref, p]));
-  const seen = new Set();
-  return S.sessions.filter(s => !s.error).map(s => {
+function repoRows(repo) {
+  const d = RD[repo.root]; if (!d || d.state !== 'ok') return [];
+  const byRef = new Map(d.prs.map(p => [p.head_ref, p]));
+  const seen = new Set(), blind = noAccess(repo);
+  return d.sessions.filter(s => !s.error).map(s => {
     const pr = s.branch ? byRef.get(s.branch) || null : null;
     const older = !!(s.branch && seen.has(s.branch));
     if (s.branch) seen.add(s.branch);
     const card = pr && pr.card;
     let status;
-    if (older) status = { k: '', t: 'Older session' };
+    if (blind) status = { k: '', t: 'No access' };
+    else if (older) status = { k: '', t: 'Older session' };
     else if (!pr) status = { k: '', t: 'No card yet' };
     else if (card && card.stale) status = { k: 'acc', t: 'Needs refresh' };
     else if (card) status = { k: 'ok', t: 'Posted' };
     else status = { k: 'acc', t: 'Card ready' };
-    const need = !older && !!pr && (!card || card.stale);
+    const need = !blind && !older && !!pr && (!card || card.stale);
     let checks;
-    if (card && !older) { const c = card.counts, tot = c.ran + c.not_run + c.unverified; checks = tot ? `${c.ran} of ${tot} checks ran` : 'No checks listed'; }
+    if (blind) checks = 'No login sees it';
+    else if (card && !older) { const c = card.counts, tot = c.ran + c.not_run + c.unverified; checks = tot ? `${c.ran} of ${tot} checks ran` : 'No checks listed'; }
     else checks = s.checks_ran ? plural(s.checks_ran, 'check ran', 'checks ran') : 'No checks ran';
-    return { s, pr, card, older, status, need, checks, key: diffKey(s, pr) };
+    return { s, pr, card, older, status, need, checks, repo, key: diffKey(s, pr) };
   });
 }
-function rowsData() { return rowsAll().filter(r => S.filter === 'all' || r.s.agent === S.filter); }
-function orderedRows() { const r = rowsData(); return [...r.filter(x => x.need), ...r.filter(x => !x.need)]; }
+const byEnd = (a, b) => String(b.s.ended_at || '').localeCompare(String(a.s.ended_at || ''));
+const agentOk = r => S.filter === 'all' || r.s.agent === S.filter;
+const needFirst = rows => [...rows.filter(x => x.need), ...rows.filter(x => !x.need)];
+/* the list as drawn: one repo splits into Needs you and the rest; more repos group by owner */
+function sections() {
+  if (viewKind() === 'repo') {
+    const rows = viewRepos().flatMap(repoRows).filter(agentOk);
+    const need = rows.filter(r => r.need), rest = rows.filter(r => !r.need);
+    const out = [];
+    if (need.length) out.push({ label: 'Needs you', rows: need });
+    if (rest.length) out.push({ label: need.length ? 'Other sessions' : 'Sessions', dim: true, rows: rest });
+    return out;
+  }
+  const want = new Set(viewRepos().map(r => r.root));
+  return S.inbox.groups.map(g => {
+    const repos = g.repos.filter(r => want.has(r.root));
+    return { group: g, label: g.label, rows: needFirst(repos.flatMap(repoRows).filter(agentOk).sort(byEnd)) };
+  }).filter(x => x.rows.length);
+}
+const orderedRows = () => sections().flatMap(x => x.rows);
+const rowsAll = () => viewRepos().flatMap(repoRows);
 function diffReq(s, pr) {
   if (pr) return { base: pr.base_ref || null, heads: [pr.head_sha, pr.head_ref].filter(Boolean) };
   if (s.branch) return { base: null, heads: [s.branch] };
   return null;
 }
 function diffKey(s, pr) { const q = diffReq(s, pr); return q ? `${q.base || ''}..${q.heads.join(',')}` : ''; }
+const dk = r => `${r.repo.root}|${r.key}`;
 
 /* ---------- Progress, dock, small parts ---------- */
 function prog(cur, opts = {}) {
@@ -108,9 +212,114 @@ const dock = (dot, n, label, act) => `<div class="rd"><span class="dot ${dot}"><
 const fine = (icon, t, warn) => `<p class="fine${warn ? ' warn' : ''}">${ic(icon, 'sm')}<span>${t}</span></p>`;
 /* skeleton widths are classes: the app's CSP allows no inline styles */
 const skel = w => `<span class="skel w${w.replace('%', '')}"></span>`;
-const repoName = st => st ? (st.owner_repo || String(st.repo_root || st.cwd).split('/').filter(Boolean).pop()) : '';
+const backBtn = (act, label) => `<button class="back" data-act="${act}" aria-label="${label}">${ic('back', 'sm')}</button>`;
 
-/* ---------- Setup ---------- */
+/* ---------- Header switcher: all repos, one owner, one repo ---------- */
+function paintWhere() {
+  const k = viewKind();
+  $('#where').innerHTML = `<button class="wsw" data-act="menu" aria-haspopup="menu" aria-expanded="${S.menu}" aria-label="Switch repos">${ic(k === 'all' ? 'stack' : k === 'owner' ? 'owner' : 'folder', 'sm')}<span class="repo-n">${esc(viewLabel())}</span>${ic('chev', 'sm')}</button>`;
+}
+function loginChip(owner) {
+  const opts = ownerLogins(owner), cur = shownLogin({ owner });
+  /* no signed-in login sees this owner: the rows say so, a chip would only mislead */
+  if (!cur || (S.access && !opts.length && !S.ownerLogins[lc(owner)])) return '';
+  if (opts.length < 2) return `<span class="lg">@${esc(cur)}</span>`;
+  return `<button class="cyc sm" data-act="login" data-owner="${esc(owner)}" aria-label="Change the GitHub login for ${esc(owner)}">@${esc(cur)}${ic('cycle', 'sm')}</button>`;
+}
+function menuRepo(r) {
+  const cur = S.view === `repo:${r.root}`;
+  const t2 = [stateText(r.root), noAccess(r) ? 'No login sees it' : r.owner ? '' : 'Not on GitHub'].filter(Boolean).join(', ');
+  return `<div class="mrow" aria-current="${cur}"><button class="mi" role="menuitem" data-act="view" data-to="repo:${esc(r.root)}">${ic('folder', 'sm')}<span><span class="t1">${esc(r.name)}</span><span class="t2">${esc(t2 || plural(r.sessions, 'session', 'sessions'))}</span></span></button>`
+    + (r.muted ? `<button class="ghost" data-act="mute" data-root="${esc(r.root)}" data-on="false">Unmute</button>`
+      : `<button class="mic" data-act="pin" data-root="${esc(r.root)}" data-on="${!r.pinned}" aria-pressed="${r.pinned}" aria-label="${r.pinned ? 'Unpin' : 'Pin'} ${esc(r.name)}">${ic('pin', 'sm')}</button><button class="mic" data-act="mute" data-root="${esc(r.root)}" data-on="true" aria-label="Mute ${esc(r.name)}">${ic('mute', 'sm')}</button>`)
+    + '</div>';
+}
+function menuHtml() {
+  const n = S.inbox.groups.reduce((a, g) => a + g.repos.length, 0);
+  let h = `<div class="mgrp"><div class="mrow" aria-current="${S.view === 'all'}"><button class="mi" role="menuitem" data-act="view" data-to="all">${ic('stack', 'sm')}<span><span class="t1">All repos</span><span class="t2">${plural(n, 'repo', 'repos')} with sessions in 30&nbsp;days</span></span></button></div></div>`;
+  for (const g of S.inbox.groups) {
+    const head = g.owner
+      ? `<div class="mrow mh" aria-current="${lc(S.view) === lc(`owner:${g.owner}`)}"><button class="mi" role="menuitem" data-act="view" data-to="owner:${esc(g.owner)}">${ic('owner', 'sm')}<span class="t1">${esc(g.label)}</span></button>${loginChip(g.owner)}</div>`
+      : `<p class="mlab">${esc(g.label)}</p>`;
+    h += `<div class="mgrp">${head}${g.repos.map(menuRepo).join('')}</div>`;
+  }
+  if (S.inbox.muted.length) h += `<div class="mgrp"><p class="mlab">Muted · ${plural(S.inbox.muted.length, 'repo', 'repos')}</p>${S.inbox.muted.map(menuRepo).join('')}</div>`;
+  h += `<div class="mgrp"><div class="mrow"><button class="mi" role="menuitem" data-act="add" ${S.adding ? 'disabled' : ''}>${ic('plus', 'sm')}<span class="t1">${S.adding ? 'Choosing a folder' : 'Add repo'}</span></button></div></div>`;
+  return h;
+}
+function paintMenu() {
+  const m = $('#menu');
+  m.hidden = !S.menu;
+  if (S.menu) m.innerHTML = menuHtml();
+  paintWhere();
+}
+function toggleMenu(on) { S.menu = on === undefined ? !S.menu : on; paintMenu(); }
+function setView(to) {
+  S.view = to; fixView(); S.sel = 0; S.note = null; S.menu = false; paintMenu();
+  invoke('set_view', { view: S.view }).catch(() => {});
+  goSessions();
+}
+function takeInbox(inbox) {
+  S.inbox = inbox || { groups: [], muted: [] };
+  fixView(); paintMenu();
+}
+async function setPref(root, kind, on) {
+  /* paint the change now, then take the server's order */
+  const r = repoBy(root); if (!r) return;
+  if (kind === 'pin') r.pinned = on;
+  if (kind === 'mute') {
+    r.muted = on;
+    if (on) { S.inbox.groups.forEach(g => { g.repos = g.repos.filter(x => x.root !== root); }); S.inbox.groups = S.inbox.groups.filter(g => g.repos.length); S.inbox.muted.push(r); }
+    else {
+      S.inbox.muted = S.inbox.muted.filter(x => x.root !== root);
+      let g = S.inbox.groups.find(x => lc(x.owner || '') === lc(r.owner || ''));
+      if (!g) { g = { owner: r.owner, label: '', repos: [] }; S.inbox.groups.push(g); }
+      g.repos.push(r);
+    }
+  }
+  if (kind === 'pin' || kind === 'mute') S.inbox.groups.forEach(g => {
+    g.repos.sort((a, b) => (b.pinned - a.pinned) || (b.last_activity - a.last_activity));
+    g.label = `${g.owner || 'Not on GitHub'} · ${plural(g.repos.length, 'repo', 'repos')}`;
+  });
+  paintMenu(); if (S.screen === 'sessions') render(false);
+  try { takeInbox(await invoke('set_repo_pref', { root, kind, on })); } catch (e) { /* the next scan repaints the truth */ }
+  if (S.screen === 'sessions') { render(false); loadView(); }
+}
+function cycleLogin(owner) {
+  const opts = ownerLogins(owner); if (opts.length < 2) return;
+  const cur = shownLogin({ owner }), next = opts[(opts.findIndex(l => lc(l) === lc(cur)) + 1) % opts.length];
+  S.ownerLogins[lc(owner)] = next;
+  paintMenu();
+  if (S.screen === 'sessions') { render(false); loadView(); }
+  invoke('set_owner_login', { owner, login: next }).catch(() => {});
+}
+async function addRepo() {
+  if (S.adding) return;
+  S.adding = true; paintMenu();
+  try {
+    const a = await invoke('add_repo');
+    S.adding = false; S.menu = false;
+    if (a) {
+      takeInbox(a.inbox); S.view = `repo:${a.root}`; paintMenu();
+      await loadSetupStates();
+      if (!isReady(a.root)) return goSetup(a.root);
+      return goSessions();
+    }
+  } catch (e) { S.adding = false; S.scanErr = errText(e); }
+  paintMenu(); if (S.screen === 'sessions') render(false);
+}
+async function loadSetupStates() {
+  const roots = allRepos().map(r => r.root); if (!roots.length) return;
+  try { (await invoke('setup_states', { roots })).forEach(s => { S.setupSt[s.root] = s; }); } catch (e) { /* states stay unknown */ }
+}
+async function loadAccess() {
+  try { S.access = await invoke('repo_access'); } catch (e) { S.access = null; return; }
+  if (S.menu) paintMenu();
+  /* a login that changed means the PR reads change too */
+  if (S.screen === 'sessions') { render(false); loadView(); }
+}
+
+/* ---------- Setup of one repo ---------- */
 function toolRows() {
   const st = S.status, looking = S.setup === 'checking' || !st;
   const ag = id => st && st.agents.find(a => a.agent === id);
@@ -127,7 +336,8 @@ function toolRows() {
 const hookIn = st => !!(st && (st.hook_installed_project || st.hook_installed_global));
 const flowIn = st => !!(st && st.workflow_installed && st.workflow_up_to_date);
 function scrSetup() {
-  const st = S.status, s = S.setup;
+  const st = S.status, s = S.setup, repo = repoBy(S.setupRoot);
+  const name = repo ? repo.name : String(S.setupRoot || '').split('/').pop();
   const tools = toolRows();
   const inst = (i, isIn) => isIn || s === 'done' || (s === 'installing' && S.step > i) ? '<span class="dot ok"></span>Added'
     : s === 'installing' && S.step === i ? '<span class="dot pulse"></span>Adding' : '<span class="dot"></span>To add';
@@ -135,85 +345,123 @@ function scrSetup() {
     <div class="row"><span class="disc">${ic('hook', 'sm')}</span><span><span class="t1">Claude Code hook</span><span class="t2">Tells Awaito a session ended</span></span><span class="stat">${inst(0, hookIn(st))}</span></div>
     <div class="row"><span class="disc">${ic('flow', 'sm')}</span><span><span class="t1">GitHub Action</span><span class="t2">Flags the card on new commits</span></span><span class="stat">${inst(1, flowIn(st))}</span></div>
     <div class="row"><span class="disc">${ic('paste', 'sm')}</span><span><span class="t1">Codex line</span><span class="t2">Paste once into Codex config</span></span><span class="stat"><button class="btn sm" data-act="copy" data-copy="notify" ${st ? '' : 'disabled'}>${ic('copy', 'sm')}<span>Copy</span></button></span></div>`;
-  const title = s === 'done' ? 'This repo is ready' : 'Set up Awaito for this repo';
+  const title = s === 'done' ? `${esc(name)} is ready` : `Set up Awaito for ${esc(name)}`;
   const sub = s === 'done' ? 'Next, pick an agent session and turn it into a card for its pull&nbsp;request.'
     : 'Awaito reads your agent sessions on this Mac and drafts one card for each pull&nbsp;request.';
-  const repoT1 = S.picking ? 'Choosing a folder' : st ? esc(repoName(st)) : 'No repo picked yet';
-  const repoT2 = S.picking ? 'Pick the repo in the folder&nbsp;dialog' : st ? 'The repo open in this&nbsp;window' : 'Pick the folder of a git&nbsp;repo';
   const body = `
-    <div class="head"><h1>${title}</h1><p class="sub">${sub}</p></div>
-    <div class="stack">
-      <button class="repo" data-act="repo" aria-label="Change repo" ${S.picking ? 'disabled' : ''}><span class="disc">${ic('folder', 'sm')}</span><span><span class="t1">${repoT1}</span><span class="t2">${repoT2}</span></span><span class="end">${st ? 'Change' : 'Pick'}${ic('cycle', 'sm')}</span></button>
-      <div class="g2"><div><p class="sec-l">Found on this Mac</p><div class="list">${tools.html}</div></div>
-      <div><p class="sec-l">Added to this repo</p><div class="list">${add}</div></div></div>
-    </div>`
-    + (S.repoErr ? fine('alert', esc(nb(S.repoErr)), true)
-      : S.setupErr ? fine('alert', esc(nb(S.setupErr)), true)
+    <div class="headrow">${backBtn('to-sessions', 'Back to sessions')}<div class="head"><h1>${title}</h1><p class="sub">${sub}</p></div></div>
+    <div class="g2"><div><p class="sec-l">Found on this Mac</p><div class="list">${tools.html}</div></div>
+      <div><p class="sec-l">Added to this repo</p><div class="list">${add}</div></div></div>`
+    + (S.setupErr ? fine('alert', esc(nb(S.setupErr)), true)
       : s === 'done' ? fine('check', 'Commit the new files when you are&nbsp;ready.') : fine('shield', 'Nothing else in this repo&nbsp;changes.'));
   let act;
-  if (!st) act = `<button class="btn fill" data-act="repo" ${S.picking ? 'disabled' : ''}>Pick a repo ${RET}</button>`;
-  else if (s === 'done') act = `<button class="btn fill" data-act="to-sessions">Pick a session ${RET}</button>`;
+  if (s === 'done') act = `<button class="btn fill" data-act="to-repo">Pick a session ${RET}</button>`;
   else act = `<button class="btn fill" data-act="install" ${s !== 'ready' ? 'disabled' : ''}>${s === 'installing' ? 'Setting up' : 'Set up this repo'} ${RET}</button>`;
   const added = (hookIn(st) ? 1 : 0) + (flowIn(st) ? 1 : 0);
-  const d = !st || s === 'checking' ? dock(S.picking || s === 'checking' && st ? 'pulse' : '', '0', 'of 3 tools found', act)
+  const d = !st || s === 'checking' ? dock('pulse', '0', 'of 3 tools found', act)
     : s === 'ready' ? dock(tools.found === 3 ? 'ok' : 'warn', String(tools.found), 'of 3 tools found', act)
     : s === 'installing' ? dock('pulse', String(Math.max(S.step, added)), 'of 2 files added', act)
     : dock('ok', '2', 'of 2 files added', act);
   return { w: PW, html: prog(0) + `<div class="pbody">${body}</div>`, dock: d };
 }
-function applyStatus(st) {
-  S.status = st; S.repoErr = ''; S.setupErr = '';
-  S.setup = st ? (hookIn(st) && flowIn(st) ? 'done' : 'ready') : 'ready';
-  S.sessions = []; S.prs = []; S.diffs = {}; S.loadedFor = null; S.sess = 'loading';
-  const where = $('#where');
-  where.innerHTML = st ? `${ic('folder', 'sm')}<span class="repo-n">${esc(repoName(st))}</span>` : '';
-}
-async function pickRepo() {
-  if (S.picking) return;
-  S.picking = true; S.repoErr = ''; render(false);
+async function goSetup(root) {
+  const my = ++seq;
+  S.screen = 'setup'; S.setupRoot = root; S.status = null; S.setup = 'checking'; S.setupErr = ''; S.step = 0;
+  render();
   try {
-    const st = await invoke('pick_repo');
-    S.picking = false;
-    if (st) { applyStatus(st); if (S.setup === 'done') return goSessions(); }
-  } catch (e) { S.picking = false; S.repoErr = errText(e); }
-  if (S.screen === 'setup') render(false); else goSetup();
+    const st = await invoke('repo_status', { root });
+    if (my !== seq) return;
+    S.status = st; S.setup = hookIn(st) && flowIn(st) ? 'done' : 'ready';
+  } catch (e) { if (my !== seq) return; S.setup = 'ready'; S.setupErr = errText(e); }
+  render(false);
 }
 async function install() {
-  const st = S.status; if (!st || S.setup !== 'ready') return;
+  const st = S.status, root = S.setupRoot; if (!st || S.setup !== 'ready') return;
   const my = ++seq;
   S.setup = 'installing'; S.setupErr = ''; S.step = hookIn(st) ? 1 : 0; render(false);
   try {
-    if (!hookIn(st)) { const r = await invoke('setup_step', { step: 'hook' }); S.codexLine = r.codex_notify_line || S.codexLine; }
+    if (!hookIn(st)) { const r = await invoke('setup_step', { root, step: 'hook' }); S.codexLine = r.codex_notify_line || S.codexLine; }
     if (my !== seq) return;
     S.step = 1; render(false);
-    if (!flowIn(st)) await invoke('setup_step', { step: 'workflow' });
+    if (!flowIn(st)) await invoke('setup_step', { root, step: 'workflow' });
     if (my !== seq) return;
     S.step = 2;
-    const fresh = await invoke('repo_status');
+    const fresh = await invoke('repo_status', { root });
     if (my !== seq) return;
     S.status = fresh; S.setup = 'done';
   } catch (e) {
     if (my !== seq) return;
     S.setup = 'ready'; S.setupErr = errText(e);
-    invoke('repo_status').then(f => { if (my === seq && S.screen === 'setup') { S.status = f; render(false); } }).catch(() => {});
+    invoke('repo_status', { root }).then(f => { if (my === seq && S.screen === 'setup') { S.status = f; render(false); } }).catch(() => {});
   }
+  loadSetupStates();
   if (S.screen === 'setup') render(false);
 }
-function goSetup() { ++seq; S.screen = 'setup'; render(); }
+
+/* ---------- Setup of every repo of one owner: the files first, then one click ---------- */
+function scrBulk() {
+  const b = S.bulk, items = b.plan || [];
+  const files = items.reduce((n, x) => n + x.files.length, 0);
+  const res = b.results || [];
+  const okRoot = root => { const r = res.find(x => x.repo_root === root); return r && !r.hook_error && !r.workflow_error; };
+  const block = x => {
+    const repo = repoBy(x.root), name = repo ? repo.name : x.root.split('/').pop();
+    const rows = x.files.map(f => `<div class="row frow"><code>${esc(relPath(x.root, f.path))}</code><span class="stat">${b.state === 'done' ? (okRoot(x.root) ? '<span class="dot ok"></span>Written' : '<span class="dot bad"></span>Not written') : b.state === 'running' ? '<span class="dot pulse"></span>Writing' : f.action === 'update' ? 'Update' : 'Create'}</span></div>`).join('')
+      + (x.workflow_kept ? '<div class="row frow"><span class="t2">Its own workflow file stays as it&nbsp;is</span></div>' : '')
+      + (!x.files.length && !x.workflow_kept ? '<div class="row frow"><span class="t2">Nothing to write</span></div>' : '');
+    return `<div><p class="sec-l">${ic('folder', 'sm')}${esc(name)}</p><div class="list cmp">${rows}</div></div>`;
+  };
+  const loading = b.state === 'loading';
+  const list = loading ? `<div class="g2">${[0, 1].map(() => `<div><p class="sec-l">${skel('46%')}</p><div class="list cmp"><div class="row frow">${skel('70%')}</div><div class="row frow">${skel('60%')}</div></div></div>`).join('')}</div>`
+    : items.length ? `<div class="g2">${items.map(block).join('')}</div>` : `<div class="empty"><span class="disc">${ic('check', 'sm')}</span><b>Every repo here is set up</b><p>Nothing to write in ${esc(b.owner)}.</p></div>`;
+  const ready = (groupOf(b.owner) ? groupOf(b.owner).repos : []).filter(r => isReady(r.root) && !items.some(x => x.root === r.root)).length;
+  const foot = b.err ? fine('alert', esc(nb(b.err)), true)
+    : b.state === 'done' ? fine('check', 'Commit the new files in each repo when you are&nbsp;ready.')
+    : fine('shield', `Awaito writes only these files. It never commits or&nbsp;pushes.${ready ? ` ${plural(ready, 'repo is', 'repos are')} already&nbsp;set&nbsp;up.` : ''}`);
+  const body = `<div class="headrow">${backBtn('to-sessions', 'Back to sessions')}<div class="head"><h1>Set up all repos in ${esc(b.owner)}</h1><p class="sub">Check the files, then set them all up in one&nbsp;go.</p></div></div>${list}${foot}`;
+  let d;
+  if (loading) d = dock('pulse', '0', 'files to write', `<button class="btn fill" disabled>Set up repos ${RET}</button>`);
+  else if (b.state === 'done') { const n = items.filter(x => okRoot(x.root)).length; d = dock(n === items.length ? 'ok' : 'warn', String(n), `of ${plural(items.length, 'repo', 'repos')} set up`, `<button class="btn fill" data-act="to-sessions">Back to sessions ${RET}</button>`); }
+  else d = dock(b.state === 'running' ? 'pulse' : '', String(files), `${files === 1 ? 'file' : 'files'} in ${plural(items.length, 'repo', 'repos')}`, `<button class="btn fill" data-act="bulk-run" ${b.state !== 'ready' || !items.length ? 'disabled' : ''}>${b.state === 'running' ? 'Setting up' : `Set up ${plural(items.length, 'repo', 'repos')}`} ${RET}</button>`);
+  return { w: PW, html: prog(0) + `<div class="pbody">${body}</div>`, dock: d };
+}
+async function goBulk(owner) {
+  const my = ++seq, g = groupOf(owner);
+  const roots = g ? g.repos.filter(r => !isReady(r.root)).map(r => r.root) : [];
+  S.screen = 'bulk'; S.bulk = { owner: g ? g.owner : owner, roots, plan: null, state: 'loading', results: null, err: '' };
+  render();
+  try {
+    const plan = roots.length ? await invoke('setup_plan', { roots }) : [];
+    if (my !== seq) return;
+    S.bulk.plan = plan.filter(x => x.files.length || x.workflow_kept); S.bulk.state = 'ready';
+  } catch (e) { if (my !== seq) return; S.bulk.plan = []; S.bulk.state = 'ready'; S.bulk.err = errText(e); }
+  render(false);
+}
+async function runBulk() {
+  const b = S.bulk; if (!b || b.state !== 'ready' || !b.plan.length) return;
+  const my = ++seq;
+  b.state = 'running'; b.err = ''; render(false);
+  try {
+    b.results = await invoke('setup_repos', { roots: b.plan.map(x => x.root) });
+    const bad = b.results.find(r => r.hook_error || r.workflow_error);
+    if (bad) b.err = bad.hook_error || bad.workflow_error;
+  } catch (e) { b.results = []; b.err = errText(e); }
+  await loadSetupStates();
+  if (my !== seq) return;
+  b.state = 'done'; render(false);
+}
 
 /* ---------- Sessions ---------- */
-function sessRows() {
-  const rows = orderedRows();
-  if (S.sel >= rows.length) S.sel = Math.max(0, rows.length - 1);
-  const row = (r, i) => {
-    const s = r.s, ds = S.diffs[r.key];
-    const meta = [durTxt(s.minutes), s.ended_at ? `ended ${when(s.ended_at)}` : ''].filter(Boolean).join(', ');
-    const t2 = S.note === s.path ? '<span class="t2 note">Push the branch and open a PR first</span>'
-      : `<span class="t2">${esc(s.agent_name)}${s.branch ? ` on <span class="br">${esc(s.branch)}</span>` : ''}${meta ? `, ${esc(meta)}` : ''}</span>`;
-    const diff = ds === undefined ? (r.key ? skel('70%') : '<span class="t2">No branch</span>')
-      : ds ? `<span class="t2">${diffStat(ds.added, ds.removed)} in ${plural(ds.files, 'file', 'files')}</span>` : '<span class="t2">No changes found</span>';
-    const prl = r.pr ? `${ic(r.pr.is_draft ? 'prdraft' : 'pr', 'sm')}PR #${r.pr.number}<span class="st-l">${r.pr.is_draft ? 'Draft' : 'Open'}</span>` : `${ic('branch', 'sm')}No PR yet`;
-    return `
+function sessRow(r, i, multi) {
+  const s = r.s, ds = S.diffs[dk(r)];
+  const meta = [durTxt(s.minutes), s.ended_at ? `ended ${when(s.ended_at)}` : ''].filter(Boolean).join(', ');
+  const rn = multi ? `<span class="rn">${esc(r.repo.name)}</span> · ` : '';
+  const t2 = S.note && S.note.path === s.path ? `<span class="t2 note">${esc(S.note.text)}</span>`
+    : `<span class="t2">${rn}${esc(s.agent_name)}${s.branch ? ` on <span class="br">${esc(s.branch)}</span>` : ''}${meta ? `, ${esc(meta)}` : ''}</span>`;
+  const diff = ds === undefined ? (r.key ? skel('70%') : '<span class="t2">No branch</span>')
+    : ds ? `<span class="t2">${diffStat(ds.added, ds.removed)} in ${plural(ds.files, 'file', 'files')}</span>` : '<span class="t2">No changes found</span>';
+  const prl = r.pr ? `${ic(r.pr.is_draft ? 'prdraft' : 'pr', 'sm')}PR #${r.pr.number}<span class="st-l">${r.pr.is_draft ? 'Draft' : 'Open'}</span>` : `${ic('branch', 'sm')}No PR yet`;
+  return `
     <div class="row srow" role="option" data-i="${i}" aria-selected="${i === S.sel}">
       <span class="disc ag">${ic(s.agent === 'codex' ? 'codex' : 'claude', 'ag')}</span>
       <span class="cl"><span class="t1">${esc(s.summary || 'Untitled session')}</span>${t2}</span>
@@ -221,11 +469,20 @@ function sessRows() {
       <span class="rt"><span class="stat"><span class="dot ${r.status.k}"></span>${r.status.t}</span>
         <span class="t2">${r.checks}</span></span>
     </div>`;
-  };
-  const need = rows.filter(r => r.need), rest = rows.filter(r => !r.need);
-  let html = '<div role="listbox" aria-label="Sessions" id="slist">';
-  if (need.length) html += `<div class="sgroup" role="group" aria-label="Needs you"><p class="sec-l">Needs you</p><div class="list">${need.map((r, i) => row(r, i)).join('')}</div></div>`;
-  if (rest.length) html += `<div class="sgroup" role="group" aria-label="Other sessions"><p class="sec-l dim">${need.length ? 'Other sessions' : 'Sessions'}</p><div class="list">${rest.map((r, i) => row(r, i + need.length)).join('')}</div></div>`;
+}
+function groupHead(x) {
+  const g = x.group;
+  if (!g) return `<p class="sec-l${x.dim ? ' dim' : ''}">${x.label}</p>`;
+  if (!g.owner) return `<div class="sec-l">${esc(g.label)}<span class="sp"></span><span class="gnote">Cards post to GitHub PRs&nbsp;only</span></div>`;
+  const unready = g.repos.filter(r => S.setupSt[r.root] && !isReady(r.root)).length;
+  return `<div class="sec-l">${esc(g.label)}<span class="sp"></span>${unready ? `<button class="ghost" data-act="bulk" data-owner="${esc(g.owner)}">Set up all repos in ${esc(g.owner)}</button>` : ''}${loginChip(g.owner)}</div>`;
+}
+function sessRows() {
+  const secs = sections(), multi = viewKind() !== 'repo';
+  const n = secs.reduce((a, x) => a + x.rows.length, 0);
+  if (S.sel >= n) S.sel = Math.max(0, n - 1);
+  let i = 0, html = '<div role="listbox" aria-label="Sessions" id="slist">';
+  for (const x of secs) html += `<div class="sgroup" role="group" aria-label="${esc(x.label)}">${groupHead(x)}<div class="list">${x.rows.map(r => sessRow(r, i++, multi)).join('')}</div></div>`;
   return html + '</div>';
 }
 function skelRows() {
@@ -239,66 +496,88 @@ function openBtn() {
   const label = !r ? 'Open' : !r.pr ? 'Open session' : `Open PR #${r.pr.number}`;
   return `<button class="btn ${r && r.need ? 'acc' : 'fill'}" data-act="open-sel" id="openBtn" ${r ? '' : 'disabled'}>${label} ${RET}</button>`;
 }
-function scrSessions() {
+function headSub() {
+  const k = viewKind(), repos = viewRepos();
+  if (k === 'repo') { const r = repos[0]; return r ? `Sessions in ${esc(r.owner_repo || r.name)}. Each one becomes a card on its pull&nbsp;request.` : ''; }
+  const who = k === 'owner' ? `${esc(viewLabel())}'s ${repos.length === 1 ? 'repo' : 'repos'}` : plural(repos.length, 'repo', 'repos');
+  return `Recent sessions from ${k === 'owner' ? `${repos.length} of ` : ''}${who}. Each one becomes a card on its pull&nbsp;request.`;
+}
+function headActs() {
+  const k = viewKind(), repos = viewRepos();
   const fl = { all: 'All agents', claude: 'Claude Code', codex: 'Codex' }[S.filter];
+  const filter = rowsAll().length ? `<button class="cyc" data-act="filter" aria-label="Change agent filter">${esc(fl)}${ic('cycle', 'sm')}</button>` : '';
+  let setup = '';
+  if (k === 'repo' && repos[0] && S.setupSt[repos[0].root] && !isReady(repos[0].root)) setup = `<button class="btn" data-act="setup" data-root="${esc(repos[0].root)}">Set up this repo</button>`;
+  if (k === 'owner' && repos.some(r => S.setupSt[r.root] && !isReady(r.root))) setup = `<button class="btn" data-act="bulk" data-owner="${esc(viewLabel())}">Set up all repos in ${esc(viewLabel())}</button>`;
+  return `<div class="hacts">${setup}${filter}</div>`;
+}
+function scrSessions() {
+  const repos = viewRepos();
+  const loading = repos.filter(r => !RD[r.root] || RD[r.root].state === 'loading').length;
   let body, d;
-  if (S.sess === 'loading') {
+  if (!repos.length && (S.scanning && !S.scanned)) {
+    body = `<div id="rows">${skelRows()}</div>`;
+    d = dock('pulse', '0', 'repos found', `<button class="btn fill" disabled>Open ${RET}</button>`);
+  } else if (!repos.length) {
+    body = `<div class="empty"><span class="disc">${ic('folder', 'sm')}</span><b>No repos with agent sessions yet</b><p>Awaito looks for Claude Code and Codex sessions from the last 30 days. Add a repo to start&nbsp;sooner.</p></div>`;
+    d = dock('', '0', 'repos found', `<button class="btn fill" data-act="add" ${S.adding ? 'disabled' : ''}>Add repo ${RET}</button>`);
+  } else if (S.sess === 'loading' || (loading === repos.length)) {
     body = `<div id="rows">${skelRows()}</div>`;
     d = dock('pulse', '0', 'need you', `<button class="btn fill" disabled>Open ${RET}</button>`);
-  } else if (S.sess === 'error') {
-    body = `<div class="empty"><span class="disc">${ic('alert', 'sm')}</span><b>Could not read the sessions</b><p>${esc(nb(S.sessErr))}</p></div>`;
-    d = dock('warn', '0', 'sessions found', `<button class="btn fill" data-act="rescan">Look again ${RET}</button>`);
-  } else if (!rowsAll().length) {
-    body = `<div class="empty"><span class="disc">${ic('pr', 'sm')}</span><b>No agent sessions for this repo yet</b><p>Run Claude Code or Codex in this repo. Then Awaito can draft a&nbsp;card.</p></div>`;
-    d = dock('', '0', 'sessions found', `<button class="btn fill" data-act="rescan">Look again ${RET}</button>`);
+  } else if (!rowsAll().length && !loading) {
+    const err = repos.map(r => RD[r.root]).find(x => x && x.state === 'error');
+    body = err ? `<div class="empty"><span class="disc">${ic('alert', 'sm')}</span><b>Could not read the sessions</b><p>${esc(nb(err.err))}</p></div>`
+      : `<div class="empty"><span class="disc">${ic('pr', 'sm')}</span><b>No agent sessions here yet</b><p>Run Claude Code or Codex in ${repos.length === 1 ? 'this repo' : 'these repos'}. Then Awaito can draft a&nbsp;card.</p></div>`;
+    d = dock(err ? 'warn' : '', '0', 'sessions found', `<button class="btn fill" data-act="rescan">Look again ${RET}</button>`);
   } else {
     body = `<div id="rows">${sessRows()}</div>`;
     const n = needCount();
     d = dock(n ? 'acc' : 'ok', String(n), n === 1 ? 'needs you' : 'need you', openBtn());
   }
-  const filter = S.sess === 'list' && rowsAll().length ? `<button class="cyc" data-act="filter" aria-label="Change agent filter">${esc(fl)}${ic('cycle', 'sm')}</button>` : '';
-  const foot = S.prsErr ? fine('alert', esc(nb(`Pull requests are hidden: ${S.prsErr}`)), true) : fine('lock', 'Read from this Mac. Nothing leaves it until you&nbsp;post.');
-  return { w: PW, html: prog(1) + `<div class="pbody"><div class="headrow"><div class="head"><h1>Pick a session to share</h1><p class="sub">Each one becomes a card on its pull&nbsp;request.</p></div>${filter}</div>${body}${foot}</div>`, dock: d };
+  const prsErr = repos.map(r => RD[r.root] && RD[r.root].prsErr ? [r, RD[r.root].prsErr] : null).find(Boolean);
+  const blind = repos.find(noAccess);
+  const foot = S.scanErr ? fine('alert', esc(nb(S.scanErr)), true)
+    : loading && loading < repos.length ? fine('cycle', `Reading ${plural(loading, 'more repo', 'more repos')}`)
+    : blind ? fine('alert', esc(nb(`No signed-in GitHub account can see ${blind.owner_repo}. Run gh auth login with an account that can.`)), true)
+    : prsErr ? fine('alert', esc(nb(`Pull requests are hidden for ${prsErr[0].name}: ${prsErr[1]}`)), true)
+    : fine('lock', 'Read from this Mac. Nothing leaves it until you&nbsp;post.');
+  return { w: PW, html: prog(1) + `<div class="pbody"><div class="headrow"><div class="head"><h1>Pick a session to share</h1><p class="sub">${headSub()}</p></div>${headActs()}</div>${body}${foot}</div>`, dock: d };
 }
-async function loadSessions() {
-  const my = ++seq, repo = S.status && S.status.repo_root;
-  try {
-    const [sessions, prs] = await Promise.all([
-      invoke('sessions'),
-      invoke('open_prs').then(p => { S.prsErr = ''; return p; }, e => { S.prsErr = errText(e); return []; }),
-    ]);
-    if (my !== seq || S.screen !== 'sessions') return;
-    S.sessions = sessions; S.prs = prs; S.loadedFor = repo; S.sess = 'list';
-    render(false);
-    loadDiffs(my);
-  } catch (e) {
-    if (my !== seq) return;
-    S.sess = 'error'; S.sessErr = errText(e); render(false);
-  }
+function loadView() {
+  const my = ++seq, repos = viewRepos(), limit = viewKind() === 'repo' ? 30 : 10;
+  const paint = () => { if (my !== seq || S.screen !== 'sessions') return; S.sess = 'list'; render(false); };
+  const ps = repos.map(r => ensureRepo(r, limit).then(paint));
+  Promise.all(ps).then(() => { if (my === seq && S.screen === 'sessions') loadDiffs(my); });
 }
 async function loadDiffs(my) {
-  const want = [], keys = [];
+  const per = new Map();
   for (const r of rowsAll()) {
-    if (!r.key || keys.includes(r.key) || S.diffs[r.key] !== undefined) continue;
-    keys.push(r.key); want.push(diffReq(r.s, r.pr));
+    const k = dk(r);
+    if (!r.key || S.diffs[k] !== undefined) continue;
+    const q = per.get(r.repo.root) || { keys: [], reqs: [] };
+    if (q.keys.includes(k)) continue;
+    q.keys.push(k); q.reqs.push(diffReq(r.s, r.pr)); per.set(r.repo.root, q);
   }
-  if (!want.length) return;
-  try {
-    const out = await invoke('diff_stats', { reqs: want });
-    keys.forEach((k, i) => { S.diffs[k] = out[i] || null; });
-  } catch (e) { keys.forEach(k => { S.diffs[k] = null; }); }
-  if (my === seq && S.screen === 'sessions') { const rows = $('#rows'); if (rows) { rows.innerHTML = sessRows(); } }
+  await Promise.all([...per].map(async ([root, q]) => {
+    try { const out = await invoke('diff_stats', { root, reqs: q.reqs }); q.keys.forEach((k, i) => { S.diffs[k] = out[i] || null; }); } catch (e) { q.keys.forEach(k => { S.diffs[k] = null; }); }
+  }));
+  if (my === seq && S.screen === 'sessions') { const rows = $('#rows'); if (rows) rows.innerHTML = sessRows(); }
 }
 function goSessions() {
   S.screen = 'sessions'; S.note = null; S.refreshed = false;
-  if (S.loadedFor !== (S.status && S.status.repo_root)) S.sess = 'loading';
+  const repos = viewRepos(), limit = viewKind() === 'repo' ? 30 : 10;
+  S.sess = repos.some(r => RD[r.root] && RD[r.root].state !== 'loading' && RD[r.root].limit >= limit) ? 'list' : 'loading';
   render();
-  loadSessions();
+  loadView();
 }
 function paintSel() { $$('#slist .srow').forEach(r => r.setAttribute('aria-selected', String(+r.dataset.i === S.sel))); const b = $('#openBtn'); if (b) b.outerHTML = openBtn(); }
 function openRow(i) {
   const r = orderedRows()[i]; if (!r) return;
-  if (!r.pr) { S.note = r.s.path; const rows = $('#rows'); if (rows) rows.innerHTML = sessRows(); return; }
+  let note = '';
+  if (!r.repo.owner) note = 'Cards post to GitHub PRs only. This repo has no GitHub remote';
+  else if (noAccess(r.repo)) note = `No signed-in GitHub account can see ${r.repo.owner_repo}`;
+  else if (!r.pr) note = 'Push the branch and open a PR first';
+  if (note) { S.note = { path: r.s.path, text: note }; const rows = $('#rows'); if (rows) rows.innerHTML = sessRows(); return; }
   if (r.card && r.card.stale && !r.older) return goStale(r);
   openCard(r);
 }
@@ -341,11 +620,11 @@ function editForm() {
   </div>`;
 }
 function pvInner() {
-  if (!S.view) return '';
-  return S.viewMode === 'markdown' ? `<pre>${esc(S.view.markdown)}</pre>` : `<div class="ghm">${S.view.html}</div>`;
+  if (!S.rv) return '';
+  return S.viewMode === 'markdown' ? `<pre>${esc(S.rv.markdown)}</pre>` : `<div class="ghm">${S.rv.html}</div>`;
 }
 function ghHead() {
-  const login = (S.status && S.status.gh_login) || 'you';
+  const login = (S.cur && shownLogin(S.cur.repo)) || 'you';
   const edited = S.cur && S.cur.card;
   const ed = edited ? `<i class="sep"></i><span class="ghc-ed">edited${ic('chev')}</span>` : '';
   return `<div class="ghc-h"><span class="ghc-av" aria-hidden="true">${esc(login.charAt(0).toUpperCase())}</span> <b>${esc(login)}</b> <span>${edited ? 'updates the comment' : 'commented now'}</span> ${ed}<span class="ghc-k">${ic('kebab')}</span></div>`;
@@ -361,7 +640,7 @@ function previewBox() {
 function cardSub() {
   const r = S.cur, s = r.s;
   const base = S.refreshed ? `Refreshed from the same ${esc(s.agent_name)} session. Approve again to&nbsp;post.`
-    : `${esc(s.agent_name)} on ${esc(s.branch || 'this branch')}, for PR&nbsp;#${r.pr.number}.`;
+    : `${esc(s.agent_name)} on ${esc(s.branch || 'this branch')}, for ${esc(r.repo.name)} PR&nbsp;#${r.pr.number}.`;
   /* a warning takes the subtitle's line, so the preview keeps its room */
   const warn = S.postErr ? `Not posted: ${S.postErr}` : S.warnings[0] || '';
   return warn ? `<p class="sub warn">${esc(nb(warn))}</p>` : `<p class="sub">${base}</p>`;
@@ -370,7 +649,7 @@ function scrCard() {
   if (S.phase === 'posting' || S.phase === 'posted') return scrPost();
   const r = S.cur, n = r.pr.number;
   const head = `<div class="headrow"><button class="back" data-act="to-sessions" aria-label="Back to sessions">${ic('back', 'sm')}</button>
-      <div class="head"><h1>Check this and post it</h1>${S.phase === 'loading' ? `<p class="sub">${esc(r.s.agent_name)} on ${esc(r.s.branch || 'this branch')}, for PR&nbsp;#${n}.</p>` : S.phase === 'error' ? `<p class="sub warn">${esc(nb(S.cardErr))}</p>` : cardSub()}</div></div>`;
+      <div class="head"><h1>Check this and post it</h1>${S.phase === 'loading' ? `<p class="sub">${esc(r.s.agent_name)} on ${esc(r.s.branch || 'this branch')}, for ${esc(r.repo.name)} PR&nbsp;#${n}.</p>` : S.phase === 'error' ? `<p class="sub warn">${esc(nb(S.cardErr))}</p>` : cardSub()}</div></div>`;
   if (S.phase === 'loading' || S.phase === 'error') {
     const sk = S.phase === 'loading';
     const left = `<p class="sec-l">What the agent did</p><div class="list ev">${[0, 1, 2].map(i => `<div class="erow"><span class="n">${i + 1}</span>${sk ? skel('60%') : ''}</div>`).join('')}</div>`;
@@ -395,16 +674,16 @@ function cycleOpts(card, pr) {
   return { wait: byWho(uniq(people)), date: uniq(dates) };
 }
 function takeDraft(d) {
-  S.card = d.draft.card; S.view = d.view; S.warnings = d.draft.warnings || [];
+  S.card = d.draft.card; S.rv = d.view; S.warnings = d.draft.warnings || [];
   const o = cycleOpts(S.card, S.card.pr); S.waitOpts = o.wait; S.dateOpts = o.date;
   S.phase = 'edit'; S.postErr = '';
 }
 async function openCard(r, refreshed) {
   const my = ++seq;
-  S.screen = 'card'; S.cur = r; S.phase = 'loading'; S.viewMode = 'preview'; S.refreshed = !!refreshed; S.card = null; S.view = null; S.postErr = '';
+  S.screen = 'card'; S.cur = r; S.phase = 'loading'; S.viewMode = 'preview'; S.refreshed = !!refreshed; S.card = null; S.rv = null; S.postErr = '';
   render();
   try {
-    const d = await invoke('draft', { agent: r.s.agent, sessionPath: r.s.path, pr: r.pr.number });
+    const d = await invoke('draft', { root: r.repo.root, login: loginFor(r.repo), agent: r.s.agent, sessionPath: r.s.path, pr: r.pr.number });
     if (my !== seq) return;
     takeDraft(d);
   } catch (e) {
@@ -419,7 +698,7 @@ async function rerender() {
   try {
     const v = await invoke('render', { card: S.card });
     if (my !== renderSeq || S.screen !== 'card' || S.phase !== 'edit') return;
-    S.view = v;
+    S.rv = v;
     const b = $('#pvb'); if (b) { b.innerHTML = pvInner(); snapPv(); }
   } catch (e) { /* keep the last good preview */ }
 }
@@ -431,7 +710,7 @@ async function post() {
   S.updated = !!r.card; S.phase = 'posting'; S.postErr = '';
   render();
   try {
-    const p = await invoke('post', { prNumber: r.pr.number, ownerRepo: r.pr.owner_repo || (S.status && S.status.owner_repo) || null, card: S.card });
+    const p = await invoke('post', { root: r.repo.root, login: loginFor(r.repo), prNumber: r.pr.number, ownerRepo: r.pr.owner_repo || r.repo.owner_repo || null, card: S.card });
     if (my !== seq) return;
     S.posted = p; S.phase = 'posted'; S.refreshed = false;
     const c = S.card;
@@ -461,7 +740,7 @@ function scrPost() {
     const rc = `<div class="list rcpt">
       <div class="kv"><span class="k">Comment</span><span class="v"><span class="mono">#issuecomment-${esc(p.result.id)}</span></span><button class="btn sm" data-act="copy" data-copy="url" aria-label="Copy the comment link">${ic('copy', 'sm')}<span>Copy</span></button></div>
       <div class="kv"><span class="k">Commit</span><span class="v">${ic('commit', 'sm')}<code>${esc(short(p.sha))}</code><span class="dim">${esc(p.subject || '')}</span></span></div>
-      <div class="kv"><span class="k">Posted</span><span class="v">${S.updated ? 'Updated today' : 'Today'} at ${now}${p.login ? ` as @${esc(p.login)}` : ''}</span></div>
+      <div class="kv"><span class="k">Posted</span><span class="v">${S.updated ? 'Updated today' : 'Today'} at ${now}${(p.login || shownLogin(r.repo)) ? ` as @${esc(p.login || shownLogin(r.repo))}` : ''}</span></div>
       <div class="kv"><span class="k">Secrets</span><span class="v">${p.secrets_removed ? 'Removed before posting' : 'None found in the text'}</span></div>
       <div class="kv top"><span class="k">Checks</span><span class="v ck">${ev.length ? ev.map(e => `<span class="ckl"><span class="dot ${e.k}"></span><span>${esc(e.n)}</span><span class="dim">${e.s}</span></span>`).join('') : '<span class="dim">None seen</span>'}</span></div>
     </div>`;
@@ -506,7 +785,7 @@ async function goStale(r) {
   S.screen = 'stale'; S.st = { row: r, cmp: null, state: 'loading', err: '' };
   render();
   try {
-    const cmp = await invoke('compare', { base: r.card.sha, head: r.pr.head_sha, ownerRepo: r.pr.owner_repo || null });
+    const cmp = await invoke('compare', { root: r.repo.root, login: loginFor(r.repo), base: r.card.sha, head: r.pr.head_sha, ownerRepo: r.pr.owner_repo || r.repo.owner_repo || null });
     if (my !== seq) return;
     S.st.cmp = cmp;
   } catch (e) { if (my !== seq) return; S.st.err = errText(e); }
@@ -517,9 +796,9 @@ async function refreshCard() {
   const r = S.st.row, my = ++seq;
   S.st.state = 'refreshing'; render(false);
   /* the newest session on the branch: rows come newest first */
-  const newest = rowsAll().find(x => x.s.branch === r.s.branch && !x.older) || r;
+  const newest = repoRows(r.repo).find(x => x.s.branch === r.s.branch && !x.older) || r;
   try {
-    const d = await invoke('draft', { agent: newest.s.agent, sessionPath: newest.s.path, pr: r.pr.number });
+    const d = await invoke('draft', { root: r.repo.root, login: loginFor(r.repo), agent: newest.s.agent, sessionPath: newest.s.path, pr: r.pr.number });
     if (my !== seq) return;
     S.screen = 'card'; S.cur = newest; S.viewMode = 'preview'; S.refreshed = true;
     takeDraft(d);
@@ -589,7 +868,7 @@ document.addEventListener('scroll', e => { if (e.target.id === 'pvb') pvEnd(e.ta
 let viaKey = false;
 function render(fade) {
   const key = S.screen + (S.screen === 'card' ? S.phase : '');
-  const out = { setup: scrSetup, sessions: scrSessions, card: scrCard, stale: scrStale }[S.screen]();
+  const out = { setup: scrSetup, bulk: scrBulk, sessions: scrSessions, card: scrCard, stale: scrStale }[S.screen]();
   const fromW = panel.offsetWidth, fromH = panel.offsetHeight;
   const w = Math.min(out.w, maxW() - 2);
   const focusF = document.activeElement && document.activeElement.dataset && document.activeElement.dataset.f;
@@ -623,7 +902,7 @@ function notifyLine() {
 }
 function copyFrom(btn) {
   const k = btn.dataset.copy;
-  const t = k === 'notify' ? notifyLine() : k === 'url' ? (S.posted && S.posted.result.url) || '' : (S.view && S.view.markdown) || '';
+  const t = k === 'notify' ? notifyLine() : k === 'url' ? (S.posted && S.posted.result.url) || '' : (S.rv && S.rv.markdown) || '';
   const span = btn.querySelector('span'), use = btn.querySelector('use');
   span.textContent = 'Copied'; use.setAttribute('href', '#i-check');
   copyText(t);
@@ -640,29 +919,46 @@ function cycle(field, opts) {
 document.addEventListener('click', e => {
   const t = e.target;
   const b = t.closest('button');
+  /* a click anywhere outside the switcher closes it */
+  if (S.menu && !t.closest('#menu') && !(b && b.dataset.act === 'menu')) toggleMenu(false);
   const row = t.closest('.srow:not(.sk)');
   if (row) { S.sel = +row.dataset.i; paintSel(); return openRow(S.sel); }
   if (!b || b.disabled) return;
   if (b.dataset.view) { S.viewMode = b.dataset.view; return render(false); }
   const a = b.dataset.act;
+  if (a === 'menu') return toggleMenu();
+  if (a === 'view') return setView(b.dataset.to);
+  if (a === 'pin' || a === 'mute') return setPref(b.dataset.root, a, b.dataset.on === 'true');
+  if (a === 'login') return cycleLogin(b.dataset.owner);
+  if (a === 'add') return addRepo();
+  if (a === 'setup') return goSetup(b.dataset.root);
+  if (a === 'bulk') return goBulk(b.dataset.owner);
+  if (a === 'bulk-run') return runBulk();
   if (a === 'install') return install();
   if (a === 'to-sessions') return goSessions();
-  if (a === 'repo') return pickRepo();
+  if (a === 'to-repo') return toRepo();
   if (a === 'copy') return copyFrom(b);
   if (a === 'filter') { const o = ['all', 'claude', 'codex']; S.filter = o[(o.indexOf(S.filter) + 1) % 3]; S.sel = 0; S.note = null; return render(false); }
   if (a === 'open-sel') return openRow(S.sel);
-  if (a === 'rescan') { S.sess = 'loading'; S.loadedFor = null; S.diffs = {}; return goSessions(); }
+  if (a === 'rescan') { dropRepoData(); return goSessions(); }
   if (a === 'wait') return cycle('waiting_on', S.waitOpts);
   if (a === 'date') return cycle('expected_result_date', S.dateOpts);
   if (a === 'post') return post();
   if (a === 'refresh') return refreshCard();
 });
+/* after setup of one repo, its sessions */
+function toRepo() {
+  S.view = `repo:${S.setupRoot}`; fixView(); paintMenu();
+  invoke('set_view', { view: S.view }).catch(() => {});
+  goSessions();
+}
 document.addEventListener('input', e => {
   const t = e.target;
   if (t.dataset.f && S.card) { S.card[t.dataset.f] = splitList(t.value); rerender(); }
 });
 document.addEventListener('keydown', e => {
   viaKey = true; setTimeout(() => { viaKey = false; }, 0);
+  if (S.menu) { if (e.key === 'Escape') { e.preventDefault(); toggleMenu(false); } return; }
   const inField = e.target.matches('input, textarea');
   const onBtn = e.target.matches('button');
   if (S.screen === 'sessions' && S.sess === 'list' && rowsAll().length) {
@@ -678,10 +974,12 @@ document.addEventListener('keydown', e => {
     if (e.key === 'Enter' && S.phase === 'error' && !onBtn) return goSessions();
     return;
   }
-  if (e.key !== 'Enter' || inField || onBtn) { if (e.key === 'Escape' && S.screen === 'stale') goSessions(); return; }
+  if (e.key === 'Escape' && (S.screen === 'stale' || S.screen === 'setup' || S.screen === 'bulk')) return goSessions();
+  if (e.key !== 'Enter' || inField || onBtn) return;
   if (S.screen === 'card' && S.phase === 'posted') return goSessions();
-  if (S.screen === 'sessions' && S.sess !== 'loading') return goSessions();
-  if (S.screen === 'setup') { if (!S.status) pickRepo(); else if (S.setup === 'ready') install(); else if (S.setup === 'done') goSessions(); return; }
+  if (S.screen === 'sessions' && !viewRepos().length && S.scanned) return addRepo();
+  if (S.screen === 'setup') { if (S.setup === 'ready') install(); else if (S.setup === 'done') toRepo(); return; }
+  if (S.screen === 'bulk') { if (S.bulk.state === 'ready') runBulk(); else if (S.bulk.state === 'done') goSessions(); return; }
   if (S.screen === 'stale' && S.st.state === 'stale') return refreshCard();
 });
 
@@ -693,13 +991,23 @@ dark.addEventListener('change', () => { setTheme(); refit(); });
 window.addEventListener('resize', () => { setWidth(); refit(); });
 setTheme(); setWidth();
 
-/* boot: the remembered repo, else the folder the app started in. Set up repos open on Sessions */
-S.screen = 'setup'; S.setup = 'checking';
+/* boot: paint the inbox from the last scan at once, then scan again (cached by file time), then read
+   setup states and which GitHub login sees each repo in the background */
 render();
-invoke('boot').then(st => {
-  applyStatus(st || null);
-  if (st && S.setup === 'done') return goSessions();
-  render(false);
-}).catch(e => { applyStatus(null); S.repoErr = errText(e); render(false); });
+invoke('boot').then(b => {
+  S.view = b.view || 'all'; S.ownerLogins = b.owner_logins || {}; S.scanned = !!b.scanned;
+  takeInbox(b.inbox);
+  if (S.scanned) goSessions(); else render(false);
+}).catch(e => { S.scanErr = errText(e); render(false); }).then(async () => {
+  try {
+    const before = allRepos().map(r => r.root).join('\n');
+    takeInbox(await invoke('discover')); S.scanned = true;
+    if (S.screen === 'sessions') { if (allRepos().map(r => r.root).join('\n') !== before) goSessions(); else render(false); }
+  } catch (e) { S.scanned = true; S.scanErr = `Could not look for repos: ${errText(e)}`; if (S.screen === 'sessions') render(false); }
+  S.scanning = false;
+  await loadSetupStates();
+  if (S.screen === 'sessions') render(false);
+  loadAccess();
+});
 document.fonts && document.fonts.ready.then(() => refit());
 })();
