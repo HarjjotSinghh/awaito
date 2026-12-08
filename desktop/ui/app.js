@@ -716,28 +716,29 @@ function goSessions() {
 }
 function paintSel() { $$('#slist .srow').forEach(r => r.setAttribute('aria-selected', String(+r.dataset.i === S.sel))); const b = $('#openBtn'); if (b) b.outerHTML = openBtn(); }
 /* ---------- Toast: one at a time, auto-hides, click or swipe down to dismiss ---------- */
-let toastT = 0;
+/* toastT = time left to live, goneT = fade-out finishing; kept apart so one never cancels or fires over the other */
+let toastT = 0, goneT = 0, toastHover = false;
 function hideToast() {
   const el = $('#toast'); clearTimeout(toastT);
-  if (!el || el.hidden) return;
+  if (!el || el.hidden || !el.classList.contains('on')) return;
   el.classList.remove('on'); el.style.transform = '';
-  toastT = setTimeout(() => { el.hidden = true; }, 160);
+  clearTimeout(goneT); goneT = setTimeout(() => { el.hidden = true; }, 160);
 }
 function toast(title, body = '', ms = 4500) {
   const el = $('#toast'); if (!el) return;
-  clearTimeout(toastT);
+  clearTimeout(toastT); clearTimeout(goneT);
   el.innerHTML = `${ic('alert', 'sm')}<span class="tx"><b>${esc(title)}</b>${body ? `<span>${esc(body)}</span>` : ''}</span>`;
   el.style.transform = '';
   el.hidden = false;
   el.classList.remove('on'); void el.offsetWidth; el.classList.add('on');
   el.dataset.ms = ms;
-  toastT = setTimeout(hideToast, ms);
+  if (!toastHover) toastT = setTimeout(hideToast, ms); /* hovered: wait for pointerleave */
 }
 (() => {
   const el = $('#toast'); if (!el) return;
   let y0 = null;
-  el.addEventListener('pointerenter', () => clearTimeout(toastT));
-  el.addEventListener('pointerleave', () => { if (!el.hidden && y0 === null) toastT = setTimeout(hideToast, 2000); });
+  el.addEventListener('pointerenter', () => { toastHover = true; clearTimeout(toastT); });
+  el.addEventListener('pointerleave', () => { toastHover = false; if (el.classList.contains('on') && y0 === null) { clearTimeout(toastT); toastT = setTimeout(hideToast, 2000); } });
   el.addEventListener('pointerdown', e => { y0 = e.clientY; el.setPointerCapture(e.pointerId); el.style.transition = 'none'; });
   el.addEventListener('pointermove', e => { if (y0 !== null) el.style.transform = `translate(-50%, ${Math.max(0, e.clientY - y0)}px)`; });
   el.addEventListener('pointerup', e => {
