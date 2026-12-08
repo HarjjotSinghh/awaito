@@ -143,17 +143,28 @@ const RD = {};
 let active = 0; const waitq = [];
 const slot = () => active < 4 ? (active++, Promise.resolve()) : new Promise(r => waitq.push(r));
 const free = () => { const n = waitq.shift(); if (n) n(); else active--; };
-/* sessions load at once; open PRs wait for access (ensurePrs), so they are read once, as the right login */
+/* sessions load at once; open PRs wait for access (ensurePrs), so they are read as the right login */
+/* cached reads go stale after STALE_MS: the next view or window focus reads them again, keeping the old rows on screen meanwhile */
+const STALE_MS = 30000;
+const stale = at => Date.now() - at > STALE_MS;
 function ensureRepo(repo, limit) {
   const old = RD[repo.root];
+  if (old && old.limit >= limit && old.state === 'ok' && stale(old.at) && !old.again) {
+    old.again = true;
+    old.p = (async () => {
+      await slot();
+      try { old.sessions = await invoke('sessions', { root: repo.root, limit: old.limit }); old.at = Date.now(); } catch (e) { /* keep the rows we have */ } finally { old.again = false; free(); }
+    })();
+    return old.p;
+  }
   if (old && old.limit >= limit && old.state !== 'error') return old.p;
   const nd = RD[repo.root] = {
-    state: 'loading', sessions: [], err: '', limit, p: null,
-    prs: old ? old.prs : [], prsErr: old ? old.prsErr : '', prsDone: old ? old.prsDone : false, prsLogin: old ? old.prsLogin : undefined, pp: old ? old.pp : null,
+    state: 'loading', sessions: [], err: '', limit, p: null, at: 0, again: false,
+    prs: old ? old.prs : [], prsErr: old ? old.prsErr : '', prsDone: old ? old.prsDone : false, prsLogin: old ? old.prsLogin : undefined, pp: old ? old.pp : null, prsAt: old ? old.prsAt : 0, prsBusy: old ? old.prsBusy : false,
   };
   nd.p = (async () => {
     await slot();
-    try { nd.sessions = await invoke('sessions', { root: repo.root, limit }); nd.state = 'ok'; } catch (e) { nd.state = 'error'; nd.err = errText(e); } finally { free(); }
+    try { nd.sessions = await invoke('sessions', { root: repo.root, limit }); nd.state = 'ok'; nd.at = Date.now(); } catch (e) { nd.state = 'error'; nd.err = errText(e); } finally { free(); }
   })();
   return nd.p;
 }
@@ -162,14 +173,15 @@ function ensurePrs(repo) {
   if (!repo.owner_repo) { d.prsDone = true; return Promise.resolve(); }
   if (!accessLanded(repo)) return null;
   const login = loginFor(repo);
-  if (d.pp && d.prsLogin === login) return d.pp;
-  d.prsLogin = login;
+  if (d.pp && d.prsLogin === login && (d.prsBusy || !stale(d.prsAt))) return d.pp;
+  if (d.prsLogin !== login) d.prsAt = 0;
+  d.prsLogin = login; d.prsBusy = true;
   const p = d.pp = (async () => {
     await slot();
     try {
       const prs = await invoke('open_prs', { root: repo.root, login });
       const t = RD[repo.root]; if (t && t.pp === p) { t.prs = prs; t.prsErr = ''; }
-    } catch (e) { const t = RD[repo.root]; if (t && t.pp === p) { t.prs = []; t.prsErr = errText(e); } } finally { free(); const t = RD[repo.root]; if (t && t.pp === p) t.prsDone = true; }
+    } catch (e) { const t = RD[repo.root]; if (t && t.pp === p && !t.prsAt) { t.prs = []; t.prsErr = errText(e); } } finally { free(); const t = RD[repo.root]; if (t && t.pp === p) { t.prsDone = true; t.prsBusy = false; t.prsAt = Date.now(); } }
   })();
   return p;
 }
@@ -359,7 +371,10 @@ async function loadAccess(force) {
   /* PRs start for each repo whose access landed; a login that changed reads them again */
   if (S.screen === 'sessions') { schedulePaint(); viewRepos().forEach(r => startPrs(r, seq)); }
 }
-window.addEventListener('focus', () => { if (Date.now() - accessAt > 60000) loadAccess(false); });
+window.addEventListener('focus', () => {
+  if (Date.now() - accessAt > 60000) loadAccess(false);
+  if (S.screen === 'sessions') loadView(); /* reads again only what went stale */
+});
 
 /* ---------- Setup of one repo ---------- */
 function toolRows() {
