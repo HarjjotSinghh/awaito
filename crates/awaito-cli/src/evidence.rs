@@ -408,7 +408,7 @@ pub fn parse_porcelain_z(out: &str) -> Vec<String> {
 }
 
 /// (base branch name, ref to diff against). Prefers the PR base, then origin's default branch.
-fn detect_base(root: &str, pr_base: Option<&str>) -> (Option<String>, Option<String>) {
+pub fn detect_base(root: &str, pr_base: Option<&str>) -> (Option<String>, Option<String>) {
     let mut candidates: Vec<String> = Vec::new();
     if let Some(b) = pr_base.filter(|b| !b.is_empty()) {
         candidates.push(b.to_string());

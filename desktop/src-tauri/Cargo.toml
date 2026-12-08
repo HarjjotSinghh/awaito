@@ -1,0 +1,28 @@
+[package]
+name = "awaito-desktop"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Awaito desktop app: pick an agent session, check its handoff card and post it to the pull request."
+publish = false
+
+# A workspace of its own, so the root workspace (and its CI jobs) never needs the WebKit/GTK system
+# packages Tauri links against on Linux.
+[workspace]
+
+[[bin]]
+name = "awaito-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+awaito-cli = { path = "../../crates/awaito-cli" }
+awaito-card = { path = "../../crates/awaito-card" }
+awaito-sessions = { path = "../../crates/awaito-sessions" }
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

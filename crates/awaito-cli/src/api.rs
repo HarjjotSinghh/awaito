@@ -18,7 +18,7 @@ use crate::evidence::{GitInfo, HandoffEvidence, build_evidence, collect_git_info
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiError {
     pub message: String,
-    /// not_a_repo | no_session | no_gh | no_pr | io | post_failed | no_marker
+    /// not_a_repo | no_session | no_gh | gh_failed | no_pr | io | post_failed | no_marker
     pub code: String,
 }
 
@@ -65,6 +65,8 @@ pub struct RepoStatus {
     pub repo_root: Option<String>,
     pub is_repo: bool,
     pub branch: Option<String>,
+    /// `owner/repo` from the `origin` remote, when it has one.
+    pub owner_repo: Option<String>,
     pub agents: Vec<AgentStatus>,
     pub gh_available: bool,
     pub gh_login: Option<String>,
@@ -129,6 +131,7 @@ pub fn check_repo_status(cwd: &str) -> RepoStatus {
         repo_root: git.repo_root.clone(),
         is_repo: git.is_repo,
         branch: git.branch.clone(),
+        owner_repo: git.repo_root.as_deref().and_then(remote_owner_repo),
         agents,
         gh_available,
         gh_login,
@@ -250,6 +253,20 @@ pub fn list_repo_sessions(cwd: &str, agent: &str, limit: usize) -> Vec<SessionHi
 
 // ---------------------------------------------------------------- draft
 
+/// The other checkout of the repo at `root` (main checkout or linked worktree) that holds `session_cwd`, when
+/// that is not `root` itself and the folder still exists.
+pub fn sibling_checkout(root: &str, session_cwd: &str) -> Option<String> {
+    let scwd = normalize_cwd(session_cwd);
+    if is_within(Some(&scwd), Some(root)) {
+        return None;
+    }
+    awaito_sessions::hooks::repo_checkouts(root)
+        .into_iter()
+        .map(|p| normalize_cwd(&p.to_string_lossy()))
+        .find(|c| is_within(Some(&scwd), Some(c)))
+}
+
+
 /// A drafted card: the evidence it came from, the renderer's input and the Markdown to approve.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DraftResult {
@@ -267,6 +284,13 @@ pub fn draft_card(cwd: &str, agent: &str, session_path: Option<&str>, pr: Option
     let cwd = normalize_cwd(cwd);
     let mut warnings = Vec::new();
     let session = load_session(&cwd, agent, session_path, &mut warnings)?;
+    // A session from another checkout of this repo (a linked worktree) is drafted there: that is where its
+    // branch is checked out, so git and gh read the right HEAD.
+    let cwd = session
+        .as_ref()
+        .and_then(|s| s.cwd.as_deref())
+        .and_then(|scwd| sibling_checkout(&find_repo_root(&cwd).unwrap_or_else(|| cwd.clone()), scwd))
+        .unwrap_or(cwd);
     let gh = GhClient::system();
     let pr_info = if gh.gh_available() { gh.fetch_pr_info(Path::new(&cwd), pr) } else { None };
     if let Some(p) = pr.filter(|p| !p.is_empty())
@@ -278,6 +302,7 @@ pub fn draft_card(cwd: &str, agent: &str, session_path: Option<&str>, pr: Option
     if !git.is_repo {
         return Err(ApiError::new("not_a_repo", format!("{cwd} is not a git repository")));
     }
+    warnings.extend(checkout_warnings(session.as_ref().and_then(|s| s.branch.as_deref()), &git, pr_info.as_ref()));
     Ok(draft_from(&cwd, session.as_ref(), pr_info.as_ref(), git, warnings))
 }
 
@@ -302,7 +327,7 @@ pub fn load_session(
         && let Some(scwd) = s.cwd.as_deref().filter(|c| !c.is_empty())
     {
         let root = find_repo_root(cwd).unwrap_or_else(|| cwd.to_string());
-        if !is_within(Some(scwd), Some(&root)) {
+        if !is_within(Some(scwd), Some(&root)) && sibling_checkout(&root, scwd).is_none() {
             warnings.push(format!(
                 "warning: this session ran in {scwd}, not in {root}; its checks may not apply here"
             ));
@@ -363,4 +388,611 @@ pub fn check_stale(body: &str, head_sha: &str, commits_since: Option<u64>) -> Ap
     }
     let (body, changed) = mark_card_stale(body, head_sha, commits_since, None);
     Ok(StaleResult { body, changed })
+}
+
+// ================================================================ desktop app helpers
+//
+// Small read-only helpers the desktop app needs on top of the card flow: the repo's GitHub name, a summary
+// per session, the open PRs with the viewer's card on each, diff sizes, the commits a stale card missed and
+// the card text with a note on removed secrets. Each one reads git, gh or the session files; none invents a
+// value. A value that cannot be read comes back as None (or an empty list) and the app hides it.
+
+/// Run a program and return (exit code, stdout); stderr stands in when stdout is empty on failure. Spawn
+/// failure gives 127. A run past `evidence::GIT_TIMEOUT` is killed and gives 124, so a hung `gh` (network,
+/// auth prompt) never freezes the app.
+fn run_out(program: &str, args: &[&str], cwd: &Path) -> (i32, String) {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let Ok(mut child) = cmd.spawn() else { return (127, String::new()) };
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let out_t = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err_t = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let deadline = Instant::now() + crate::evidence::GIT_TIMEOUT;
+    let mut wait = Duration::from_millis(1);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(wait);
+                wait = (wait * 2).min(Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let out = out_t.join().unwrap_or_default();
+    let err = err_t.join().unwrap_or_default();
+    let Some(st) = status else { return (124, String::new()) };
+    let mut text = String::from_utf8_lossy(&out).into_owned();
+    if !st.success() && text.trim().is_empty() {
+        text = String::from_utf8_lossy(&err).into_owned();
+    }
+    (st.code().unwrap_or(1), text)
+}
+
+/// A commit id the app may pass to git: 7 to 64 hex characters. Values come from the webview (card JSON), so
+/// anything else, above all a leading `-` that git would read as an option, is refused before git runs.
+pub fn is_commit_id(sha: &str) -> bool {
+    (7..=64).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// A revision the app may pass to git: non-empty, no leading `-`, no whitespace or control characters.
+fn is_safe_rev(rev: &str) -> bool {
+    !rev.is_empty() && !rev.starts_with('-') && !rev.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn git_line(args: &[&str], cwd: &str) -> Option<String> {
+    let (code, out) = crate::evidence::git(args, cwd);
+    let out = out.trim().to_string();
+    (code == 0 && !out.is_empty()).then_some(out)
+}
+
+fn short_sha(sha: &str) -> String {
+    sha.chars().take(7).collect()
+}
+
+/// Same commit when one sha is a prefix of the other (both lowercase hex).
+pub fn same_commit(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim().to_lowercase(), b.trim().to_lowercase());
+    !a.is_empty() && !b.is_empty() && (a.starts_with(&b) || b.starts_with(&a))
+}
+
+// ---------------------------------------------------------------- repo name
+
+/// `owner/repo` from a git remote URL: `https://host/owner/repo(.git)`, `ssh://git@host/owner/repo` or
+/// `git@host:owner/repo.git`. None for a local path or anything else.
+pub fn owner_repo_from_remote(url: &str) -> Option<String> {
+    let u = url.trim().trim_end_matches('/');
+    let u = u.strip_suffix(".git").unwrap_or(u);
+    let path = if let Some((_, rest)) = u.split_once("://") {
+        rest.split_once('/')?.1
+    } else {
+        let (host, p) = u.split_once(':')?;
+        if host.is_empty() || host.contains('/') || host.contains('\\') || host.len() == 1 {
+            return None; // a local path, or a Windows drive letter
+        }
+        p
+    };
+    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let (owner, repo) = (parts[parts.len() - 2], parts[parts.len() - 1]);
+    let ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    (ok(owner) && ok(repo)).then(|| format!("{owner}/{repo}"))
+}
+
+/// `owner/repo` of the `origin` remote of the repo at `root`.
+pub fn remote_owner_repo(root: &str) -> Option<String> {
+    owner_repo_from_remote(&git_line(&["config", "--get", "remote.origin.url"], root)?)
+}
+
+/// The subject line of commit `sha`.
+pub fn commit_subject(cwd: &str, sha: &str) -> Option<String> {
+    if !is_commit_id(sha) {
+        return None;
+    }
+    git_line(&["log", "-1", "--format=%s", "--end-of-options", sha, "--"], &repo_root(cwd).to_string_lossy())
+}
+
+// ---------------------------------------------------------------- session summaries
+
+/// One row of the session picker: who worked, on which branch, how long, and what it ran.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSummary {
+    /// claude | codex
+    pub agent: String,
+    /// Claude Code | Codex
+    pub agent_name: String,
+    pub path: String,
+    pub session_id: String,
+    pub cwd: Option<String>,
+    pub branch: Option<String>,
+    /// ISO times of the first and last event seen.
+    pub started_at: Option<String>,
+    pub ended_at: Option<String>,
+    /// Whole minutes from the first to the last event.
+    pub minutes: Option<u64>,
+    /// One line: the agent's last claim, else its first todo, else a count of what it did.
+    pub summary: String,
+    /// Distinct check commands it ran (tests, lint, typecheck, build...), whatever their result.
+    pub checks_ran: usize,
+    pub commands: usize,
+    pub files_edited: usize,
+    /// Set when the session file could not be read.
+    pub error: Option<String>,
+}
+
+const SUMMARY_WIDTH: usize = 120;
+
+fn clean_summary(text: &str) -> String {
+    let t: String = text.chars().filter(|c| !matches!(c, '*' | '`' | '#')).collect();
+    awaito_card::util::one_line(t.trim().trim_start_matches(['-', ' ']), SUMMARY_WIDTH)
+}
+
+/// The picker row for a parsed session.
+pub fn summarize_session(rec: &SessionRecord) -> SessionSummary {
+    use awaito_sessions::time::parse_iso;
+    let minutes = match (rec.started_at.as_deref().and_then(parse_iso), rec.updated_at.as_deref().and_then(parse_iso)) {
+        (Some(a), Some(b)) if b >= a => Some(((b - a) / 60.0).floor() as u64),
+        _ => None,
+    };
+    let mut checks: Vec<String> = Vec::new();
+    for c in &rec.commands {
+        if let Some(m) = crate::evidence::command_check(&c.command, &[])
+            && !checks.contains(&m.shown)
+        {
+            checks.push(m.shown);
+        }
+    }
+    let mut files: Vec<&str> = rec.edits.iter().map(|e| e.path.as_str()).collect();
+    files.sort_unstable();
+    files.dedup();
+    let summary = rec
+        .claims
+        .iter()
+        .rev()
+        .map(|c| clean_summary(&c.text))
+        .chain(rec.todos.iter().map(|t| clean_summary(&t.text)))
+        .find(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            let (n, f) = (rec.commands.len(), files.len());
+            if n == 0 && f == 0 {
+                "No commands or edits recorded".to_string()
+            } else {
+                format!(
+                    "{n} command{} and {f} file{} edited",
+                    if n == 1 { "" } else { "s" },
+                    if f == 1 { "" } else { "s" }
+                )
+            }
+        });
+    SessionSummary {
+        agent: rec.agent.clone(),
+        agent_name: awaito_card::card::agent_display_name(&rec.agent).to_string(),
+        path: rec.path.clone(),
+        session_id: rec.session_id.clone(),
+        cwd: rec.cwd.clone(),
+        branch: rec.branch.clone().filter(|b| !b.is_empty() && b != "HEAD"),
+        started_at: rec.started_at.clone(),
+        ended_at: rec.updated_at.clone(),
+        minutes,
+        summary,
+        checks_ran: checks.len(),
+        commands: rec.commands.len(),
+        files_edited: files.len(),
+        error: None,
+    }
+}
+
+/// [`list_repo_sessions`], each read and summarized. A file that fails to parse still gets a row.
+pub fn list_session_summaries(cwd: &str, agent: &str, limit: usize) -> Vec<SessionSummary> {
+    list_repo_sessions(cwd, agent, limit)
+        .into_iter()
+        .map(|hit| match awaito_sessions::read_session(&hit.path, &hit.agent, true) {
+            Ok(rec) => summarize_session(&rec),
+            Err(e) => SessionSummary {
+                agent: hit.agent.clone(),
+                agent_name: awaito_card::card::agent_display_name(&hit.agent).to_string(),
+                path: hit.path.to_string_lossy().into_owned(),
+                session_id: hit.session_id.clone(),
+                cwd: hit.cwd.clone(),
+                summary: "This session file could not be read".into(),
+                error: Some(e.to_string()),
+                ..Default::default()
+            },
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------- open PRs and the card on each
+
+/// The `**Ran**`, `**Not run**` and `**Unverified**` item counts of a card body.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardCounts {
+    pub ran: usize,
+    pub not_run: usize,
+    pub unverified: usize,
+}
+
+/// Count the check lines in a rendered card. The placeholder lines for an empty section count as zero.
+pub fn card_counts(body: &str) -> CardCounts {
+    const EMPTY: [&str; 3] =
+        ["- No checks with a known result after the last code change", "- Nothing expected is missing", "- None"];
+    let mut counts = CardCounts::default();
+    let mut section: Option<u8> = None;
+    for line in body.lines() {
+        let t = line.trim_end();
+        match t {
+            "**Ran**" => section = Some(0),
+            "**Not run**" => section = Some(1),
+            "**Unverified**" => section = Some(2),
+            _ if t.is_empty() || !t.starts_with("- ") => section = None,
+            _ => {
+                if EMPTY.contains(&t) {
+                    continue;
+                }
+                match section {
+                    Some(0) => counts.ran += 1,
+                    Some(1) => counts.not_run += 1,
+                    Some(2) => counts.unverified += 1,
+                    _ => {}
+                }
+            }
+        }
+    }
+    counts
+}
+
+/// The viewer's Awaito card on a PR.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardOnPr {
+    /// The numeric comment id, from the comment URL.
+    pub comment_id: Option<u64>,
+    pub url: String,
+    /// The commit the card's proof is for.
+    pub sha: String,
+    pub posted_at: String,
+    /// The PR head moved past the card's commit, or the stale Action rewrote the banner.
+    pub stale: bool,
+    pub counts: CardCounts,
+    pub body: String,
+}
+
+/// One open PR, as the picker needs it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrSummary {
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    pub head_ref: String,
+    pub head_sha: String,
+    pub base_ref: String,
+    pub is_draft: bool,
+    pub owner_repo: Option<String>,
+    pub card: Option<CardOnPr>,
+}
+
+/// Fields asked of `gh pr list`.
+pub const PR_LIST_FIELDS: &str = "number,title,url,headRefName,headRefOid,baseRefName,isDraft,comments";
+
+fn comment_id_from_url(url: &str) -> Option<u64> {
+    url.rsplit_once("#issuecomment-")?.1.parse().ok()
+}
+
+/// PRs from `gh pr list --json PR_LIST_FIELDS`. The card is the newest comment with the card marker written
+/// by `viewer` (any author when the viewer is unknown).
+pub fn prs_from_json(data: &Value, viewer: Option<&str>) -> Vec<PrSummary> {
+    let s = |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or_default().to_string();
+    let want = viewer.filter(|v| !v.is_empty()).map(str::to_lowercase);
+    let Some(list) = data.as_array() else { return Vec::new() };
+    list.iter()
+        .filter_map(|p| {
+            let number = p.get("number").and_then(Value::as_u64)?;
+            let url = s(p.get("url"));
+            let head_sha = s(p.get("headRefOid"));
+            let mut card = None;
+            for c in p.get("comments").and_then(Value::as_array).into_iter().flatten() {
+                let body = s(c.get("body"));
+                let Some(marker) = parse_card_marker(&body) else { continue };
+                let who = c.get("author").and_then(|a| a.get("login")).and_then(Value::as_str).unwrap_or_default();
+                if want.as_ref().is_some_and(|w| *w != who.to_lowercase()) {
+                    continue;
+                }
+                let curl = s(c.get("url"));
+                let moved = !head_sha.is_empty() && !same_commit(&marker.sha, &head_sha);
+                card = Some(CardOnPr {
+                    comment_id: comment_id_from_url(&curl),
+                    url: curl,
+                    stale: moved || body.contains("> **Stale:"),
+                    counts: card_counts(&body),
+                    sha: marker.sha,
+                    posted_at: marker.posted_at,
+                    body,
+                }); // comments come oldest first; keep the newest
+            }
+            Some(PrSummary {
+                number,
+                title: s(p.get("title")),
+                owner_repo: awaito_card::github::owner_repo_from_url(&url),
+                url,
+                head_ref: s(p.get("headRefName")),
+                head_sha,
+                base_ref: s(p.get("baseRefName")),
+                is_draft: p.get("isDraft").and_then(Value::as_bool).unwrap_or(false),
+                card,
+            })
+        })
+        .collect()
+}
+
+/// Open PRs of the repo at `cwd` (newest 50), each with the viewer's card if there is one.
+pub fn list_open_prs(cwd: &str, viewer: Option<&str>) -> ApiResult<Vec<PrSummary>> {
+    if !GhClient::system().gh_available() {
+        return Err(ApiError::new("no_gh", "reading pull requests needs the GitHub CLI (gh)"));
+    }
+    let root = repo_root(cwd);
+    let (code, out) = run_out(
+        "gh",
+        &["pr", "list", "--state", "open", "--limit", "50", "--json", PR_LIST_FIELDS],
+        &root,
+    );
+    if code != 0 {
+        let msg = out.lines().next().unwrap_or("gh pr list failed").trim().to_string();
+        return Err(ApiError::new("gh_failed", msg));
+    }
+    let data: Value = serde_json::from_str(&out).map_err(|e| ApiError::new("gh_failed", e.to_string()))?;
+    Ok(prs_from_json(&data, viewer))
+}
+
+// ---------------------------------------------------------------- diff size
+
+/// Lines added and removed, and files touched.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffStat {
+    pub added: u64,
+    pub removed: u64,
+    pub files: u64,
+}
+
+/// Sum `git diff --numstat` output. Binary files (`-\t-\tpath`) count as files with no lines.
+pub fn parse_numstat(out: &str) -> DiffStat {
+    let mut d = DiffStat::default();
+    for line in out.lines() {
+        let mut it = line.splitn(3, '\t');
+        let (Some(a), Some(r), Some(_)) = (it.next(), it.next(), it.next()) else { continue };
+        d.added += a.parse::<u64>().unwrap_or(0);
+        d.removed += r.parse::<u64>().unwrap_or(0);
+        d.files += 1;
+    }
+    d
+}
+
+fn resolves(cwd: &str, rev: &str) -> bool {
+    is_safe_rev(rev) && git_line(&["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")], cwd).is_some()
+}
+
+/// Size of a branch's change against its base (`base...head`, the PR view). `base` is a branch name (tried
+/// as `origin/<base>` first) or None for the repo's default branch. `heads` are tried in order (a sha, then
+/// branch names). None when nothing resolves locally.
+pub fn branch_diff_stat(cwd: &str, base: Option<&str>, heads: &[&str]) -> Option<DiffStat> {
+    let root = repo_root(cwd).to_string_lossy().into_owned();
+    let base_ref = match base.filter(|b| !b.is_empty()) {
+        Some(b) => [format!("origin/{b}"), b.to_string()].into_iter().find(|r| resolves(&root, r))?,
+        None => crate::evidence::detect_base(&root, None).1?,
+    };
+    let head = heads.iter().find(|h| resolves(&root, h))?;
+    let (code, out) = crate::evidence::git(&["diff", "--numstat", "--end-of-options", &format!("{base_ref}...{head}")], &root);
+    (code == 0).then(|| parse_numstat(&out))
+}
+
+/// One diff size request from the app.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiffRequest {
+    pub base: Option<String>,
+    pub heads: Vec<String>,
+}
+
+/// [`branch_diff_stat`] for several branches at once.
+pub fn diff_stats(cwd: &str, reqs: &[DiffRequest]) -> Vec<Option<DiffStat>> {
+    reqs.iter()
+        .map(|r| {
+            let heads: Vec<&str> = r.heads.iter().map(String::as_str).collect();
+            branch_diff_stat(cwd, r.base.as_deref(), &heads)
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------- what a stale card missed
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitInfo {
+    pub sha: String,
+    pub short: String,
+    pub subject: String,
+    /// ISO committer time.
+    pub at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileChange {
+    pub path: String,
+    pub added: u64,
+    pub removed: u64,
+}
+
+/// The commits from the card's commit to the PR head, and the files they changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompareResult {
+    /// Oldest first.
+    pub commits: Vec<CommitInfo>,
+    pub files: Vec<FileChange>,
+    /// git | github
+    pub source: String,
+}
+
+/// Parse `git log --format=%H%x1f%s%x1f%cI` output.
+pub fn parse_log(out: &str) -> Vec<CommitInfo> {
+    out.lines()
+        .filter_map(|l| {
+            let mut it = l.split('\u{1f}');
+            let sha = it.next()?.trim().to_string();
+            if sha.is_empty() {
+                return None;
+            }
+            Some(CommitInfo {
+                short: short_sha(&sha),
+                subject: it.next().unwrap_or_default().to_string(),
+                at: it.next().map(str::to_string).filter(|s| !s.is_empty()),
+                sha,
+            })
+        })
+        .collect()
+}
+
+/// Parse `git diff --numstat` output per file.
+pub fn parse_numstat_files(out: &str) -> Vec<FileChange> {
+    out.lines()
+        .filter_map(|line| {
+            let mut it = line.splitn(3, '\t');
+            let (a, r, p) = (it.next()?, it.next()?, it.next()?);
+            Some(FileChange { path: p.to_string(), added: a.parse().unwrap_or(0), removed: r.parse().unwrap_or(0) })
+        })
+        .collect()
+}
+
+/// Commits and files between `base` and `head` from local git, when both commits are here.
+pub fn compare_local(cwd: &str, base: &str, head: &str) -> Option<CompareResult> {
+    let root = repo_root(cwd).to_string_lossy().into_owned();
+    if !resolves(&root, base) || !resolves(&root, head) {
+        return None;
+    }
+    let range = format!("{base}..{head}");
+    let (c1, log) = crate::evidence::git(&["log", "--reverse", "--format=%H%x1f%s%x1f%cI", "--end-of-options", &range], &root);
+    let (c2, num) = crate::evidence::git(&["diff", "--numstat", "--end-of-options", base, head], &root);
+    (c1 == 0 && c2 == 0).then(|| CompareResult {
+        commits: parse_log(&log),
+        files: parse_numstat_files(&num),
+        source: "git".into(),
+    })
+}
+
+/// Parse GitHub's `GET /repos/{owner}/{repo}/compare/{base}...{head}` response.
+pub fn compare_from_github_json(data: &Value) -> CompareResult {
+    let s = |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or_default().to_string();
+    let commits = data
+        .get("commits")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|c| {
+            let sha = s(c.get("sha"));
+            let msg = s(c.get("commit").and_then(|m| m.get("message")));
+            CommitInfo {
+                short: short_sha(&sha),
+                subject: msg.lines().next().unwrap_or_default().to_string(),
+                at: c.get("commit").and_then(|m| m.get("committer")).and_then(|m| m.get("date")).and_then(Value::as_str)
+                    .map(str::to_string),
+                sha,
+            }
+        })
+        .collect();
+    let files = data
+        .get("files")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|f| FileChange {
+            path: s(f.get("filename")),
+            added: f.get("additions").and_then(Value::as_u64).unwrap_or(0),
+            removed: f.get("deletions").and_then(Value::as_u64).unwrap_or(0),
+        })
+        .collect();
+    CompareResult { commits, files, source: "github".into() }
+}
+
+/// What landed between the card's commit and the PR head: local git first, then GitHub through gh.
+pub fn compare_commits(cwd: &str, owner_repo: Option<&str>, base: &str, head: &str) -> ApiResult<CompareResult> {
+    if let Some(local) = compare_local(cwd, base, head) {
+        return Ok(local);
+    }
+    let Some(repo) = owner_repo.filter(|r| !r.is_empty()) else {
+        return Err(ApiError::new("gh_failed", "these commits are not on this Mac, and the GitHub repo is unknown"));
+    };
+    if !GhClient::system().gh_available() {
+        return Err(ApiError::new("no_gh", "these commits are not on this Mac; reading them needs the GitHub CLI (gh)"));
+    }
+    let path = format!("repos/{repo}/compare/{base}...{head}");
+    let (code, out) = run_out("gh", &["api", &path], &repo_root(cwd));
+    if code != 0 {
+        return Err(ApiError::new("gh_failed", out.lines().next().unwrap_or("gh api failed").trim().to_string()));
+    }
+    let data: Value = serde_json::from_str(&out).map_err(|e| ApiError::new("gh_failed", e.to_string()))?;
+    Ok(compare_from_github_json(&data))
+}
+
+// ---------------------------------------------------------------- render for review
+
+/// The card text to approve, and whether the redactor removed anything from it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenderedCard {
+    pub markdown: String,
+    pub secrets_removed: bool,
+}
+
+/// Render the (possibly edited) card the way it will post.
+pub fn render_for_review(card: &HandoffCardData) -> RenderedCard {
+    let mut card = card.clone();
+    if card.drafted_at.is_empty() {
+        card.drafted_at = awaito_card::util::now_iso(); // one time for both renders
+    }
+    let keep = |s: &str| s.to_string();
+    let raw = render_card(&card, Some(&keep));
+    let markdown = render_card(&card, None);
+    RenderedCard { secrets_removed: raw != markdown, markdown }
+}
+
+/// Notes when the local checkout does not match the session or the PR, so the proof may not apply.
+pub fn checkout_warnings(
+    session_branch: Option<&str>,
+    git: &GitInfo,
+    pr: Option<&awaito_card::types::PrInfo>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if let (Some(s), Some(b)) = (session_branch.filter(|s| !s.is_empty() && *s != "HEAD"), git.branch.as_deref())
+        && s != b
+    {
+        out.push(format!("This session ran on {s}, but {b} is checked out. Check out {s} first."));
+    }
+    if let (Some(p), Some(h)) =
+        (pr.and_then(|p| p.head_sha.as_deref()).filter(|s| !s.is_empty()), git.head_sha.as_deref())
+        && !same_commit(p, h)
+    {
+        out.push(format!(
+            "The PR is at {}, but this Mac is at {}. Pull or push first.",
+            short_sha(p),
+            short_sha(h)
+        ));
+    }
+    out
 }

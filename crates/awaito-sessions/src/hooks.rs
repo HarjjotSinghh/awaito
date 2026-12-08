@@ -79,6 +79,40 @@ fn git_dir(start: &str) -> Option<(PathBuf, PathBuf)> {
     None
 }
 
+/// Every checkout of the repo that holds `start`: the main checkout and each linked worktree (`git worktree
+/// add`, which T3 Code, Conductor and Cursor use), read from `<common git dir>/worktrees/*/gitdir` without
+/// running git. Only folders that still exist are returned, main checkout first. Empty when `start` is not in
+/// a repo.
+pub fn repo_checkouts(start: &str) -> Vec<PathBuf> {
+    let Some((_, common)) = git_dir(start) else { return Vec::new() };
+    let common = resolve_lenient(&common);
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut add = |p: PathBuf| {
+        let p = resolve_lenient(&p);
+        if p.is_dir() && !out.contains(&p) {
+            out.push(p);
+        }
+    };
+    if common.file_name().is_some_and(|n| n == ".git")
+        && let Some(main) = common.parent()
+    {
+        add(main.to_path_buf());
+    }
+    if let Ok(rd) = std::fs::read_dir(common.join("worktrees")) {
+        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for e in entries {
+            let Ok(text) = read_trimmed(&e.join("gitdir")) else { continue };
+            let dotgit = PathBuf::from(text);
+            let dotgit = if dotgit.is_absolute() { dotgit } else { e.join(dotgit) };
+            if let Some(wt) = dotgit.parent() {
+                add(wt.to_path_buf());
+            }
+        }
+    }
+    out
+}
+
 /// A symbolic ref Awaito will follow: `refs/...` of safe characters, no `.`/`..` or empty path parts.
 fn valid_ref(r: &str) -> bool {
     REF.is_match(r) && r.split('/').all(|part| !matches!(part, "" | "." | ".."))
