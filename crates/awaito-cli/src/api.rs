@@ -376,25 +376,67 @@ pub fn check_stale(body: &str, head_sha: &str, commits_since: Option<u64>) -> Ap
 // the card text with a note on removed secrets. Each one reads git, gh or the session files; none invents a
 // value. A value that cannot be read comes back as None (or an empty list) and the app hides it.
 
-/// Run a program and return (exit code, stdout). Spawn failure gives 127.
+/// Run a program and return (exit code, stdout); stderr stands in when stdout is empty on failure. Spawn
+/// failure gives 127. A run past `evidence::GIT_TIMEOUT` is killed and gives 124, so a hung `gh` (network,
+/// auth prompt) never freezes the app.
 fn run_out(program: &str, args: &[&str], cwd: &Path) -> (i32, String) {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
     let mut cmd = std::process::Command::new(program);
-    cmd.args(args).current_dir(cwd).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
+    cmd.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    match cmd.output() {
-        Ok(o) => {
-            let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
-            if !o.status.success() && text.trim().is_empty() {
-                text = String::from_utf8_lossy(&o.stderr).into_owned();
+    let Ok(mut child) = cmd.spawn() else { return (127, String::new()) };
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
             }
-            (o.status.code().unwrap_or(1), text)
+            buf
+        })
+    };
+    let out_t = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err_t = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let deadline = Instant::now() + crate::evidence::GIT_TIMEOUT;
+    let mut wait = Duration::from_millis(1);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(wait);
+                wait = (wait * 2).min(Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
         }
-        Err(_) => (127, String::new()),
+    };
+    let out = out_t.join().unwrap_or_default();
+    let err = err_t.join().unwrap_or_default();
+    let Some(st) = status else { return (124, String::new()) };
+    let mut text = String::from_utf8_lossy(&out).into_owned();
+    if !st.success() && text.trim().is_empty() {
+        text = String::from_utf8_lossy(&err).into_owned();
     }
+    (st.code().unwrap_or(1), text)
+}
+
+/// A commit id the app may pass to git: 7 to 64 hex characters. Values come from the webview (card JSON), so
+/// anything else, above all a leading `-` that git would read as an option, is refused before git runs.
+pub fn is_commit_id(sha: &str) -> bool {
+    (7..=64).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// A revision the app may pass to git: non-empty, no leading `-`, no whitespace or control characters.
+fn is_safe_rev(rev: &str) -> bool {
+    !rev.is_empty() && !rev.starts_with('-') && !rev.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 fn git_line(args: &[&str], cwd: &str) -> Option<String> {
@@ -445,7 +487,10 @@ pub fn remote_owner_repo(root: &str) -> Option<String> {
 
 /// The subject line of commit `sha`.
 pub fn commit_subject(cwd: &str, sha: &str) -> Option<String> {
-    git_line(&["log", "-1", "--format=%s", sha, "--"], &repo_root(cwd).to_string_lossy())
+    if !is_commit_id(sha) {
+        return None;
+    }
+    git_line(&["log", "-1", "--format=%s", "--end-of-options", sha, "--"], &repo_root(cwd).to_string_lossy())
 }
 
 // ---------------------------------------------------------------- session summaries
@@ -722,7 +767,7 @@ pub fn parse_numstat(out: &str) -> DiffStat {
 }
 
 fn resolves(cwd: &str, rev: &str) -> bool {
-    !rev.is_empty() && git_line(&["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")], cwd).is_some()
+    is_safe_rev(rev) && git_line(&["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")], cwd).is_some()
 }
 
 /// Size of a branch's change against its base (`base...head`, the PR view). `base` is a branch name (tried
@@ -735,7 +780,7 @@ pub fn branch_diff_stat(cwd: &str, base: Option<&str>, heads: &[&str]) -> Option
         None => crate::evidence::detect_base(&root, None).1?,
     };
     let head = heads.iter().find(|h| resolves(&root, h))?;
-    let (code, out) = crate::evidence::git(&["diff", "--numstat", &format!("{base_ref}...{head}")], &root);
+    let (code, out) = crate::evidence::git(&["diff", "--numstat", "--end-of-options", &format!("{base_ref}...{head}")], &root);
     (code == 0).then(|| parse_numstat(&out))
 }
 
@@ -822,8 +867,8 @@ pub fn compare_local(cwd: &str, base: &str, head: &str) -> Option<CompareResult>
         return None;
     }
     let range = format!("{base}..{head}");
-    let (c1, log) = crate::evidence::git(&["log", "--reverse", "--format=%H%x1f%s%x1f%cI", &range], &root);
-    let (c2, num) = crate::evidence::git(&["diff", "--numstat", base, head], &root);
+    let (c1, log) = crate::evidence::git(&["log", "--reverse", "--format=%H%x1f%s%x1f%cI", "--end-of-options", &range], &root);
+    let (c2, num) = crate::evidence::git(&["diff", "--numstat", "--end-of-options", base, head], &root);
     (c1 == 0 && c2 == 0).then(|| CompareResult {
         commits: parse_log(&log),
         files: parse_numstat_files(&num),

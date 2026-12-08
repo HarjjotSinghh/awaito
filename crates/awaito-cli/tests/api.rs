@@ -81,6 +81,24 @@ fn commit_subject_reads_git() {
     assert_eq!(commit_subject(&r.path().to_string_lossy(), "deadbeef"), None);
 }
 
+#[test]
+fn option_shaped_values_never_reach_git() {
+    let r = repo();
+    let cwd = r.path().to_string_lossy().into_owned();
+    let head = git(r.path(), &["rev-parse", "HEAD"]);
+    let out = r.path().join("pwned.txt");
+    let evil = format!("--output={}", out.display());
+    assert_eq!(commit_subject(&cwd, &evil), None);
+    assert_eq!(commit_subject(&cwd, "HEAD"), None, "only hex commit ids");
+    assert_eq!(compare_local(&cwd, &evil, &head), None);
+    assert_eq!(compare_local(&cwd, &head, &evil), None);
+    assert!(!out.exists(), "git wrote a file from a webview value");
+    assert!(is_commit_id(&head) && is_commit_id(&head[..7]));
+    for bad in ["", "abc12", "-abcdef0", "abcdefg", "abcdef0 --", &"a".repeat(65)] {
+        assert!(!is_commit_id(bad), "{bad}");
+    }
+}
+
 // ---------------------------------------------------------------- session summaries
 
 #[test]
