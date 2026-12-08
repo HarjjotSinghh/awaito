@@ -24,10 +24,10 @@ fn names(g: &OwnerGroup) -> Vec<&str> {
 
 #[test]
 fn logins_and_repo_names_are_validated() {
-    for ok in ["octocat", "a", "acme-bot", "A1-b2", &"x".repeat(39)] {
+    for ok in ["octocat", "a", "acme-bot", "A1-b2", "jdoe_acme", "a_b", &"x".repeat(39)] {
         assert!(is_valid_login(ok), "{ok}");
     }
-    for bad in ["", "-", "--user", "-x", "a b", "a_b", "a;rm", "évil", &"x".repeat(40), "a\n"] {
+    for bad in ["", "-", "--user", "-x", "a b", "a;rm", "évil", &"x".repeat(40), "a\n"] {
         assert!(!is_valid_login(bad), "{bad:?}");
     }
     assert!(is_owner_repo("acme/frontend"));
@@ -106,6 +106,17 @@ fn a_repo_found_and_added_is_listed_once() {
 }
 
 #[test]
+fn a_repo_added_from_a_worktree_and_found_at_its_main_checkout_is_listed_once() {
+    let found = RepoSummary { common_dir: "/w/frontend/.git".into(), ..repo("/w/frontend", Some("acme"), "frontend", 50.0) };
+    let mut added = RepoSummary { common_dir: "/w/frontend/.git".into(), ..repo("/w/frontend-wt", Some("acme"), "frontend", 0.0) };
+    added.added = true;
+    let inbox = group_repos(vec![found, added], &RepoPrefs::default());
+    assert_eq!(inbox.groups[0].repos.len(), 1);
+    assert!(inbox.groups[0].repos[0].added);
+    assert_eq!(inbox.groups[0].repos[0].root, "/w/frontend");
+}
+
+#[test]
 fn pin_and_mute_round_trip_through_json() {
     let mut p = RepoPrefs::default();
     assert!(p.set("/w/a", "pin", true));
@@ -155,6 +166,10 @@ fn discovered_repos_get_names_and_owners() {
     let added = summary_for_root(&front.join(".git").parent().unwrap().to_string_lossy()).unwrap();
     assert!(added.added);
     assert_eq!(added.owner_repo.as_deref(), Some("acme/frontend"));
+    let found = rows.iter().find(|r| r.name == "frontend").unwrap();
+    assert!(!added.common_dir.is_empty());
+    assert_eq!(added.common_dir, found.common_dir, "one key for the found and the added row");
+    assert_eq!(added.root, found.root);
     assert!(summary_for_root(&t.join("nowhere").to_string_lossy()).is_err());
 }
 
@@ -248,10 +263,10 @@ fn bad_logins_never_reach_gh() {
 #[test]
 fn default_login_is_the_one_that_sees_most_of_an_owner() {
     let access = vec![
-        RepoAccess { owner_repo: "acme/frontend".into(), logins: vec!["acme-dev".into(), "globex-ci".into()] },
-        RepoAccess { owner_repo: "acme/api".into(), logins: vec!["acme-dev".into()] },
-        RepoAccess { owner_repo: "Globex/site".into(), logins: vec!["acme-dev".into(), "globex-ci".into()] },
-        RepoAccess { owner_repo: "initech/tool".into(), logins: vec![] },
+        RepoAccess { owner_repo: "acme/frontend".into(), logins: vec!["acme-dev".into(), "globex-ci".into()], ..Default::default() },
+        RepoAccess { owner_repo: "acme/api".into(), logins: vec!["acme-dev".into()], ..Default::default() },
+        RepoAccess { owner_repo: "Globex/site".into(), logins: vec!["acme-dev".into(), "globex-ci".into()], ..Default::default() },
+        RepoAccess { owner_repo: "initech/tool".into(), logins: vec![], ..Default::default() },
     ];
     let logins = [GhLogin { login: "acme-dev".into(), active: false }, GhLogin { login: "globex-ci".into(), active: true }];
     let d = default_owner_logins(&access, &logins);

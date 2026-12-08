@@ -190,21 +190,47 @@ pub fn origin_url(common_dir: &Path) -> Option<String> {
 }
 
 /// Fold session folders into repos. A folder that is gone or not in a git repo is skipped.
+/// Where a folder's repo lives: the checkout holding it, the shared git dir that keys the repo, and the main
+/// checkout when it still exists.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RepoKey {
+    /// The checkout that holds the folder (a linked worktree or the main checkout).
+    pub root: String,
+    /// The shared git dir, resolved: one value for every checkout and subfolder of a repo.
+    pub key: String,
+    /// The main checkout, when the repo has one and it exists.
+    pub main: Option<String>,
+    pub common: PathBuf,
+}
+
+impl RepoKey {
+    /// The root the inbox shows: the main checkout when it exists, else the folder's own checkout.
+    pub fn inbox_root(&self) -> String {
+        self.main.clone().unwrap_or_else(|| self.root.clone())
+    }
+}
+
+/// The repo of `folder`, keyed by its common git dir. None outside a repo, and for a worktree whose repo was
+/// deleted or archived (its `.git` file still points at the gone repo). No git process runs.
+pub fn repo_key(folder: &str) -> Option<RepoKey> {
+    let root = find_repo_root(folder)?;
+    let common = common_git_dir(&root).filter(|c| c.is_dir())?;
+    let key = resolve_lenient(&common).to_string_lossy().into_owned();
+    let main = (common.file_name().is_some_and(|f| f == ".git"))
+        .then(|| common.parent().map(Path::to_path_buf))
+        .flatten()
+        .filter(|p| p.is_dir())
+        .map(|p| normalize_cwd(&p.to_string_lossy()));
+    Some(RepoKey { root, key, main, common })
+}
+
 fn fold(hits: FolderHits) -> Vec<FoundRepo> {
     let mut repos: HashMap<String, (FoundRepo, f64)> = HashMap::new();
     for (folder, (n, newest)) in hits {
         if folder.is_empty() || !Path::new(&folder).is_dir() {
             continue;
         }
-        let Some(root) = find_repo_root(&folder) else { continue };
-        // A worktree whose repo was deleted or archived still has a `.git` file pointing at the gone repo.
-        let Some(common) = common_git_dir(&root).filter(|c| c.is_dir()) else { continue };
-        let key = resolve_lenient(&common).to_string_lossy().into_owned();
-        let main = (common.file_name().is_some_and(|f| f == ".git"))
-            .then(|| common.parent().map(Path::to_path_buf))
-            .flatten()
-            .filter(|p| p.is_dir())
-            .map(|p| normalize_cwd(&p.to_string_lossy()));
+        let Some(RepoKey { root, key, main, common }) = repo_key(&folder) else { continue };
         let e = repos.entry(key.clone()).or_insert_with(|| {
             (
                 FoundRepo {

@@ -304,7 +304,23 @@ pub fn draft_card_as(
         .and_then(|scwd| sibling_checkout(&find_repo_root(&cwd).unwrap_or_else(|| cwd.clone()), scwd))
         .unwrap_or(cwd);
     let gh = token.map_or_else(GhClient::system, GhToken::client);
-    let pr_info = if gh.gh_available() { gh.fetch_pr_info(Path::new(&cwd), pr) } else { None };
+    let pr_info = if !gh.gh_available() {
+        None
+    } else if let Some(t) = token {
+        // A token run never happens inside the checkout (see `repos::neutral_dir`): name the repo with -R and
+        // find the branch's PR by its head name.
+        let root = find_repo_root(&cwd).unwrap_or_else(|| cwd.clone());
+        remote_owner_repo(&root).and_then(|repo| {
+            let named = pr.filter(|p| !p.is_empty()).map(str::to_string);
+            let pr = named.or_else(|| {
+                let branch = git_line(&["rev-parse", "--abbrev-ref", "HEAD"], &cwd).filter(|b| b != "HEAD")?;
+                pr_for_branch(&repo, &branch, t)
+            })?;
+            gh.fetch_pr_info_in(Path::new(&cwd), Some(&repo), Some(&pr), true)
+        })
+    } else {
+        gh.fetch_pr_info(Path::new(&cwd), pr)
+    };
     if let Some(p) = pr.filter(|p| !p.is_empty())
         && pr_info.is_none()
     {
@@ -316,6 +332,41 @@ pub fn draft_card_as(
     }
     warnings.extend(checkout_warnings(session.as_ref().and_then(|s| s.branch.as_deref()), &git, pr_info.as_ref()));
     Ok(draft_from(&cwd, session.as_ref(), pr_info.as_ref(), git, warnings))
+}
+
+/// The number of the open PR whose head branch is `branch` in `repo`, read as the token's account from
+/// [`neutral_dir`].
+fn pr_for_branch(repo: &str, branch: &str, token: &GhToken) -> Option<String> {
+    if !is_owner_repo(repo) || !is_safe_rev(branch) {
+        return None;
+    }
+    let args = ["pr", "list", "--state", "open", "--head", branch, "--limit", "1", "--json", "number"];
+    let (args, dir) = gh_plan(&args, Path::new("."), Some(repo), true).ok()?;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (code, out) = run_out_env("gh", &args, &dir, &token.env());
+    if code != 0 {
+        return None;
+    }
+    let data: Value = serde_json::from_str(&out).ok()?;
+    data.as_array()?.first()?.get("number")?.as_u64().map(|n| n.to_string())
+}
+
+/// Where a gh command runs and the arguments it gets. Without a token it runs in the repo at `root`, as
+/// before. With a token it runs in [`neutral_dir`], never in the repo, so git config, hooks or helpers in
+/// that repo never see `GH_TOKEN`; `pr` commands then name the repo with `-R owner/repo` (an error when the
+/// repo is unknown). `api` commands carry the repo in their path.
+pub fn gh_plan(args: &[&str], root: &Path, repo: Option<&str>, token: bool) -> ApiResult<(Vec<String>, PathBuf)> {
+    let mut out: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+    if !token {
+        return Ok((out, root.to_path_buf()));
+    }
+    if args.first() == Some(&"pr") {
+        let Some(r) = repo.filter(|r| is_owner_repo(r)) else {
+            return Err(ApiError::new("gh_failed", "the GitHub repo of this folder is unknown (no GitHub origin)"));
+        };
+        out.splice(2.min(out.len())..2.min(out.len()), ["-R".to_string(), r.to_string()]);
+    }
+    Ok((out, neutral_dir()))
 }
 
 /// Read the session for `cwd`. A missing explicit `session_path` is an error; a missing latest session is
@@ -395,6 +446,14 @@ pub fn post_approved_card_as(
         ));
     }
     let cwd = normalize_cwd(cwd);
+    // A token run happens outside the checkout, so `gh repo view` cannot name the repo there: name it here.
+    let derived = (token.is_some() && owner_repo.is_none_or(str::is_empty))
+        .then(|| remote_owner_repo(&find_repo_root(&cwd).unwrap_or_else(|| cwd.clone())))
+        .flatten();
+    if token.is_some() && owner_repo.is_none_or(str::is_empty) && derived.is_none() {
+        return Err(ApiError::new("post_failed", "this repo has no GitHub origin to post to"));
+    }
+    let owner_repo = owner_repo.filter(|r| !r.is_empty()).or(derived.as_deref());
     gh.post_or_update_pr_comment(Path::new(&cwd), owner_repo, pr_number, approved_markdown)
         .map_err(|e| ApiError::new("post_failed", e.0))
 }
@@ -790,12 +849,15 @@ pub fn list_open_prs_as(cwd: &str, viewer: Option<&str>, token: Option<&GhToken>
     }
     let root = repo_root(cwd);
     let env = token.map(GhToken::env);
-    let (code, out) = run_out_env(
-        "gh",
+    let repo = token.and_then(|_| remote_owner_repo(&root.to_string_lossy()));
+    let (args, dir) = gh_plan(
         &["pr", "list", "--state", "open", "--limit", "50", "--json", PR_LIST_FIELDS],
         &root,
-        env.as_ref().map_or(&[][..], |e| &e[..]),
-    );
+        repo.as_deref(),
+        token.is_some(),
+    )?;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (code, out) = run_out_env("gh", &args, &dir, env.as_ref().map_or(&[][..], |e| &e[..]));
     if code != 0 {
         let msg = out.lines().next().unwrap_or("gh pr list failed").trim().to_string();
         return Err(ApiError::new("gh_failed", msg));
@@ -990,6 +1052,10 @@ pub fn compare_commits_as(
     if let Some(local) = compare_local(cwd, base, head) {
         return Ok(local);
     }
+    // The GitHub path takes commit ids only: a branch or tag name would land in the API path as is.
+    if !is_commit_id(base) || !is_commit_id(head) {
+        return Err(ApiError::new("gh_failed", "that is not a commit id"));
+    }
     let Some(repo) = owner_repo.filter(|r| is_owner_repo(r)) else {
         return Err(ApiError::new("gh_failed", "these commits are not on this Mac, and the GitHub repo is unknown"));
     };
@@ -998,7 +1064,9 @@ pub fn compare_commits_as(
     }
     let path = format!("repos/{repo}/compare/{base}...{head}");
     let env = token.map(GhToken::env);
-    let (code, out) = run_out_env("gh", &["api", &path], &repo_root(cwd), env.as_ref().map_or(&[][..], |e| &e[..]));
+    let (args, dir) = gh_plan(&["api", &path], &repo_root(cwd), Some(repo), token.is_some())?;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (code, out) = run_out_env("gh", &args, &dir, env.as_ref().map_or(&[][..], |e| &e[..]));
     if code != 0 {
         return Err(ApiError::new("gh_failed", out.lines().next().unwrap_or("gh api failed").trim().to_string()));
     }
@@ -1050,4 +1118,38 @@ pub fn checkout_warnings(
         ));
     }
     out
+}
+
+#[cfg(test)]
+mod gh_plan_tests {
+    use super::*;
+
+    #[test]
+    fn a_token_run_never_runs_in_the_repo() {
+        let root = Path::new("/work/acme/frontend");
+        let (args, dir) = gh_plan(&["pr", "list", "--state", "open"], root, Some("acme/frontend"), true).unwrap();
+        assert_ne!(dir, root);
+        assert_eq!(dir, neutral_dir());
+        assert_eq!(args, ["pr", "list", "-R", "acme/frontend", "--state", "open"]);
+        let (args, dir) = gh_plan(&["api", "repos/acme/frontend/compare/a...b"], root, Some("acme/frontend"), true).unwrap();
+        assert_eq!(dir, neutral_dir());
+        assert_eq!(args, ["api", "repos/acme/frontend/compare/a...b"]);
+        assert!(gh_plan(&["pr", "list"], root, None, true).is_err(), "no repo name, no token run");
+        assert!(gh_plan(&["pr", "list"], root, Some("--repo=x"), true).is_err());
+    }
+
+    #[test]
+    fn a_run_without_a_token_stays_in_the_repo() {
+        let root = Path::new("/work/acme/frontend");
+        let (args, dir) = gh_plan(&["pr", "list"], root, None, false).unwrap();
+        assert_eq!(dir, root);
+        assert_eq!(args, ["pr", "list"]);
+    }
+
+    #[test]
+    fn github_compare_takes_commit_ids_only() {
+        let dir = std::env::temp_dir();
+        let e = compare_commits(&dir.to_string_lossy(), Some("acme/frontend"), "main", "abcdef1").unwrap_err();
+        assert_eq!(e.message, "that is not a commit id");
+    }
 }
