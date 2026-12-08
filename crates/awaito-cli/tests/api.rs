@@ -175,6 +175,13 @@ fn card_counts_reads_sections() {
     assert_eq!(card_counts("no card here"), CardCounts::default());
 }
 
+#[test]
+fn card_counts_reads_v1_cards() {
+    let v1 = "<!-- awaito:handoff-card v=1 sha=abc posted_at=x -->\n**Ran**\n- Tests: passed (exit 0)\n- Lint: passed\n\n\
+              **Not run**\n- Nothing expected is missing\n\n**Unverified**\n- E2E: masked\n\n**Still open**\n- x\n";
+    assert_eq!(card_counts(v1), CardCounts { ran: 2, not_run: 0, unverified: 1 });
+}
+
 // ---------------------------------------------------------------- PRs
 
 #[test]

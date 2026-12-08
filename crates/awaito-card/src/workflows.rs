@@ -46,7 +46,7 @@ function awaitoMarkStale(body, newSha, commitsSince) {
     return { body: body, changed: false, marker: marker };
   }
   const text = awaitoStaleText(old, nw, commitsSince);
-  const banner = '\n> **' + text + '.** Run `awaito card` again to refresh the proof.\n';
+  const banner = '\n> [!CAUTION]\n> **' + text + '.** Run `awaito card` again to refresh the proof.\n';
   let out = body.replace(/(<!-- awaito:banner:start -->)([\s\S]*?)(<!-- awaito:banner:end -->)/,
     function (m0, a, b, c) { return a + banner + c; });
   out = out.replace(/(<!-- awaito:age:start -->)([\s\S]*?)(<!-- awaito:age:end -->)/,

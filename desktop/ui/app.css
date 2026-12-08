@@ -578,3 +578,23 @@ div.sec-l{min-height:28px}
 /* agent filter: a dropdown chip, wide enough that its menu (same width) fits every option */
 .cyc.fpick{min-width:188px;justify-content:flex-start;gap:8px}
 .cyc.fpick .cv{flex:1;text-align:left}
+/* card v2: GitHub alerts, tables and details, drawn the way a PR comment draws them */
+:root[data-theme="dark"] .pv{--gh-note:#4493f8;--gh-tip:#3fb950;--gh-imp:#ab7df8;--gh-warn-a:#d29922;--gh-caution:#f85149}
+:root[data-theme="light"] .pv{--gh-note:#0969da;--gh-tip:#1a7f37;--gh-imp:#8250df;--gh-warn-a:#9a6700;--gh-caution:#d1242f}
+.ghm blockquote[class^="markdown-alert-"]{padding:8px 16px;color:inherit;border-left-color:var(--ac)}
+.ghm .markdown-alert-note{--ac:var(--gh-note)}
+.ghm .markdown-alert-tip{--ac:var(--gh-tip)}
+.ghm .markdown-alert-important{--ac:var(--gh-imp)}
+.ghm .markdown-alert-warning{--ac:var(--gh-warn-a)}
+.ghm .markdown-alert-caution{--ac:var(--gh-caution)}
+.ghm .markdown-alert-title{font-weight:500;line-height:1;margin-bottom:8px;color:var(--ac)}
+.ghm table{display:block;width:max-content;max-width:100%;overflow:auto;border-spacing:0;border-collapse:collapse;margin:0 0 16px;font-variant-numeric:tabular-nums}
+.ghm th,.ghm td{padding:6px 13px;border:1px solid var(--gh-border);text-align:left}
+.ghm th{font-weight:600}
+.ghm tr{background:var(--gh-bg);border-top:1px solid var(--gh-border)}
+.ghm tbody tr:nth-child(2n){background:var(--gh-bgm)}
+.ghm td code{white-space:nowrap}
+.ghm h4{font-size:1em;font-weight:600;line-height:1.25;margin:24px 0 16px}
+.ghm details{margin:0 0 16px}
+.ghm summary{display:list-item;cursor:pointer}
+.ghm details[open]>summary{margin-bottom:16px}
