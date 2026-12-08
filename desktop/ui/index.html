@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Awaito</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<svg class="sprite" width="0" height="0" aria-hidden="true">
+  <symbol id="i-mark" viewBox="0 0 64 64"><path d="M57.88 39.71A27 27 0 1 1 24.29 6.12A6 6 0 0 1 27.72 17.62A15 15 0 1 0 46.38 36.28A6 6 0 0 1 57.88 39.71Z"/><circle cx="46.85" cy="17.15" r="8.5"/></symbol>
+  <!-- generic agent glyphs: a twelve-ray spark for Claude Code, a prompt in a hexagon for Codex -->
+  <symbol id="i-claude" viewBox="0 0 20 20"><path stroke-width="1.9" d="M10.28 7.72L10.96 2.16M11.38 8.16L13.55 5.29M12.12 9.10L16.72 7.15M12.28 10.28L15.46 10.67M11.84 11.38L16.15 14.63M10.90 12.12L12.38 15.62M9.72 12.28L9.13 17.05M8.62 11.84L6.57 14.55M7.88 10.90L2.82 13.05M7.72 9.72L4.14 9.28M8.16 8.62L4.09 5.55M9.10 7.88L7.81 4.85"/></symbol>
+  <symbol id="i-codex" viewBox="0 0 20 20"><path stroke-width="1.6" d="M10 2.2 16.75 6.1v7.8L10 17.8 3.25 13.9V6.1z"/><path stroke-width="1.6" d="M7 7.7 9.4 10 7 12.3M10.8 12.6h2.6"/></symbol>
+  <symbol id="i-cycle" viewBox="0 0 16 16"><path d="M12.6 6.2A4.8 4.8 0 0 0 3.7 5.3M3.4 9.8a4.8 4.8 0 0 0 8.9.9"/><path d="M3.4 2.8v2.6H6M12.6 13.2v-2.6H10"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 16 16"><path d="M2.5 4.8c0-.6.4-1 1-1h2.8l1.4 1.4h4.8c.6 0 1 .4 1 1v5.5c0 .6-.4 1-1 1h-9c-.6 0-1-.4-1-1z"/></symbol>
+  <symbol id="i-branch" viewBox="0 0 16 16"><circle cx="5" cy="3.8" r="1.4"/><circle cx="5" cy="12.2" r="1.4"/><circle cx="11" cy="5.6" r="1.4"/><path d="M5 5.2v5.6M11 7c0 2.6-2.8 2.4-5.4 4.2"/></symbol>
+  <symbol id="i-commit" viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.3"/><path d="M2 8h3.7M10.3 8H14"/></symbol>
+  <symbol id="i-check" viewBox="0 0 16 16"><path d="M3.6 8.4 6.6 11.3 12.4 4.8"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 16 16"><rect x="5.5" y="5.5" width="8" height="8" rx="1.6"/><path d="M10.5 5.5V3.9c0-.8-.6-1.4-1.4-1.4H3.9c-.8 0-1.4.6-1.4 1.4v5.2c0 .8.6 1.4 1.4 1.4h1.6"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 16 16"><rect x="3.5" y="7" width="9" height="6.5" rx="1.6"/><path d="M5.5 7V5.3a2.5 2.5 0 0 1 5 0V7"/></symbol>
+  <symbol id="i-hook" viewBox="0 0 16 16"><path d="M8 2.5v6.2a2.6 2.6 0 1 1-5.2 0"/><circle cx="8" cy="2.5" r=".2"/><path d="M11 6.5h2.5M11 9.5h2.5"/></symbol>
+  <symbol id="i-flow" viewBox="0 0 16 16"><rect x="2.5" y="2.5" width="4" height="4" rx="1"/><rect x="9.5" y="9.5" width="4" height="4" rx="1"/><path d="M4.5 6.5v2.5c0 .8.6 1.5 1.5 1.5h3.5"/></symbol>
+  <symbol id="i-term" viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1.6"/><path d="M5 6.8 6.8 8.2 5 9.6M8.4 10h2.6"/></symbol>
+  <symbol id="i-paste" viewBox="0 0 16 16"><rect x="3.5" y="3.5" width="9" height="10" rx="1.6"/><path d="M6 3.5V2.6h4v.9M6 7.5h4M6 10h2.5"/></symbol>
+  <symbol id="i-back" viewBox="0 0 16 16"><path d="M9.8 3.8 5.6 8l4.2 4.2"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 16 16"><path d="M1.8 8S4 3.8 8 3.8 14.2 8 14.2 8 12 12.2 8 12.2 1.8 8 1.8 8z"/><circle cx="8" cy="8" r="1.8"/></symbol>
+  <symbol id="i-pr" viewBox="0 0 16 16"><circle cx="4.5" cy="3.8" r="1.4"/><circle cx="4.5" cy="12.2" r="1.4"/><circle cx="11.5" cy="12.2" r="1.4"/><path d="M4.5 5.2v5.6M11.5 10.8V6.5c0-.9-.7-1.6-1.6-1.6H7.6M9 3.4 7.5 4.9 9 6.4"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 16 16"><path d="M8 2.4 12.6 4v3.6c0 2.9-1.9 5-4.6 6-2.7-1-4.6-3.1-4.6-6V4z"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 16 16"><path d="M7.1 2.6a1 1 0 0 1 1.8 0l5.4 10a1 1 0 0 1-.9 1.5H2.6a1 1 0 0 1-.9-1.5z"/><path d="M8 6.2v3.3M8 11.6v.01"/></symbol>
+  <symbol id="i-prdraft" viewBox="0 0 16 16"><circle cx="4.5" cy="3.8" r="1.4"/><circle cx="4.5" cy="12.2" r="1.4"/><circle cx="11.5" cy="12.2" r="1.4"/><path d="M4.5 5.2v5.6"/><path stroke-width="1.9" d="M11.5 4.3v.01M11.5 7.7v.01"/></symbol>
+  <symbol id="i-kebab" viewBox="0 0 16 16"><path stroke-width="2.1" d="M3.4 8v.01M8 8v.01M12.6 8v.01"/></symbol>
+  <symbol id="i-chev" viewBox="0 0 16 16"><path d="M4.6 6.4 8 9.8l3.4-3.4"/></symbol>
+  <symbol id="k-ret" viewBox="0 0 12 12"><path d="M9.5 2.5v3.6c0 .6-.4 1-1 1H2.8M4.8 5 2.6 7.1l2.2 2.1"/></symbol>
+  <symbol id="k-cmd" viewBox="0 0 12 12"><path d="M4.4 4.4h3.2v3.2H4.4zM4.4 4.4V3.2a1.2 1.2 0 1 0-1.2 1.2h1.2M7.6 4.4V3.2a1.2 1.2 0 1 1 1.2 1.2H7.6M4.4 7.6v1.2a1.2 1.2 0 1 1-1.2-1.2h1.2M7.6 7.6v1.2a1.2 1.2 0 1 0 1.2-1.2H7.6"/></symbol>
+</svg>
+
+<div class="win" id="win">
+  <div class="tbar" data-tauri-drag-region>
+    <div class="lead" data-tauri-drag-region></div>
+    <div class="brand" data-tauri-drag-region><svg class="fillmark" viewBox="0 0 64 64" aria-hidden="true"><use href="#i-mark"/></svg>awaito</div>
+    <div class="where" id="where" data-tauri-drag-region></div>
+  </div>
+  <div class="wbody" id="wbody">
+    <section class="panel" id="panel" aria-live="polite"><div class="pin" id="pin"></div></section>
+  </div>
+  <div class="dock" role="toolbar" aria-label="Next action"><div class="dtrack" id="dock"></div></div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>
