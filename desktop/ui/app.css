@@ -593,8 +593,11 @@ div.sec-l{min-height:28px}
 .ghm th{font-weight:600}
 .ghm tr{background:var(--gh-bg);border-top:1px solid var(--gh-border)}
 .ghm tbody tr:nth-child(2n){background:var(--gh-bgm)}
-.ghm td code{white-space:nowrap}
 .ghm h4{font-size:1em;font-weight:600;line-height:1.25;margin:24px 0 16px}
 .ghm details{margin:0 0 16px}
 .ghm summary{display:list-item;cursor:pointer}
 .ghm details[open]>summary{margin-bottom:16px}
+/* the preview column never grows past its half of the split: wide card tables scroll inside the comment */
+.pv,.ghc{min-width:0}
+.ghm .markdown-alert-title .gi{margin-right:8px}
+.ghm td code{overflow-wrap:anywhere}

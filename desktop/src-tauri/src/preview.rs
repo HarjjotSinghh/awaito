@@ -25,14 +25,14 @@ fn allowed_tag(raw: &str) -> bool {
     )
 }
 
-/// GitHub's title line for an alert box.
-fn alert_title(kind: BlockQuoteKind) -> &'static str {
+/// GitHub's title line for an alert box: the app's own icon (from the page's sprite) and the word.
+fn alert_title(kind: BlockQuoteKind) -> (&'static str, &'static str) {
     match kind {
-        BlockQuoteKind::Note => "Note",
-        BlockQuoteKind::Tip => "Tip",
-        BlockQuoteKind::Important => "Important",
-        BlockQuoteKind::Warning => "Warning",
-        BlockQuoteKind::Caution => "Caution",
+        BlockQuoteKind::Note => ("i-eye", "Note"),
+        BlockQuoteKind::Tip => ("i-check", "Tip"),
+        BlockQuoteKind::Important => ("i-alert", "Important"),
+        BlockQuoteKind::Warning => ("i-alert", "Warning"),
+        BlockQuoteKind::Caution => ("i-alert", "Caution"),
     }
 }
 
@@ -98,8 +98,12 @@ pub fn render_markdown(md: &str) -> String {
             }
             Event::Start(Tag::BlockQuote(Some(kind))) => {
                 events.push(Event::Start(Tag::BlockQuote(Some(kind))));
+                let (icon, title) = alert_title(kind);
                 events.push(Event::InlineHtml(
-                    format!("<p class=\"markdown-alert-title\">{}</p>", alert_title(kind)).into(),
+                    format!(
+                        "<p class=\"markdown-alert-title\"><svg class=\"gi\" aria-hidden=\"true\"><use href=\"#{icon}\"></use></svg>{title}</p>"
+                    )
+                    .into(),
                 ));
             }
             // No images in the app: show the alt text instead.
@@ -169,7 +173,7 @@ mod tests {
         let h = render_markdown(&awaito_card::render_card(&data, None));
         assert!(h.contains("<h3>Awaito handoff card</h3>"), "{h}");
         assert!(h.contains("<blockquote class=\"markdown-alert-warning\">"), "{h}");
-        assert!(h.contains("<p class=\"markdown-alert-title\">Warning</p>"), "{h}");
+        assert!(h.contains("<use href=\"#i-alert\"></use></svg>Warning</p>"), "{h}");
         assert!(h.contains("<table>"), "{h}");
         assert!(h.contains("<details>"), "{h}");
         assert!(h.contains("<summary><b>Agent says (not proof)</b>: 0 claims</summary>"), "{h}");
