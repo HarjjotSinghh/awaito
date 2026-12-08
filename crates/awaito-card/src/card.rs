@@ -1,5 +1,9 @@
 //! Markdown handoff card, fields in the posting order of the product doc (05-PRODUCT-NOW.md).
 //!
+//! Card v2 uses only what GitHub draws natively in a comment: an alert box for the status, tables for the
+//! people fields and the checks, and a collapsed `<details>` for the agent's own claims. No images: the
+//! card stays text that reviewers, search, screen readers and other agents can read.
+//!
 //! The whole card goes through the redactor last, so a secret can never reach the post, and mentions in
 //! agent-written text are defused so a quoted claim never pings anyone. The card never carries command
 //! output, diffs or transcripts: the input types have no field for them.
@@ -10,6 +14,8 @@ use crate::util::{fmt_time, now_iso, one_line};
 
 /// Text cut for bullets and quoted claims.
 const BULLET_WIDTH: usize = 160;
+/// Text cut inside a table cell.
+const CELL_WIDTH: usize = 120;
 
 /// Footer line under every card.
 pub const FOOTER: &str = "<sub>Drafted by Awaito from the local session, git and CI. Approved by the author \
@@ -55,62 +61,76 @@ fn code(text: &str) -> String {
     format!("`{}`", text.replace('`', "'"))
 }
 
+/// One table cell: a single line with `|` escaped, so a value never breaks the table.
+fn cell(text: &str) -> String {
+    one_line(text, CELL_WIDTH).replace('|', "\\|")
+}
+
+fn row(cells: &[String]) -> String {
+    format!("| {} |", cells.join(" | "))
+}
+
 fn exit_text(status: &str, exit_code: Option<i64>) -> String {
     match status {
-        "passed" => "passed (exit 0)".to_string(),
+        "passed" => "passed, exit 0".to_string(),
         "failed" => match exit_code {
-            Some(c) => format!("failed (exit {c})"),
+            Some(c) => format!("failed, exit {c}"),
             None => "failed".to_string(),
         },
         _ => "result unknown".to_string(),
     }
 }
 
-fn ran_line(e: &RanCheck) -> String {
-    if e.origin == "ci" {
-        let cmd = if e.command.is_empty() { "CI check" } else { e.command.as_str() };
-        return format!("- {}: {}, not run locally ({})", e.label, e.ci_status, cmd);
+/// Status mark for a check row. Each mark also has the result in words next to it.
+fn mark(status: &str) -> &'static str {
+    match status {
+        "passed" | "ci-pass" => "✅",
+        "failed" | "ci-fail" => "❌",
+        _ => "❔",
     }
-    let runs = if e.run_count > 1 { format!(", {} runs", e.run_count) } else { String::new() };
-    let ci = if e.ci_status.is_empty() { String::new() } else { format!(" {}.", e.ci_status) };
-    format!(
-        "- {}: {}, {} at {}{}.{}",
-        e.label,
-        exit_text(&e.status, e.exit_code),
-        code(&e.command),
-        fmt_time(&e.timestamp),
-        runs,
-        ci
-    )
 }
 
-fn unverified_line(e: &UnverifiedCheck) -> String {
-    if e.origin == "git" {
-        return format!("- {}", e.reason);
-    }
+fn ran_row(e: &RanCheck) -> String {
     if e.origin == "ci" {
-        return format!("- {}: {}, but {}", e.label, e.ci_status, e.reason);
+        let cmd = if e.command.is_empty() { "CI check".to_string() } else { code(&e.command) };
+        return row(&[mark(&e.status).into(), cell(&e.label), cell(&e.ci_status), cell(&cmd), "not run locally".into()]);
     }
-    let mut base = format!("- {}: {}", e.label, code(&e.command));
-    if e.status == "passed" || e.status == "failed" {
-        base.push(' ');
-        base.push_str(&exit_text(&e.status, e.exit_code));
+    let mut when = fmt_time(&e.timestamp);
+    if e.run_count > 1 {
+        when.push_str(&format!(", {} runs", e.run_count));
     }
-    format!("{base}; {}", e.reason)
+    if !e.ci_status.is_empty() {
+        when.push_str(&format!(". {}", e.ci_status));
+    }
+    row(&[mark(&e.status).into(), cell(&e.label), exit_text(&e.status, e.exit_code), cell(&code(&e.command)), cell(&when)])
 }
 
-fn not_run_line(e: &ExpectedCheck) -> String {
-    let mut bits = Vec::new();
-    if !e.command.is_empty() && e.kind != "preview" {
-        bits.push(code(&e.command));
-    }
+fn not_run_row(e: &ExpectedCheck) -> String {
+    let cmd = if !e.command.is_empty() && e.kind != "preview" { code(&e.command) } else { String::new() };
+    let mut why = Vec::new();
     if !e.reason.is_empty() {
-        bits.push(e.reason.clone());
+        why.push(e.reason.clone());
     }
     if !e.source.is_empty() && e.kind != "preview" {
-        bits.push(format!("expected from {}", e.source));
+        why.push(format!("expected from {}", e.source));
     }
-    if bits.is_empty() { format!("- {}", e.label) } else { format!("- {} ({})", e.label, bits.join("; ")) }
+    row(&["⚪".into(), cell(&e.label), "not run".into(), cell(&cmd), cell(&why.join("; "))])
+}
+
+fn unverified_row(e: &UnverifiedCheck) -> String {
+    let warn = "⚠️".to_string();
+    if e.origin == "git" {
+        return row(&[warn, "Working tree".into(), "unverified".into(), String::new(), cell(&e.reason)]);
+    }
+    if e.origin == "ci" {
+        return row(&[warn, cell(&e.label), "unverified".into(), cell(&e.ci_status), cell(&e.reason)]);
+    }
+    let result = if e.status == "passed" || e.status == "failed" {
+        format!("unverified, {}", exit_text(&e.status, e.exit_code))
+    } else {
+        "unverified".to_string()
+    };
+    row(&[warn, cell(&e.label), result, cell(&code(&e.command)), cell(&e.reason)])
 }
 
 fn bullets(items: &[String], empty: &str) -> Vec<String> {
@@ -124,7 +144,45 @@ fn or_q(s: &str) -> &str {
     if s.is_empty() { "?" } else { s }
 }
 
-/// The line between the banner markers on a fresh card.
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// GitHub alert type for the banner: CAUTION (red) when a check failed, WARNING (amber) when proof is
+/// missing or out of date, TIP (green) when every expected check ran and passed.
+pub fn alert_kind(data: &HandoffCardData) -> &'static str {
+    if data.ran.iter().any(|e| e.status == "failed" || e.status == "ci-fail") {
+        "CAUTION"
+    } else if data.ran.is_empty() || !data.not_run.is_empty() || !data.unverified.is_empty() {
+        "WARNING"
+    } else {
+        "TIP"
+    }
+}
+
+/// `1 of 2 checks passed, 1 failed, 1 not run.` for the banner's second line.
+pub fn check_summary(data: &HandoffCardData) -> String {
+    let passed = data.ran.iter().filter(|e| e.status == "passed" || e.status == "ci-pass").count();
+    let failed = data.ran.iter().filter(|e| e.status == "failed" || e.status == "ci-fail").count();
+    let mut s = if data.ran.is_empty() {
+        "No checks ran after the last code change".to_string()
+    } else {
+        format!("{passed} of {} passed", plural(data.ran.len(), "check", "checks"))
+    };
+    if failed > 0 {
+        s.push_str(&format!(", {failed} failed"));
+    }
+    if !data.not_run.is_empty() {
+        s.push_str(&format!(", {} not run", data.not_run.len()));
+    }
+    if !data.unverified.is_empty() {
+        s.push_str(&format!(", {} unverified", data.unverified.len()));
+    }
+    s.push('.');
+    s
+}
+
+/// The line between the banner markers on a fresh card (the alert's first line).
 pub fn banner_text(data: &HandoffCardData) -> String {
     let src = if data.agent_name.is_empty() {
         "with no local agent session found".to_string()
@@ -159,10 +217,10 @@ pub fn render_card_at(
     };
     let mut l: Vec<String> = Vec::new();
     l.push(format!("<!-- awaito:handoff-card v=1 sha={sha} posted_at={posted} -->"));
-    l.push("### Awaito handoff card".into());
-    l.push(String::new());
     l.push("<!-- awaito:banner:start -->".into());
+    l.push(format!("> [!{}]", alert_kind(data)));
     l.push(banner_text(data));
+    l.push(format!("> {}", check_summary(data)));
     l.push("<!-- awaito:banner:end -->".into());
     l.push(String::new());
 
@@ -171,10 +229,9 @@ pub fn render_card_at(
     } else {
         format!("{} ({})", data.state, data.state_detail)
     };
-    l.push(format!("**State:** {state}"));
-    l.push(String::new());
-    l.push("**What changed**".into());
-    l.extend(bullets(&data.what_changed, "No changes found in git"));
+    l.push("| State | Waiting on | Expected result date | Next |".into());
+    l.push("| --- | --- | --- | --- |".into());
+    l.push(row(&[cell(&state), cell(&data.waiting_on), cell(&data.expected_result_date), cell(&data.next_person)]));
     l.push(String::new());
 
     let short = or_q(&data.short_sha);
@@ -185,9 +242,6 @@ pub fn render_card_at(
     if !data.branch.is_empty() {
         pr_line.push_str(&format!(" on `{}`", data.branch));
     }
-    l.push(format!("**PR and commit:** {pr_line}"));
-    l.push(String::new());
-
     let links = |kind: &str| {
         let v: Vec<String> = data
             .deploys
@@ -198,31 +252,34 @@ pub fn render_card_at(
             .collect();
         if v.is_empty() { "none found".to_string() } else { v.join(", ") }
     };
+    l.push(format!("**PR and commit:** {pr_line}"));
     l.push(format!("**Where to look:** Preview: {}. Live: {}.", links("preview"), links("live")));
+    l.push(format!("**Evidence age:** <!-- awaito:age:start -->{}<!-- awaito:age:end -->", data.evidence_age));
     l.push(String::new());
 
-    l.push("**Ran**".into());
-    if data.ran.is_empty() {
-        l.push("- No checks with a known result after the last code change".into());
+    l.push("#### What changed".into());
+    l.extend(bullets(&data.what_changed, "No changes found in git"));
+    l.push(String::new());
+
+    l.push("#### Checks".into());
+    if data.ran.is_empty() && data.not_run.is_empty() && data.unverified.is_empty() {
+        l.push("No checks with a known result after the last code change, and none expected.".into());
     } else {
-        l.extend(data.ran.iter().map(ran_line));
+        l.push("| | Check | Result | Command | When or why |".into());
+        l.push("| --- | --- | --- | --- | --- |".into());
+        l.extend(data.ran.iter().map(ran_row));
+        l.extend(data.not_run.iter().map(not_run_row));
+        l.extend(data.unverified.iter().map(unverified_row));
     }
     l.push(String::new());
-    l.push("**Not run**".into());
-    if data.not_run.is_empty() {
-        l.push("- Nothing expected is missing".into());
-    } else {
-        l.extend(data.not_run.iter().map(not_run_line));
-    }
+
+    l.push("#### Still open".into());
+    l.extend(bullets(&data.still_open, "Nothing open in the agent's todo list"));
     l.push(String::new());
-    l.push("**Unverified**".into());
-    if data.unverified.is_empty() {
-        l.push("- None".into());
-    } else {
-        l.extend(data.unverified.iter().map(unverified_line));
-    }
+
+    l.push("<details>".into());
+    l.push(format!("<summary><b>Agent says (not proof)</b>: {}</summary>", plural(data.agent_says.len(), "claim", "claims")));
     l.push(String::new());
-    l.push("**Agent says (not proof)**".into());
     if data.agent_says.is_empty() {
         l.push("- Nothing".into());
     } else {
@@ -233,17 +290,14 @@ pub fn render_card_at(
         );
     }
     l.push(String::new());
-    l.push("**Still open**".into());
-    l.extend(bullets(&data.still_open, "Nothing open in the agent's todo list"));
+    l.push("</details>".into());
     l.push(String::new());
-    l.push(format!("**Waiting on:** {}", data.waiting_on));
-    l.push(String::new());
-    l.push(format!("**Expected result date:** {}", data.expected_result_date));
-    l.push(String::new());
-    l.push(format!("**Next:** {}", data.next_person));
-    l.push(String::new());
-    l.push(format!("**Evidence age:** <!-- awaito:age:start -->{}<!-- awaito:age:end -->", data.evidence_age));
-    l.push(String::new());
+    l.push(format!(
+        "<!-- awaito:counts ran={} not_run={} unverified={} -->",
+        data.ran.len(),
+        data.not_run.len(),
+        data.unverified.len()
+    ));
     l.push(FOOTER.into());
 
     let text = no_dashes(&l.join("\n"));
@@ -254,6 +308,7 @@ pub fn render_card_at(
     out.push('\n');
     out
 }
+
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -266,10 +321,17 @@ pub(crate) mod tests {
 
     pub const HEAD: &str = "a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6a7b8c9d0";
     const POSTED: &str = "2026-12-04T15:00:00Z";
-    const FIELDS: [&str; 13] = [
-        "**State:**", "**What changed**", "**PR and commit:**", "**Where to look:**", "**Ran**", "**Not run**",
-        "**Unverified**", "**Agent says (not proof)**", "**Still open**", "**Waiting on:**",
-        "**Expected result date:**", "**Next:**", "**Evidence age:**",
+    const FIELDS: [&str; 10] = [
+        "> [!WARNING]",
+        "| State | Waiting on | Expected result date | Next |",
+        "**PR and commit:**",
+        "**Where to look:**",
+        "**Evidence age:**",
+        "#### What changed",
+        "#### Checks",
+        "#### Still open",
+        "<summary><b>Agent says (not proof)</b>",
+        "<!-- awaito:counts ",
     ];
 
     fn s(v: &str) -> String {
@@ -349,7 +411,8 @@ pub(crate) mod tests {
             parse_card_marker(&c),
             Some(CardMarker { version: s("1"), sha: s(HEAD), posted_at: s(POSTED) })
         );
-        assert_eq!(lines[1], "### Awaito handoff card");
+        assert_eq!(lines[1], "<!-- awaito:banner:start -->", "no heading: the footer names Awaito");
+        assert!(!c.contains("### Awaito handoff card"));
         assert!(c.ends_with("</sub>\n"));
     }
 
@@ -360,14 +423,18 @@ pub(crate) mod tests {
         let mut sorted = idx.clone();
         sorted.sort();
         assert_eq!(idx, sorted);
-        assert!(c.find("<!-- awaito:banner:end -->").unwrap() < c.find("**State:**").unwrap());
+        assert!(c.find("<!-- awaito:banner:end -->").unwrap() < c.find("| State |").unwrap());
     }
 
     #[test]
     fn banner_and_age_markers() {
         let c = card();
-        assert!(c.contains("<!-- awaito:banner:start -->\n> **Proof is for commit `a1b2c3d`**, drafted 4 Dec 15:00 UTC"));
-        assert!(c.contains("from a local Claude Code session.\n<!-- awaito:banner:end -->"));
+        assert!(c.contains(
+            "<!-- awaito:banner:start -->\n> [!WARNING]\n> **Proof is for commit `a1b2c3d`**, drafted 4 Dec 15:00 UTC"
+        ));
+        assert!(c.contains(
+            "from a local Claude Code session.\n> 1 of 1 check passed, 1 not run, 1 unverified.\n<!-- awaito:banner:end -->"
+        ));
         assert!(c.contains(
             "<!-- awaito:age:start -->Unverified: code changed after the last check run<!-- awaito:age:end -->"
         ));
@@ -376,15 +443,16 @@ pub(crate) mod tests {
     #[test]
     fn buckets_render() {
         let c = card();
-        assert!(c.contains("- Tests (npm test): passed (exit 0), `npm test` at 4 Dec 14:20 UTC."));
-        assert!(c.contains("- Lint (npm run lint): `npm run lint` passed (exit 0); ran 14:02, code changed 14:10"));
-        assert!(c.contains("- Build (npm run build) (`npm run build`; expected from package.json)"));
-        assert!(c.contains("- \"All tests pass\""));
-        assert!(c.contains("- Error copy for 429"));
-        assert!(c.contains("**Expected result date:** Not set"));
-        assert!(c.contains("**Waiting on:** @reviewer for review"));
+        assert!(c.contains("| ✅ | Tests (npm test) | passed, exit 0 | `npm test` | 4 Dec 14:20 UTC |"));
+        assert!(c.contains(
+            "| ⚠️ | Lint (npm run lint) | unverified, passed, exit 0 | `npm run lint` | ran 14:02, code changed 14:10 |"
+        ));
+        assert!(c.contains("| ⚪ | Build (npm run build) | not run | `npm run build` | expected from package.json |"));
+        assert!(c.contains("<summary><b>Agent says (not proof)</b>: 1 claim</summary>\n\n- \"All tests pass\"\n\n</details>"));
+        assert!(c.contains("#### Still open\n- Error copy for 429"));
+        assert!(c.contains("| In review, on preview | @reviewer for review | Not set | @reviewer reviews the PR |"));
+        assert!(c.contains("<!-- awaito:counts ran=1 not_run=1 unverified=1 -->"));
         assert!(c.contains("**Where to look:** Preview: [Vercel](https://app-git-x.vercel.app). Live: none found."));
-        assert!(c.contains("**State:** In review, on preview"));
         assert!(c.contains("**PR and commit:** PR [#142](https://github.com/acme/app/pull/142) at `a1b2c3d` on `feat/x`"));
         assert!(!c.contains("src/a.ts"), "file list is never posted");
     }
@@ -435,12 +503,14 @@ pub(crate) mod tests {
             reason: s("no preview URL found"),
         });
         let c = render_card(&d, None);
-        assert!(c.contains("- Typecheck: CI: pass, not run locally (CI check)"));
-        assert!(c.contains("- Tests: failed (exit 2), `npm test` at 4 Dec 14:30 UTC, 3 runs. CI: fail."));
-        assert!(c.contains("\n- 2 files changed after the last run\n"));
-        assert!(c.contains("- Build: CI: pass, but the tree has uncommitted changes"));
-        assert!(c.contains("- E2E: `npx playwright test | tee log`; exit code masked by a pipe"));
-        assert!(c.contains("- Preview deploy (no preview URL found)"));
+        assert!(c.contains("> [!CAUTION]\n"));
+        assert!(c.contains("> 2 of 3 checks passed, 1 failed, 2 not run, 3 unverified.\n"));
+        assert!(c.contains("| ✅ | Typecheck | CI: pass | CI check | not run locally |"));
+        assert!(c.contains("| ❌ | Tests | failed, exit 2 | `npm test` | 4 Dec 14:30 UTC, 3 runs. CI: fail |"));
+        assert!(c.contains("| ⚠️ | Working tree | unverified |  | 2 files changed after the last run |"));
+        assert!(c.contains("| ⚠️ | Build | unverified | CI: pass | the tree has uncommitted changes |"));
+        assert!(c.contains("| ⚠️ | E2E | unverified | `npx playwright test \\| tee log` | exit code masked by a pipe |"));
+        assert!(c.contains("| ⚪ | Preview deploy | not run |  | no preview URL found |"));
     }
 
     #[test]
@@ -455,10 +525,11 @@ pub(crate) mod tests {
         let c = render_card(&d, None);
         assert!(c.contains("**PR and commit:** No PR yet. Commit `a1b2c3d` on `feat/x`"));
         assert!(c.contains("with no local agent session found"));
-        assert!(c.contains("- No checks with a known result after the last code change"));
-        assert!(c.contains("- Nothing expected is missing"));
-        assert!(c.contains("**Unverified**\n- None"));
-        assert!(c.contains("**Agent says (not proof)**\n- Nothing"));
+        assert!(c.contains("> [!WARNING]\n"));
+        assert!(c.contains("> No checks ran after the last code change.\n"));
+        assert!(c.contains("#### Checks\nNo checks with a known result after the last code change, and none expected."));
+        assert!(c.contains("<summary><b>Agent says (not proof)</b>: 0 claims</summary>\n\n- Nothing"));
+        assert!(c.contains("<!-- awaito:counts ran=0 not_run=0 unverified=0 -->"));
         assert!(c.contains("- Nothing open in the agent's todo list"));
         assert!(c.contains("- No changes found in git"));
         assert!(c.contains("Preview: none found. Live: none found."));
@@ -501,7 +572,7 @@ pub(crate) mod tests {
         let c = render_card(&sample(&["Pinged @alice about it"], &["Ask @bob for review"], true), None);
         assert!(c.contains("@<!-- -->alice"));
         assert!(c.contains("@<!-- -->bob"));
-        assert!(c.contains("**Waiting on:** @reviewer"));
+        assert!(c.contains("| @reviewer for review |"), "a waiting-on mention is meant to ping");
     }
 
     #[test]

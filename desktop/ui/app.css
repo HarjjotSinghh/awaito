@@ -194,7 +194,7 @@ h1{font-size:var(--fs-h1);line-height:1.22;letter-spacing:-.02em}
 /* "more below" cue that does not rely on the OS scrollbar (overlay scrollbars hide on macOS).
    It rides the title line, top right, where the comment has no text, so at rest it never covers the evidence */
 .pv-more{position:absolute;right:20px;top:46px;display:flex;align-items:center;gap:6px;height:24px;padding:0 10px;border:1px solid var(--line-2);border-radius:999px;background:var(--panel);color:var(--fg-2);font-size:12.5px;pointer-events:none;transition:opacity .15s}
-.pv:has(.pv-b.end) .pv-more{opacity:0}
+.pv:has(.pv-b.end) .pv-more,.pv:has(.pv-b.moved) .pv-more{opacity:0}
 .pv-h{flex:none;display:flex;align-items:center;gap:8px;font-size:var(--fs-xs);color:var(--fg-2)}
 .pv-h .ttl{flex:1;min-width:0;display:flex;align-items:center;gap:8px;white-space:nowrap}
 .pv-h .seg button{height:20px;padding:0 9px;font-size:12.5px}
@@ -579,3 +579,26 @@ div.sec-l{min-height:28px}
 /* agent filter: a dropdown chip, wide enough that its menu (same width) fits every option */
 .cyc.fpick{min-width:188px;justify-content:flex-start;gap:8px}
 .cyc.fpick .cv{flex:1;text-align:left}
+/* card v2: GitHub alerts, tables and details, drawn the way a PR comment draws them */
+:root[data-theme="dark"] .pv{--gh-note:#4493f8;--gh-tip:#3fb950;--gh-imp:#ab7df8;--gh-warn-a:#d29922;--gh-caution:#f85149}
+:root[data-theme="light"] .pv{--gh-note:#0969da;--gh-tip:#1a7f37;--gh-imp:#8250df;--gh-warn-a:#9a6700;--gh-caution:#d1242f}
+.ghm blockquote[class^="markdown-alert-"]{padding:8px 16px;color:inherit;border-left-color:var(--ac)}
+.ghm .markdown-alert-note{--ac:var(--gh-note)}
+.ghm .markdown-alert-tip{--ac:var(--gh-tip)}
+.ghm .markdown-alert-important{--ac:var(--gh-imp)}
+.ghm .markdown-alert-warning{--ac:var(--gh-warn-a)}
+.ghm .markdown-alert-caution{--ac:var(--gh-caution)}
+.ghm .markdown-alert-title{font-weight:500;line-height:1;margin-bottom:8px;color:var(--ac)}
+.ghm table{display:block;width:max-content;max-width:100%;overflow:auto;border-spacing:0;border-collapse:collapse;margin:0 0 16px;font-variant-numeric:tabular-nums}
+.ghm th,.ghm td{padding:6px 13px;border:1px solid var(--gh-border);text-align:left}
+.ghm th{font-weight:600}
+.ghm tr{background:var(--gh-bg);border-top:1px solid var(--gh-border)}
+.ghm tbody tr:nth-child(2n){background:var(--gh-bgm)}
+.ghm h4{font-size:1em;font-weight:600;line-height:1.25;margin:24px 0 16px}
+.ghm details{margin:0 0 16px}
+.ghm summary{display:list-item;cursor:pointer}
+.ghm details[open]>summary{margin-bottom:16px}
+/* the preview column never grows past its half of the split: wide card tables scroll inside the comment */
+.pv,.ghc{min-width:0}
+.ghm .markdown-alert-title .gi{margin-right:8px}
+.ghm td code{overflow-wrap:anywhere}

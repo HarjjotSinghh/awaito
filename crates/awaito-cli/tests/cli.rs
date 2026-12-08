@@ -259,7 +259,7 @@ fn card_dry_run_from_session() {
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
     assert!(out.contains("<!-- awaito:handoff-card v=1 sha="), "{out}");
-    assert!(out.contains("Awaito handoff card"), "{out}");
+    assert!(out.contains("Drafted by Awaito"), "{out}");
     assert!(out.contains("npm test"), "{out}");
     assert!(out.contains("feat/x"), "{out}");
     assert!(!out.contains('\u{2014}') && !out.contains('\u{2013}'), "card has an em or en dash");

@@ -768,6 +768,16 @@ pub struct CardCounts {
 
 /// Count the check lines in a rendered card. The placeholder lines for an empty section count as zero.
 pub fn card_counts(body: &str) -> CardCounts {
+    // Card v2 states its counts in a marker; v1 cards only have the bullet sections parsed below.
+    if let Some(m) = body.lines().find_map(|l| l.trim().strip_prefix("<!-- awaito:counts ")) {
+        let n = |k: &str| {
+            m.split_whitespace()
+                .find_map(|kv| kv.strip_prefix(k).and_then(|v| v.strip_prefix('=')))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0)
+        };
+        return CardCounts { ran: n("ran"), not_run: n("not_run"), unverified: n("unverified") };
+    }
     const EMPTY: [&str; 3] =
         ["- No checks with a known result after the last code change", "- Nothing expected is missing", "- None"];
     let mut counts = CardCounts::default();

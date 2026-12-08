@@ -65,7 +65,7 @@ pub fn stale_banner(text: &str, checked_at: Option<&str>) -> String {
         Some(c) if !c.is_empty() => format!(" Checked {c}."),
         _ => String::new(),
     };
-    format!("\n> **{text}.** Run `awaito card` again to refresh the proof.{when}\n")
+    format!("\n> [!CAUTION]\n> **{text}.** Run `awaito card` again to refresh the proof.{when}\n")
 }
 
 /// Rewrite the banner and evidence age for a new head commit. Returns `(body, changed)`.
@@ -147,7 +147,7 @@ pub(crate) mod tests {
         let (out, changed) = mark_card_stale(CARD, NEW, Some(2), None);
         assert!(changed);
         assert!(out.contains(
-            "<!-- awaito:banner:start -->\n> **Stale: 2 new commits since posted (proof was for `a1b2c3d`, \
+            "<!-- awaito:banner:start -->\n> [!CAUTION]\n> **Stale: 2 new commits since posted (proof was for `a1b2c3d`, \
              HEAD is now `f0e1d2c`).** Run `awaito card` again to refresh the proof.\n<!-- awaito:banner:end -->"
         ));
         assert!(out.contains("<!-- awaito:age:start -->Stale: 2 new commits"));
