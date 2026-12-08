@@ -20,5 +20,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Pin and mute repos in the desktop app; both are saved between runs.
 - Setup state per repo, and "Set up all repos in an owner" that lists every file before it writes them.
 - GitHub login per owner, picked from `gh auth status` by which login can see the repo. Posting uses that login's token for one command only.
+- Desktop agent folders: sessions are also read from the `CLAUDE_CONFIG_DIR` and `CODEX_HOME` your login shell sets (read once per launch, so an app opened from Finder finds them) and from folders added in Agent folders. The empty inbox lists the folders it searched.
+- Session search and discovery take an explicit list of agent folders (`AgentFolders`, `FindOptions::in_folders`, `DiscoverOptions::in_folders`).
 
 [Unreleased]: https://github.com/HarjjotSinghh/awaito/commits/main

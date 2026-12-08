@@ -65,6 +65,8 @@ const S = {
   cur: null, curLogin: null, phase: 'loading', viewMode: 'preview', card: null, rv: null, warnings: [], waitOpts: [], dateOpts: [],
   postErr: '', posted: null, updated: false, refreshed: false, cardErr: '',
   st: null,
+  /* agent folders: rows from the app, the agent being added, the last error, and a change not yet scanned */
+  folders: [], fAdding: '', fErr: '', fDirty: false,
 };
 let seq = 0; /* latest-wins token for screen loads */
 
@@ -288,7 +290,7 @@ function menuHtml() {
     h += `<div class="mgrp">${head}${g.repos.map(menuRepo).join('')}</div>`;
   }
   if (S.inbox.muted.length) h += `<div class="mgrp"><p class="mlab">Muted · ${plural(S.inbox.muted.length, 'repo', 'repos')}</p>${S.inbox.muted.map(menuRepo).join('')}</div>`;
-  h += `<div class="mgrp"><div class="mrow"><button class="mi" role="menuitem" data-act="add" ${S.adding ? 'disabled' : ''}>${ic('plus', 'sm')}<span class="t1">${S.adding ? 'Choosing a folder' : 'Add repo'}</span></button></div></div>`;
+  h += `<div class="mgrp"><div class="mrow"><button class="mi" role="menuitem" data-act="add" ${S.adding ? 'disabled' : ''}>${ic('plus', 'sm')}<span class="t1">${S.adding ? 'Choosing a folder' : 'Add repo'}</span></button></div><div class="mrow"><button class="mi" role="menuitem" data-act="folders">${ic('folder', 'sm')}<span class="t1">Agent folders</span></button></div></div>`;
   return h;
 }
 function paintMenu() {
@@ -594,7 +596,7 @@ function scrSessions() {
     body = `<div id="rows">${skelRows()}</div>`;
     d = dock('pulse', '0', 'repos found', `<button class="btn fill" disabled>Open ${RET}</button>`);
   } else if (!repos.length) {
-    body = `<div class="empty"><span class="disc">${ic('folder', 'sm')}</span><b>No repos with agent sessions yet</b><p>Awaito looks for Claude Code and Codex sessions from the last 30 days. Add a repo to start&nbsp;sooner.</p></div>`;
+    body = `<div class="empty"><span class="disc">${ic('folder', 'sm')}</span><b>No repos with agent sessions yet</b><p>Awaito looked for Claude Code and Codex sessions from the last 30 days in these&nbsp;folders.</p>${searched()}</div>`;
     d = dock('', '0', 'repos found', `<button class="btn fill" data-act="add" ${S.adding ? 'disabled' : ''}>Add repo ${RET}</button>`);
   } else if (S.sess === 'loading' || (loading === repos.length)) {
     body = `<div id="rows">${skelRows()}</div>`;
@@ -602,7 +604,7 @@ function scrSessions() {
   } else if (!rowsAll().length && !loading) {
     const err = repos.map(r => RD[r.root]).find(x => x && x.state === 'error');
     body = err ? `<div class="empty"><span class="disc">${ic('alert', 'sm')}</span><b>Could not read the sessions</b><p>${esc(nb(err.err))}</p></div>`
-      : `<div class="empty"><span class="disc">${ic('pr', 'sm')}</span><b>No agent sessions here yet</b><p>Run Claude Code or Codex in ${repos.length === 1 ? 'this repo' : 'these repos'}. Then Awaito can draft a&nbsp;card.</p></div>`;
+      : `<div class="empty"><span class="disc">${ic('pr', 'sm')}</span><b>No agent sessions here yet</b><p>Run Claude Code or Codex in ${repos.length === 1 ? 'this repo' : 'these repos'}. Awaito looked in these&nbsp;folders.</p>${searched()}</div>`;
     d = dock(err ? 'warn' : '', '0', 'sessions found', `<button class="btn fill" data-act="rescan">Look again ${RET}</button>`);
   } else {
     body = `<div id="rows">${sessRows()}</div>`;
@@ -853,6 +855,89 @@ function scrPost() {
 }
 
 /* ---------- Stale refresh ---------- */
+/* ---------- Agent folders ---------- */
+const AGENTS = { claude: 'Claude Code', codex: 'Codex' };
+const FSRC = { default: 'Default folder', shell: 'From your shell profile', added: 'Added by you' };
+/* the folders searched, for the empty states, with a way to change them */
+function searched() {
+  const on = S.folders.filter(f => f.on);
+  const shown = on.slice(0, 4).map(f => `<li>${ic(f.agent, 'sm')}<code>${esc(f.path)}</code></li>`).join('');
+  const more = on.length > 4 ? `<li class="more">and ${plural(on.length - 4, 'more folder', 'more folders')}</li>` : '';
+  return `${shown || more ? `<ul class="flist">${shown}${more}</ul>` : ''}<button class="btn" data-act="folders">${ic('folder', 'sm')}<span>Change folders</span></button>`;
+}
+function folderRow(f, i) {
+  const note = !f.exists ? ' · Not found' : f.source === 'shell' && !f.on ? ' · Off' : '';
+  const act = f.source === 'shell' ? `<button class="btn" data-act="shell-folder" data-i="${i}">${f.on ? 'Turn off' : 'Turn on'}</button>`
+    : f.source === 'added' ? `<button class="btn" data-act="rm-folder" data-i="${i}">Remove</button>`
+    : '<span class="stat">Always on</span>';
+  return `<div class="row frow2${f.on ? '' : ' off'}"><span class="disc">${ic(f.agent, 'sm')}</span><span><code class="t1 fp">${esc(f.path)}</code><span class="t2">${FSRC[f.source] || ''}${note}</span></span>${act}</div>`;
+}
+function scrFolders() {
+  const col = agent => {
+    const rows = S.folders.map((f, i) => f.agent === agent ? folderRow(f, i) : '').join('');
+    const busy = S.fAdding === agent;
+    const add = `<button class="row frow2 addrow" data-act="add-folder" data-agent="${agent}" ${S.fAdding ? 'disabled' : ''}><span class="disc">${ic('plus', 'sm')}</span><span class="t1">${busy ? 'Choosing a folder' : 'Add a folder'}</span></button>`;
+    return `<div><p class="sec-l">${AGENTS[agent]}</p><div class="list">${rows}${add}</div></div>`;
+  };
+  const body = `<div class="headrow">${backBtn('to-sessions', 'Back to sessions')}<div class="head"><h1>Agent folders</h1><p class="sub">Awaito reads Claude Code and Codex sessions from these folders on this&nbsp;computer.</p></div></div>
+    <div class="g2">${col('claude')}${col('codex')}</div>`
+    + (S.fErr ? fine('alert', esc(nb(S.fErr)), true) : fine('shield', 'Awaito only reads these folders and never changes&nbsp;them.'));
+  const n = S.folders.filter(f => f.on).length;
+  const act = `<button class="btn fill" data-act="to-sessions">Done ${RET}</button>`;
+  return { w: PW, html: `<div class="pbody">${body}</div>`, dock: dock(n ? 'ok' : 'warn', String(n), n === 1 ? 'folder searched' : 'folders searched', act) };
+}
+function goFolders() {
+  S.screen = 'folders'; S.fErr = ''; S.menu = false; paintMenu();
+  render();
+  invoke('agent_folders').then(rows => { S.folders = rows || []; if (S.screen === 'folders') render(false); }).catch(() => {});
+}
+/* the list changed: look for repos again with the new folders */
+async function rescanFolders() {
+  S.fDirty = false;
+  const before = allRepos().map(r => r.root).join('\n');
+  try {
+    takeInbox(await invoke('discover')); S.scanErr = '';
+  } catch (e) { S.scanErr = `Could not look for repos: ${errText(e)}`; }
+  /* an open card keeps the rows it was opened from; they go stale and are read again later */
+  if (S.screen !== 'card' && S.screen !== 'stale') dropRepoData();
+  if (S.screen === 'sessions') goSessions();
+  /* repos the new folders revealed get the same setup and access reads as repos found at launch */
+  if (allRepos().map(r => r.root).join('\n') !== before) {
+    loadAccess(false);
+    await loadSetupStates();
+    if (S.screen === 'sessions') render(false);
+  }
+}
+function leaveFolders() {
+  goSessions();
+  if (S.fDirty) rescanFolders();
+}
+/* a change that lands after the user left the folders screen rescans at once, since leaving saw nothing to do */
+function takeFolders(rows) {
+  S.folders = rows || []; S.fDirty = true;
+  if (S.screen !== 'folders') rescanFolders();
+}
+async function addFolder(agent) {
+  if (S.fAdding) return;
+  S.fAdding = agent; S.fErr = ''; render(false);
+  try {
+    const rows = await invoke('add_agent_folder', { agent });
+    if (rows) takeFolders(rows);
+  } catch (e) { S.fErr = errText(e); }
+  S.fAdding = '';
+  if (S.screen === 'folders') render(false);
+}
+function folderChange(i, cmd, args, local) {
+  const f = S.folders[i]; if (!f) return;
+  const before = S.folders.slice();
+  /* paint the change now; the app's answer replaces it, an error puts it back */
+  S.folders = local(S.folders.slice(), f); S.fErr = ''; render(false);
+  invoke(cmd, args(f)).then(takeFolders).catch(e => { S.folders = before; S.fErr = errText(e); })
+    .then(() => { if (S.screen === 'folders') render(false); });
+}
+const toggleShell = i => folderChange(i, 'set_shell_folder', f => ({ path: f.path, on: !f.on }), (rows, f) => rows.map(x => x === f ? { ...x, on: !x.on } : x));
+const removeFolder = i => folderChange(i, 'remove_agent_folder', f => ({ path: f.path }), (rows, f) => rows.filter(x => x !== f));
+
 function scrStale() {
   const st = S.st, r = st.row, pr = r.pr, card = r.card, cmp = st.cmp;
   const busy = st.state === 'refreshing', loading = st.state === 'loading';
@@ -971,7 +1056,7 @@ document.addEventListener('scroll', e => { if (e.target.id === 'pvb') pvEnd(e.ta
 let viaKey = false;
 function render(fade) {
   const key = S.screen + (S.screen === 'card' ? S.phase : '');
-  const out = { setup: scrSetup, bulk: scrBulk, sessions: scrSessions, card: scrCard, stale: scrStale }[S.screen]();
+  const out = { setup: scrSetup, bulk: scrBulk, sessions: scrSessions, card: scrCard, stale: scrStale, folders: scrFolders }[S.screen]();
   const fromW = panel.offsetWidth, fromH = panel.offsetHeight;
   const w = Math.min(out.w, maxW() - 2);
   const focusF = document.activeElement && document.activeElement.dataset && document.activeElement.dataset.f;
@@ -1038,7 +1123,11 @@ document.addEventListener('click', e => {
   if (a === 'bulk') return goBulk(b.dataset.owner);
   if (a === 'bulk-run') return runBulk();
   if (a === 'install') return install();
-  if (a === 'to-sessions') return goSessions();
+  if (a === 'to-sessions') return S.screen === 'folders' ? leaveFolders() : goSessions();
+  if (a === 'folders') return goFolders();
+  if (a === 'add-folder') return addFolder(b.dataset.agent);
+  if (a === 'shell-folder') return toggleShell(+b.dataset.i);
+  if (a === 'rm-folder') return removeFolder(+b.dataset.i);
   if (a === 'to-repo') return toRepo();
   if (a === 'copy') return copyFrom(b);
   if (a === 'filter') { const o = ['all', 'claude', 'codex']; S.filter = o[(o.indexOf(S.filter) + 1) % 3]; S.sel = 0; S.note = null; return render(false); }
@@ -1077,8 +1166,10 @@ document.addEventListener('keydown', e => {
     if (e.key === 'Enter' && S.phase === 'error' && !onBtn) return goSessions();
     return;
   }
+  if (e.key === 'Escape' && S.screen === 'folders') return leaveFolders();
   if (e.key === 'Escape' && (S.screen === 'stale' || S.screen === 'setup' || S.screen === 'bulk')) return goSessions();
   if (e.key !== 'Enter' || inField || onBtn) return;
+  if (S.screen === 'folders') return leaveFolders();
   if (S.screen === 'card' && S.phase === 'posted') return goSessions();
   if (S.screen === 'sessions' && !viewRepos().length && S.scanned) return addRepo();
   if (S.screen === 'setup') { if (S.setup === 'ready') install(); else if (S.setup === 'done') toRepo(); return; }
@@ -1113,6 +1204,15 @@ invoke('boot').then(b => {
   S.scanning = false;
   await loadSetupStates();
   if (S.screen === 'sessions') render(false);
+  /* the login shell may name other agent folders than the ones saved last time (an app opened from the
+     Finder does not get CLAUDE_CONFIG_DIR or CODEX_HOME); when it does, look again */
+  try {
+    const r = await invoke('refresh_shell_folders');
+    S.folders = r.rows || S.folders;
+    if (r.changed) await rescanFolders();
+    else if (S.screen === 'sessions' || S.screen === 'folders') render(false);
+  } catch (e) { /* the saved folders stay */ }
 });
+invoke('agent_folders').then(rows => { S.folders = rows || []; if (S.screen === 'sessions') render(false); }).catch(() => {});
 document.fonts && document.fonts.ready.then(() => refit());
 })();

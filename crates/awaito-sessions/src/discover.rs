@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::hooks::common_git_dir;
 use crate::paths::{
-    claude_config_dirs, codex_sessions_dir, find_repo_root, first_cwd, mtime, normalize_cwd, resolve_lenient,
-    strip_file_url,
+    AgentFolders, claude_config_dirs, codex_sessions_dir, find_repo_root, first_cwd, mtime, normalize_cwd,
+    resolve_lenient, strip_file_url,
 };
 use crate::pyjson::get;
 use crate::sessions::codex_meta;
@@ -45,7 +45,8 @@ pub struct DiscoveryCache {
 #[derive(Debug, Clone)]
 pub struct DiscoverOptions {
     pub claude_config_dirs: Option<Vec<PathBuf>>,
-    pub codex_root: Option<PathBuf>,
+    /// Codex `sessions` folders (one per Codex home).
+    pub codex_roots: Option<Vec<PathBuf>>,
     pub days: u64,
     /// Epoch seconds to count back from; None is now.
     pub now: Option<f64>,
@@ -53,7 +54,18 @@ pub struct DiscoverOptions {
 
 impl Default for DiscoverOptions {
     fn default() -> Self {
-        DiscoverOptions { claude_config_dirs: None, codex_root: None, days: DEFAULT_DAYS, now: None }
+        DiscoverOptions { claude_config_dirs: None, codex_roots: None, days: DEFAULT_DAYS, now: None }
+    }
+}
+
+impl DiscoverOptions {
+    /// Look in exactly these agent folders.
+    pub fn in_folders(folders: &AgentFolders) -> Self {
+        DiscoverOptions {
+            claude_config_dirs: Some(folders.claude.clone()),
+            codex_roots: Some(folders.codex_sessions_dirs()),
+            ..Default::default()
+        }
     }
 }
 
@@ -275,11 +287,13 @@ fn fold(hits: FolderHits) -> Vec<FoundRepo> {
 pub fn discover_repos(opts: &DiscoverOptions, cache: &mut DiscoveryCache) -> Vec<FoundRepo> {
     let cutoff = opts.now.unwrap_or_else(now_secs) - opts.days as f64 * 86_400.0;
     let dirs = opts.claude_config_dirs.clone().unwrap_or_else(claude_config_dirs);
-    let codex_root = opts.codex_root.clone().unwrap_or_else(codex_sessions_dir);
+    let codex_roots = opts.codex_roots.clone().unwrap_or_else(|| vec![codex_sessions_dir()]);
     let mut hits = FolderHits::new();
     let mut next = DiscoveryCache::default();
     claude_hits(&dirs, cutoff, &cache.claude, &mut next.claude, &mut hits);
-    codex_hits(&codex_root, cutoff, &cache.codex, &mut next.codex, &mut hits);
+    for root in &codex_roots {
+        codex_hits(root, cutoff, &cache.codex, &mut next.codex, &mut hits);
+    }
     *cache = next;
     fold(hits)
 }
@@ -338,7 +352,7 @@ mod tests {
         write(&cfg.join("projects/o/s1.jsonl"), &claude_line(&orphan));
         let opts = DiscoverOptions {
             claude_config_dirs: Some(vec![cfg]),
-            codex_root: Some(t.join("codex")),
+            codex_roots: Some(vec![t.join("codex")]),
             ..Default::default()
         };
         assert!(discover_repos(&opts, &mut DiscoveryCache::default()).is_empty());
@@ -368,7 +382,7 @@ mod tests {
         write(&codex.join("2999/01/02/rollout-2.jsonl"), &codex_line(&other));
         let opts = DiscoverOptions {
             claude_config_dirs: Some(vec![cfg.clone()]),
-            codex_root: Some(codex.clone()),
+            codex_roots: Some(vec![codex.clone()]),
             ..Default::default()
         };
         let mut cache = DiscoveryCache::default();
@@ -387,6 +401,28 @@ mod tests {
     }
 
     #[test]
+    fn finds_repos_in_extra_agent_folders() {
+        // Sessions only in a Claude Code folder and a Codex home outside the defaults.
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path();
+        let (main, wt) = fixture(t);
+        let custom_claude = t.join("custom-claude");
+        write(&custom_claude.join("projects/a/s1.jsonl"), &claude_line(&main));
+        let custom_codex = t.join("custom-codex");
+        write(&custom_codex.join("sessions/2999/01/01/rollout-1.jsonl"), &codex_line(&wt));
+        let base = AgentFolders { claude: vec![t.join("claude")], codex: vec![t.join("codex")] };
+        assert!(discover_repos(&DiscoverOptions::in_folders(&base), &mut DiscoveryCache::default()).is_empty());
+        let all = AgentFolders {
+            claude: vec![t.join("claude"), custom_claude],
+            codex: vec![t.join("codex"), custom_codex],
+        };
+        let repos = discover_repos(&DiscoverOptions::in_folders(&all), &mut DiscoveryCache::default());
+        assert_eq!(repos.len(), 1, "{repos:?}");
+        assert_eq!(repos[0].root, normalize_cwd(&main.to_string_lossy()));
+        assert_eq!(repos[0].sessions, 2);
+    }
+
+    #[test]
     fn a_second_scan_reuses_the_cache() {
         let tmp = tempfile::tempdir().unwrap();
         let t = tmp.path();
@@ -394,7 +430,7 @@ mod tests {
         let cfg = t.join("claude");
         let f = cfg.join("projects/a/s1.jsonl");
         write(&f, &claude_line(&main));
-        let opts = DiscoverOptions { claude_config_dirs: Some(vec![cfg]), codex_root: Some(t.join("none")), ..Default::default() };
+        let opts = DiscoverOptions { claude_config_dirs: Some(vec![cfg]), codex_roots: Some(vec![t.join("none")]), ..Default::default() };
         let mut cache = DiscoveryCache::default();
         assert_eq!(discover_repos(&opts, &mut cache).len(), 1);
         // Same mtime: the cached cwd wins over the file, so the file is not read again.
@@ -451,7 +487,7 @@ mod tests {
         let stale = codex.join("2001/01/02/rollout-old.jsonl");
         write(&stale, &codex_line(&main));
         age(&stale, 45);
-        let opts = DiscoverOptions { claude_config_dirs: Some(vec![]), codex_root: Some(codex), ..Default::default() };
+        let opts = DiscoverOptions { claude_config_dirs: Some(vec![]), codex_roots: Some(vec![codex]), ..Default::default() };
         let mut cache = DiscoveryCache::default();
         let repos = discover_repos(&opts, &mut cache);
         assert_eq!(repos.len(), 1, "{repos:?}");

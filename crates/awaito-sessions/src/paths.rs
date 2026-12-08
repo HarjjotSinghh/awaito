@@ -5,6 +5,7 @@
 //! `C:\Users\dev\repo`, `c:/Users/dev/repo` and (from WSL) `/mnt/c/Users/dev/repo` compare equal.
 
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -466,6 +467,86 @@ pub fn codex_home() -> PathBuf {
 /// Codex rollout folder: `$CODEX_HOME/sessions`, else `~/.codex/sessions`.
 pub fn codex_sessions_dir() -> PathBuf {
     codex_home().join("sessions")
+}
+
+/// The key two agent folders share when they are the same folder on disk: the real path when it exists
+/// (links and `..` resolved), else the path as given. Lowercase on Windows, where names ignore case.
+pub fn folder_key(p: &Path) -> String {
+    let real = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let s = real.to_string_lossy().into_owned();
+    if host_is_windows() { s.to_lowercase() } else { s }
+}
+
+/// `dirs` in order with every folder after the first copy of it dropped (compared by [`folder_key`]).
+pub fn dedupe_dirs(dirs: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut keys: Vec<String> = Vec::new();
+    let mut out: Vec<PathBuf> = Vec::new();
+    for d in dirs {
+        let k = folder_key(&d);
+        if !keys.contains(&k) {
+            keys.push(k);
+            out.push(d);
+        }
+    }
+    out
+}
+
+/// The subfolder that marks an agent folder: `projects` in a Claude Code config folder, `sessions` in a
+/// Codex home. None for an unknown agent.
+pub fn agent_folder_marker(agent: &str) -> Option<&'static str> {
+    match agent {
+        "claude" => Some("projects"),
+        "codex" => Some("sessions"),
+        _ => None,
+    }
+}
+
+/// True when `dir` is an agent folder of `agent`: it holds the agent's marker subfolder.
+pub fn is_agent_folder(agent: &str, dir: &Path) -> bool {
+    agent_folder_marker(agent).is_some_and(|m| dir.join(m).is_dir())
+}
+
+/// Every folder sessions are read from: Claude Code config folders (each holds `projects/`) and Codex homes
+/// (each holds `sessions/`). Callers that know more folders than the environment shows (an app opened from
+/// the Finder has no shell variables) pass this list instead of relying on `CLAUDE_CONFIG_DIR` and
+/// `CODEX_HOME`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentFolders {
+    pub claude: Vec<PathBuf>,
+    pub codex: Vec<PathBuf>,
+}
+
+impl AgentFolders {
+    /// This process's folders: [`claude_config_dirs`] and [`codex_home`].
+    pub fn defaults() -> Self {
+        AgentFolders { claude: claude_config_dirs(), codex: vec![codex_home()] }
+    }
+
+    /// The defaults followed by `extra`, each list without repeats.
+    pub fn with_extra(extra: &AgentFolders) -> Self {
+        let mut f = Self::defaults();
+        f.claude.extend(extra.claude.iter().cloned());
+        f.codex.extend(extra.codex.iter().cloned());
+        f.deduped()
+    }
+
+    /// The same folders with repeats dropped (same folder on disk, see [`folder_key`]).
+    pub fn deduped(self) -> Self {
+        AgentFolders { claude: dedupe_dirs(self.claude), codex: dedupe_dirs(self.codex) }
+    }
+
+    /// Each Codex home's `sessions` folder.
+    pub fn codex_sessions_dirs(&self) -> Vec<PathBuf> {
+        self.codex.iter().map(|h| h.join("sessions")).collect()
+    }
+
+    /// Where session files may live: each Claude Code `projects` folder, then each Codex `sessions` folder.
+    pub fn session_roots(&self) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = self.claude.iter().map(|c| c.join("projects")).collect();
+        out.extend(self.codex_sessions_dirs());
+        out
+    }
 }
 
 /// The data-folder rule with every input given: `awaito_home`, else `<local_app_data>\awaito` on

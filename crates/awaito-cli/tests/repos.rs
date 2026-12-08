@@ -154,7 +154,7 @@ fn discovered_repos_get_names_and_owners() {
     }
     let opts = DiscoverOptions {
         claude_config_dirs: Some(vec![t.join("claude")]),
-        codex_root: Some(t.join("no-codex")),
+        codex_roots: Some(vec![t.join("no-codex")]),
         ..Default::default()
     };
     let mut rows = discover_repo_summaries(&opts, &mut DiscoveryCache::default());

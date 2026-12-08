@@ -13,7 +13,7 @@
 
 use crate::models::{AgentClaim, CommandRun, CommandStatus, FileEdit, SessionRecord, TodoItem, status_for_exit};
 use crate::paths::{
-    claude_project_dir_candidates, codex_sessions_dir, expand_user, find_repo_root, hook_sessions_dir, is_within,
+    AgentFolders, claude_project_dir_candidates, codex_sessions_dir, expand_user, find_repo_root, hook_sessions_dir, is_within,
     mtime, normalize_cwd, strip_file_url,
 };
 use crate::pyjson::{
@@ -1235,7 +1235,8 @@ pub struct SessionHit {
 /// Where [`find_sessions_with`] looks. `None` fields use the machine's default folders.
 #[derive(Debug, Clone)]
 pub struct FindOptions {
-    pub codex_root: Option<PathBuf>,
+    /// Codex `sessions` folders (one per Codex home).
+    pub codex_roots: Option<Vec<PathBuf>>,
     pub claude_config_dirs: Option<Vec<PathBuf>>,
     /// How many of the newest Codex rollouts to open and check.
     pub codex_scan: usize,
@@ -1243,7 +1244,18 @@ pub struct FindOptions {
 
 impl Default for FindOptions {
     fn default() -> Self {
-        FindOptions { codex_root: None, claude_config_dirs: None, codex_scan: 400 }
+        FindOptions { codex_roots: None, claude_config_dirs: None, codex_scan: 400 }
+    }
+}
+
+impl FindOptions {
+    /// Look in exactly these agent folders.
+    pub fn in_folders(folders: &AgentFolders) -> Self {
+        FindOptions {
+            codex_roots: Some(folders.codex_sessions_dirs()),
+            claude_config_dirs: Some(folders.claude.clone()),
+            ..Default::default()
+        }
     }
 }
 
@@ -1368,8 +1380,8 @@ pub fn find_sessions_with(cwd: &str, agent: &str, limit: usize, opts: &FindOptio
         }
     }
     if agent == "auto" || agent == "codex" {
-        let codex_root = opts.codex_root.clone().unwrap_or_else(codex_sessions_dir);
-        for f in codex_rollouts(&codex_root, opts.codex_scan) {
+        let codex_roots = opts.codex_roots.clone().unwrap_or_else(|| vec![codex_sessions_dir()]);
+        for f in codex_roots.iter().flat_map(|r| codex_rollouts(r, opts.codex_scan)) {
             let meta = codex_meta(&f);
             let Some(c) = get(&meta, "cwd").as_str() else { continue };
             let c = strip_file_url(c);
@@ -1440,6 +1452,16 @@ pub fn read_session(path: &Path, agent: &str, with_hooks: bool) -> io::Result<Se
 /// The newest session for `cwd` (or the file at `session_path`), merged with its hook log if present.
 /// `NotFound` when there is none.
 pub fn read_latest_session(cwd: &str, agent: &str, session_path: Option<&str>) -> io::Result<SessionRecord> {
+    read_latest_session_with(cwd, agent, session_path, &FindOptions::default())
+}
+
+/// [`read_latest_session`] looking for the latest session in the folders of `opts`.
+pub fn read_latest_session_with(
+    cwd: &str,
+    agent: &str,
+    session_path: Option<&str>,
+    opts: &FindOptions,
+) -> io::Result<SessionRecord> {
     if let Some(sp) = session_path.filter(|s| !s.is_empty()) {
         let p = PathBuf::from(expand_user(sp));
         if !p.is_file() {
@@ -1447,7 +1469,7 @@ pub fn read_latest_session(cwd: &str, agent: &str, session_path: Option<&str>) -
         }
         return read_session(&p, agent, true);
     }
-    let hits = find_sessions(cwd, agent, 1);
+    let hits = find_sessions_with(cwd, agent, 1, opts);
     let Some(hit) = hits.first() else {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,

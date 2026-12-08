@@ -8,6 +8,7 @@ A small Tauri 2 app for reviewing agent sessions and posting handoff cards. It l
 - **Setup**: per repo state (ready, hook missing, workflow missing). One repo at a time, or every repo of an owner at once after a list of the files it will write.
 - **Card studio**: edit the card, see the GitHub preview update as you type, then approve and post it.
 - **Stale refresh**: when new commits land after a card was posted, compare and post an updated card.
+- **Agent folders**: the Claude Code config folders and Codex homes the app reads sessions from. Open it from the switcher, or from the empty inbox.
 
 ## Multi-repo inbox
 
@@ -18,6 +19,14 @@ A small Tauri 2 app for reviewing agent sessions and posting handoff cards. It l
 - A repo with no GitHub remote says "Cards post to GitHub PRs only". A repo no signed-in login can see says so on its row before you draft.
 - Setup writes only the hook and workflow files. It never commits or pushes in your repos.
 - Pins, mutes, the chosen view and the chosen logins are saved in `state.json` in the app config folder, next to the discovery cache.
+
+## Agent folders
+
+- The app reads sessions from the default folders (`~/.claude` and `~/.codex`), from the folders your login shell sets in `CLAUDE_CONFIG_DIR` and `CODEX_HOME`, and from folders you add in Agent folders.
+- An app opened from Finder or the Dock does not get the variables your shell profile sets. On macOS and Linux the app runs your login shell once per launch, in the background, with a 3 second limit, and reads only those two values. The answer is saved and used at once on the next launch. This step is skipped on Windows and when the app already has both variables.
+- A Claude Code config folder must hold a `projects` folder and a Codex home must hold a `sessions` folder. Other folders are refused when you add them.
+- Each folder shows where it came from: default, shell or added. You can turn off a folder that came from your shell and remove one you added. A folder listed twice (for example through a symlink) shows once.
+- When no sessions are found, the empty inbox lists the folders it searched and links to Agent folders.
 
 ## Build and run
 

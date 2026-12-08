@@ -5,7 +5,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use awaito_cli::api::{RepoPrefs, RepoSummary, is_valid_login};
+use awaito_sessions::paths::{AgentFolders, folder_key};
 use serde::{Deserialize, Serialize};
+
+use crate::folders::{self, ExtraFolder, FolderRow, ShellFolders};
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -23,6 +26,12 @@ pub struct Saved {
     pub owner_logins: BTreeMap<String, String>,
     /// The inbox from the last scan, painted first on the next launch.
     pub repos: Vec<RepoSummary>,
+    /// What the login shell set `CLAUDE_CONFIG_DIR` and `CODEX_HOME` to, used at once on the next launch.
+    pub shell_folders: ShellFolders,
+    /// Shell folders the user turned off in Settings.
+    pub shell_off: Vec<String>,
+    /// Agent folders added in Settings.
+    pub extra_folders: Vec<ExtraFolder>,
 }
 
 impl Saved {
@@ -81,6 +90,37 @@ impl Saved {
         ok
     }
 
+    /// Every agent folder for Settings, with its source.
+    pub fn folder_rows(&self, defaults: &AgentFolders) -> Vec<FolderRow> {
+        folders::folder_rows(defaults, &self.shell_folders, &self.shell_off, &self.extra_folders)
+    }
+
+    /// The folders to search for sessions.
+    pub fn agent_folders(&self, defaults: &AgentFolders) -> AgentFolders {
+        folders::effective(&self.folder_rows(defaults))
+    }
+
+    /// Forget an added folder. False when it was not added.
+    pub fn remove_extra_folder(&mut self, path: &str) -> bool {
+        let key = folder_key(Path::new(path));
+        let before = self.extra_folders.len();
+        self.extra_folders.retain(|e| e.path != path && folder_key(Path::new(&e.path)) != key);
+        self.extra_folders.len() != before
+    }
+
+    /// Turn a shell folder on or off. False when the shell gave no such folder.
+    pub fn set_shell_folder(&mut self, path: &str, on: bool) -> bool {
+        let known = [&self.shell_folders.claude, &self.shell_folders.codex].iter().any(|v| v.as_deref() == Some(path));
+        if !known {
+            return false;
+        }
+        self.shell_off.retain(|o| o != path);
+        if !on {
+            self.shell_off.push(path.to_string());
+        }
+        true
+    }
+
     /// Choose the login for `owner`, or go back to the default with None. False for an invalid value.
     pub fn set_owner_login(&mut self, owner: &str, login: Option<&str>) -> bool {
         if !is_valid_login(owner) || login.is_some_and(|l| !is_valid_login(l)) {
@@ -123,6 +163,35 @@ mod tests {
         assert_eq!(back.owner_logins.get("acme").map(String::as_str), Some("acme-dev"));
         let text = std::fs::read_to_string(&p).unwrap();
         assert!(text.contains("\"pinned\"") && !text.contains("last_repo"), "{text}");
+    }
+
+    #[test]
+    fn agent_folders_survive_a_restart() {
+        let p = tmp_file("folders");
+        let dir = p.parent().unwrap();
+        let work = dir.join("claude-work");
+        let ci = dir.join("codex-ci");
+        std::fs::create_dir_all(work.join("projects")).unwrap();
+        std::fs::create_dir_all(ci.join("sessions")).unwrap();
+        let work_s = work.to_string_lossy().into_owned();
+        let mut s = Saved::load(&p);
+        s.shell_folders = ShellFolders { claude: Some(work_s.clone()), codex: None };
+        s.extra_folders.push(ExtraFolder { agent: "codex".into(), path: ci.to_string_lossy().into_owned() });
+        assert!(s.set_shell_folder(&work_s, false));
+        assert!(!s.set_shell_folder("/not/from/the/shell", false));
+        s.save(&p).unwrap();
+        let mut back = Saved::load(&p);
+        assert_eq!(back, s);
+        let none = AgentFolders::default();
+        let rows = back.folder_rows(&none);
+        assert_eq!(rows.iter().map(|r| (r.source, r.on)).collect::<Vec<_>>(), [("shell", false), ("added", true)]);
+        assert!(back.agent_folders(&none).claude.is_empty());
+        assert_eq!(back.agent_folders(&none).codex, std::slice::from_ref(&ci));
+        assert!(back.set_shell_folder(&work_s, true));
+        assert_eq!(back.agent_folders(&none).claude, std::slice::from_ref(&work));
+        assert!(back.remove_extra_folder(&ci.join("sessions").join("..").to_string_lossy()), "removed by real path");
+        assert!(!back.remove_extra_folder(&ci.to_string_lossy()));
+        assert!(back.agent_folders(&none).codex.is_empty());
     }
 
     #[test]

@@ -238,3 +238,60 @@ fn atomic_write_plain() {
     assert_eq!(std::fs::read_to_string(&t.path).unwrap(), "fresh\n");
     assert!(t.leftovers().is_empty());
 }
+
+#[test]
+fn agent_folders_dedupe_by_real_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let t = tmp.path();
+    let a = t.join("claude-a");
+    let b = t.join("claude-b");
+    std::fs::create_dir_all(a.join("projects")).unwrap();
+    std::fs::create_dir_all(b.join("projects")).unwrap();
+    // The same folder spelled with `..`, a missing folder twice, and a real repeat.
+    let a_again = t.join("claude-b").join("..").join("claude-a");
+    let missing = t.join("nowhere");
+    let got = dedupe_dirs([a.clone(), b.clone(), a_again, missing.clone(), missing.clone(), a.clone()]);
+    assert_eq!(got, vec![a.clone(), b.clone(), missing]);
+    #[cfg(unix)]
+    {
+        let link = t.join("link-to-b");
+        std::os::unix::fs::symlink(&b, &link).unwrap();
+        assert_eq!(dedupe_dirs([b.clone(), link]), vec![b.clone()]);
+    }
+    let f = AgentFolders { claude: vec![a.clone(), b.clone(), a.clone()], codex: vec![t.join("codex"), t.join("codex")] }
+        .deduped();
+    assert_eq!(f.claude, vec![a.clone(), b.clone()]);
+    assert_eq!(f.codex_sessions_dirs(), vec![t.join("codex").join("sessions")]);
+    assert_eq!(
+        f.session_roots(),
+        vec![a.join("projects"), b.join("projects"), t.join("codex").join("sessions")]
+    );
+    // The defaults always come first, extras after them.
+    let with = AgentFolders::with_extra(&AgentFolders { claude: vec![a.clone()], codex: vec![] });
+    assert_eq!(with.claude.last(), Some(&a));
+    assert_eq!(with.claude[..with.claude.len() - 1], AgentFolders::defaults().deduped().claude[..]);
+}
+
+#[test]
+fn agent_folders_are_checked_by_their_marker_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let t = tmp.path();
+    let claude = t.join("cfg");
+    let codex = t.join("home");
+    std::fs::create_dir_all(claude.join("projects")).unwrap();
+    std::fs::create_dir_all(codex.join("sessions")).unwrap();
+    std::fs::write(t.join("file"), "x").unwrap();
+    assert!(is_agent_folder("claude", &claude));
+    assert!(!is_agent_folder("codex", &claude), "a Claude Code folder is not a Codex home");
+    assert!(is_agent_folder("codex", &codex));
+    assert!(!is_agent_folder("claude", &codex));
+    assert!(!is_agent_folder("claude", &t.join("missing")));
+    assert!(!is_agent_folder("gemini", &claude), "unknown agents have no folder");
+    // A file named like the marker does not count.
+    let fake = t.join("fake");
+    std::fs::create_dir_all(&fake).unwrap();
+    std::fs::write(fake.join("projects"), "not a folder").unwrap();
+    assert!(!is_agent_folder("claude", &fake));
+    assert_eq!(agent_folder_marker("claude"), Some("projects"));
+    assert_eq!(agent_folder_marker("codex"), Some("sessions"));
+}
