@@ -14,5 +14,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - GitHub Action that marks a posted card stale when new commits land.
 - `awaito-engined` daemon for macOS and Linux, with its contract in `engine/ENGINE.md`.
 - CLI support for macOS, Linux and Windows.
+- Desktop app (Tauri 2) in `desktop/`: repo setup, session list, card studio with a live GitHub preview, approve and post, and stale card refresh. It calls the CLI's in-process API directly.
+- In-process API helpers for the desktop app: repo status, setup steps, open PRs with their cards, diff stats and stale compare.
 
 [Unreleased]: https://github.com/HarjjotSinghh/awaito/commits/main
