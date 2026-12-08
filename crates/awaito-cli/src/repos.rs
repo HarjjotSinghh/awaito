@@ -341,8 +341,21 @@ pub fn setup_plan(roots: &[String]) -> Vec<SetupPlanItem> {
 
 /// Run the plan from [`setup_plan`] for each root with [`setup_repo`]. Files are written only; nothing is
 /// staged, committed or pushed.
-pub fn setup_repos(roots: &[String]) -> Vec<SetupResult> {
-    setup_plan(roots)
+///
+/// `approved` is the list of file paths the user saw and approved. The plan is built again here, and when it
+/// holds a write that is not in `approved` (for example a global hook was removed after the preview), nothing
+/// is written and a `plan_changed` error asks the caller to show the plan again. Approved files that no longer
+/// need writing are skipped.
+pub fn setup_repos(roots: &[String], approved: &[String]) -> ApiResult<Vec<SetupResult>> {
+    let plan = setup_plan(roots);
+    let approved: HashSet<&str> = approved.iter().map(String::as_str).collect();
+    if let Some(f) = plan.iter().flat_map(|p| &p.files).find(|f| !approved.contains(f.path.as_str())) {
+        return Err(ApiError::new(
+            "plan_changed",
+            format!("the setup plan changed since you approved it ({} is new); check the plan again", f.path),
+        ));
+    }
+    Ok(plan
         .into_iter()
         .filter(|p| !p.files.is_empty())
         .map(|p| {
@@ -350,7 +363,7 @@ pub fn setup_repos(roots: &[String]) -> Vec<SetupResult> {
             let wf = p.files.iter().any(|f| f.kind == "workflow");
             setup_repo(&p.root, false, hook, wf, false)
         })
-        .collect()
+        .collect())
 }
 
 // ---------------------------------------------------------------- GitHub logins
@@ -462,14 +475,21 @@ impl std::fmt::Debug for GhToken {
 }
 
 impl GhToken {
-    /// The environment to give one gh command so it acts as this token's account.
-    pub(crate) fn env(&self) -> [(&str, &str); 1] {
-        [("GH_TOKEN", self.0.as_str())]
+    /// The environment to give one gh command so it acts as this token's account. The token is a github.com
+    /// token, so `GH_HOST` is pinned to github.com: a `GH_HOST` naming an enterprise host would otherwise send
+    /// a hostless `gh -R owner/repo` (and the token with it) to that host.
+    pub(crate) fn env(&self) -> [(&str, &str); 2] {
+        [("GH_TOKEN", self.0.as_str()), ("GH_HOST", "github.com")]
     }
 
-    /// A gh client whose every command acts as this token's account and runs in [`neutral_dir`].
+    /// A gh client whose every command acts as this token's account on github.com and runs in [`neutral_dir`].
     pub fn client(&self) -> GhClient {
-        GhClient::new(SystemRunner::default().with_env("GH_TOKEN", self.0.clone()).with_fixed_cwd(neutral_dir()))
+        GhClient::new(
+            SystemRunner::default()
+                .with_env("GH_TOKEN", self.0.clone())
+                .with_env("GH_HOST", "github.com")
+                .with_fixed_cwd(neutral_dir()),
+        )
     }
 }
 
@@ -523,8 +543,8 @@ pub fn with_login<T>(login: Option<&str>, f: impl FnOnce(Option<&GhToken>) -> Ap
 }
 
 /// Whether the token's account can read `owner/repo` (`gh api repos/{owner}/{repo}`): Some(true) when it can,
-/// Some(false) when GitHub says not found or forbidden, None when gh failed for another reason (offline, timed
-/// out). A failed call is unknown, never "no access".
+/// Some(false) when GitHub says not found or forbidden, None when gh failed for another reason (offline, rate
+/// limited, timed out). A failed call is unknown, never "no access".
 pub fn login_access(owner_repo: &str, token: &GhToken) -> Option<bool> {
     if !is_owner_repo(owner_repo) {
         return Some(false);
@@ -538,6 +558,11 @@ pub fn login_access(owner_repo: &str, token: &GhToken) -> Option<bool> {
 pub fn access_from_gh(code: i32, out: &str) -> Option<bool> {
     if code == 0 {
         return Some(true);
+    }
+    // GitHub also answers 403 when the rate limit is spent: that says nothing about access.
+    let low = out.to_ascii_lowercase();
+    if low.contains("rate limit") || low.contains("x-ratelimit-remaining: 0") {
+        return None;
     }
     let denied = ["HTTP 404", "HTTP 403", "Not Found"].iter().any(|m| out.contains(m));
     denied.then_some(false)
@@ -762,6 +787,13 @@ mod tests {
     }
 
     #[test]
+    fn a_token_command_is_pinned_to_github_com() {
+        let t = GhToken("gho_x".into());
+        assert!(t.env().contains(&("GH_HOST", "github.com")));
+        assert!(format!("{:?}", t.client().runner()).contains("GH_HOST"));
+    }
+
+    #[test]
     fn a_token_client_runs_outside_any_repo() {
         let t = GhToken("gho_x".into());
         assert_eq!(t.client().runner().fixed_cwd(), Some(neutral_dir().as_path()));
@@ -773,6 +805,9 @@ mod tests {
         assert_eq!(access_from_gh(1, "gh: Not Found (HTTP 404)"), Some(false));
         assert_eq!(access_from_gh(1, "HTTP 403: forbidden"), Some(false));
         assert_eq!(access_from_gh(1, "error connecting to api.github.com"), None);
+        assert_eq!(access_from_gh(1, "gh: API rate limit exceeded for user ID 1. (HTTP 403)"), None);
+        assert_eq!(access_from_gh(1, "gh: You have exceeded a secondary rate limit. (HTTP 403)"), None);
+        assert_eq!(access_from_gh(1, "HTTP/2.0 403 Forbidden\nX-RateLimit-Remaining: 0"), None);
         assert_eq!(access_from_gh(124, ""), None);
     }
 

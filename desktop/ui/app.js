@@ -62,7 +62,7 @@ const S = {
   /* setup of all repos of one owner */
   bulk: null,
   sess: 'loading', diffs: {}, filter: 'all', sel: 0, note: null,
-  cur: null, phase: 'loading', viewMode: 'preview', card: null, rv: null, warnings: [], waitOpts: [], dateOpts: [],
+  cur: null, curLogin: null, phase: 'loading', viewMode: 'preview', card: null, rv: null, warnings: [], waitOpts: [], dateOpts: [],
   postErr: '', posted: null, updated: false, refreshed: false, cardErr: '',
   st: null,
 };
@@ -335,6 +335,11 @@ function cycleLogin(owner) {
   S.ownerLogins[lc(owner)] = next;
   paintMenu();
   if (S.screen === 'sessions') { render(false); loadView(); }
+  /* an open card was drafted for one login: if the owner now posts as another, draft it again for that login,
+     so nothing posts as an account the user did not approve. A post already running keeps its login. */
+  const c = S.cur;
+  if (S.screen === 'card' && c && c.repo && lc(c.repo.owner || '') === lc(owner) && (S.phase === 'loading' || S.phase === 'edit' || S.phase === 'error')
+    && loginFor(c.repo) !== S.curLogin) openCard(c, S.refreshed);
   invoke('set_owner_login', { owner, login: next }).catch(() => {});
 }
 async function addRepo() {
@@ -499,10 +504,22 @@ async function runBulk() {
   const my = ++seq;
   b.state = 'running'; b.err = ''; render(false);
   try {
-    b.results = await invoke('setup_repos', { roots: b.plan.map(x => x.root) });
+    const files = b.plan.flatMap(x => x.files.map(f => f.path));
+    b.results = await invoke('setup_repos', { roots: b.plan.map(x => x.root), files });
     const bad = b.results.find(r => r.hook_error || r.workflow_error);
     if (bad) b.err = bad.hook_error || bad.workflow_error;
-  } catch (e) { b.results = []; b.err = errText(e); }
+  } catch (e) {
+    if (e && e.code === 'plan_changed') {
+      // Something changed after the preview: show the new plan for approval, write nothing.
+      if (my !== seq) return;
+      const err = errText(e);
+      await goBulk(b.owner);
+      if (S.bulk) S.bulk.err = err;
+      render(false);
+      return;
+    }
+    b.results = []; b.err = errText(e);
+  }
   await loadSetupStates();
   if (my !== seq) return;
   b.state = 'done'; render(false);
@@ -706,7 +723,7 @@ function pvInner() {
   return S.viewMode === 'markdown' ? `<pre>${esc(S.rv.markdown)}</pre>` : `<div class="ghm">${S.rv.html}</div>`;
 }
 function ghHead() {
-  const login = (S.cur && shownLogin(S.cur.repo)) || 'you';
+  const login = (S.cur && (S.curLogin || activeLogin())) || 'you';
   const edited = S.cur && S.cur.card;
   const ed = edited ? `<i class="sep"></i><span class="ghc-ed">edited${ic('chev')}</span>` : '';
   return `<div class="ghc-h"><span class="ghc-av" aria-hidden="true">${esc(login.charAt(0).toUpperCase())}</span> <b>${esc(login)}</b> <span>${edited ? 'updates the comment' : 'commented now'}</span> ${ed}<span class="ghc-k">${ic('kebab')}</span></div>`;
@@ -760,12 +777,14 @@ function takeDraft(d) {
   const o = cycleOpts(S.card, S.card.pr); S.waitOpts = o.wait; S.dateOpts = o.date;
   S.phase = 'edit'; S.postErr = '';
 }
+/* a card is bound to the PR and the login it was opened with (S.curLogin): draft, preview and post all use
+   that login, never the owner's login of the moment */
 async function openCard(r, refreshed) {
   const my = ++seq;
-  S.screen = 'card'; S.cur = r; S.phase = 'loading'; S.viewMode = 'preview'; S.refreshed = !!refreshed; S.card = null; S.rv = null; S.postErr = '';
+  S.screen = 'card'; S.cur = r; S.curLogin = loginFor(r.repo); S.phase = 'loading'; S.viewMode = 'preview'; S.refreshed = !!refreshed; S.card = null; S.rv = null; S.postErr = '';
   render();
   try {
-    const d = await invoke('draft', { root: r.repo.root, login: loginFor(r.repo), agent: r.s.agent, sessionPath: r.s.path, pr: r.pr.number });
+    const d = await invoke('draft', { root: r.repo.root, login: S.curLogin, agent: r.s.agent, sessionPath: r.s.path, pr: r.pr.number });
     if (my !== seq) return;
     takeDraft(d);
   } catch (e) {
@@ -792,7 +811,7 @@ async function post() {
   S.updated = !!r.card; S.phase = 'posting'; S.postErr = '';
   render();
   try {
-    const p = await invoke('post', { root: r.repo.root, login: loginFor(r.repo), prNumber: r.pr.number, ownerRepo: r.pr.owner_repo || r.repo.owner_repo || null, card: S.card });
+    const p = await invoke('post', { root: r.repo.root, login: S.curLogin, prNumber: r.pr.number, ownerRepo: r.pr.owner_repo || r.repo.owner_repo || null, card: S.card });
     if (my !== seq) return;
     S.posted = p; S.phase = 'posted'; S.refreshed = false;
     const c = S.card;
@@ -822,7 +841,7 @@ function scrPost() {
     const rc = `<div class="list rcpt">
       <div class="kv"><span class="k">Comment</span><span class="v"><span class="mono">#issuecomment-${esc(p.result.id)}</span></span><button class="btn sm" data-act="copy" data-copy="url" aria-label="Copy the comment link">${ic('copy', 'sm')}<span>Copy</span></button></div>
       <div class="kv"><span class="k">Commit</span><span class="v">${ic('commit', 'sm')}<code>${esc(short(p.sha))}</code><span class="dim">${esc(p.subject || '')}</span></span></div>
-      <div class="kv"><span class="k">Posted</span><span class="v">${S.updated ? 'Updated today' : 'Today'} at ${now}${(p.login || shownLogin(r.repo)) ? ` as @${esc(p.login || shownLogin(r.repo))}` : ''}</span></div>
+      <div class="kv"><span class="k">Posted</span><span class="v">${S.updated ? 'Updated today' : 'Today'} at ${now}${(p.login || S.curLogin || activeLogin()) ? ` as @${esc(p.login || S.curLogin || activeLogin())}` : ''}</span></div>
       <div class="kv"><span class="k">Secrets</span><span class="v">${p.secrets_removed ? 'Removed before posting' : 'None found in the text'}</span></div>
       <div class="kv top"><span class="k">Checks</span><span class="v ck">${ev.length ? ev.map(e => `<span class="ckl"><span class="dot ${e.k}"></span><span>${esc(e.n)}</span><span class="dim">${e.s}</span></span>`).join('') : '<span class="dim">None seen</span>'}</span></div>
     </div>`;
@@ -877,12 +896,14 @@ async function refreshCard() {
   if (S.screen !== 'stale' || S.st.state === 'refreshing') return;
   const r = S.st.row, my = ++seq;
   S.st.state = 'refreshing'; render(false);
-  /* the newest session on the branch: rows come newest first */
+  /* the newest session on the branch: rows come newest first. Only its session is taken; the PR and the card
+     stay this row's, since the newer row's PR read can have failed (pr: null) */
   const newest = repoRows(r.repo).find(x => x.s.branch === r.s.branch && !x.older) || r;
+  const login = loginFor(r.repo);
   try {
-    const d = await invoke('draft', { root: r.repo.root, login: loginFor(r.repo), agent: newest.s.agent, sessionPath: newest.s.path, pr: r.pr.number });
+    const d = await invoke('draft', { root: r.repo.root, login, agent: newest.s.agent, sessionPath: newest.s.path, pr: r.pr.number });
     if (my !== seq) return;
-    S.screen = 'card'; S.cur = newest; S.viewMode = 'preview'; S.refreshed = true;
+    S.screen = 'card'; S.cur = { ...r, s: newest.s }; S.curLogin = login; S.viewMode = 'preview'; S.refreshed = true;
     takeDraft(d);
   } catch (e) {
     if (my !== seq) return;

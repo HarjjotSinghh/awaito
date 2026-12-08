@@ -199,7 +199,13 @@ fn setup_plan_lists_files_and_never_overwrites_a_custom_workflow() {
     assert!(plan[1].workflow_kept);
     assert!(plan[0].files[0].path.ends_with("settings.local.json"));
 
-    let done = setup_repos(&roots);
+    // A write the user did not approve stops the whole run: nothing is written.
+    let approved: Vec<String> = plan.iter().flat_map(|p| p.files.iter().map(|f| f.path.clone())).collect();
+    let err = setup_repos(&roots, &approved[1..]).unwrap_err();
+    assert_eq!(err.code, "plan_changed");
+    assert!(!repo_setup_state(&roots[0]).ready && !a.join(awaito_card::WORKFLOW_REL_PATH).exists());
+
+    let done = setup_repos(&roots, &approved).unwrap();
     assert_eq!(done.len(), 2);
     assert!(done.iter().all(|r| r.ok), "{done:?}");
     assert!(repo_setup_state(&roots[0]).ready);

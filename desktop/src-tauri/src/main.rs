@@ -406,11 +406,17 @@ async fn setup_plan(roots: Vec<String>, app: AppHandle, state: State<'_, AppStat
     blocking(move || Ok(api::setup_plan(&roots))).await
 }
 
-/// Write the planned files. Nothing is committed or pushed.
+/// Write the planned files. `files` are the paths the user approved; a plan that now holds any other write
+/// fails with `plan_changed` and writes nothing. Nothing is committed or pushed.
 #[tauri::command]
-async fn setup_repos(roots: Vec<String>, app: AppHandle, state: State<'_, AppState>) -> Res<Vec<SetupResult>> {
+async fn setup_repos(
+    roots: Vec<String>,
+    files: Vec<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Res<Vec<SetupResult>> {
     let roots = checked_roots(&app, &state, &roots)?;
-    blocking(move || Ok(api::setup_repos(&roots))).await
+    blocking(move || api::setup_repos(&roots, &files)).await
 }
 
 /// One setup step in one repo: `hook` (Claude Code hook, project level) or `workflow` (the stale-mark Action).

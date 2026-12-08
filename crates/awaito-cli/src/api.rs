@@ -19,7 +19,7 @@ pub use crate::repos::*;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiError {
     pub message: String,
-    /// not_a_repo | no_session | no_gh | gh_failed | no_pr | io | post_failed | no_marker
+    /// not_a_repo | no_session | no_gh | gh_failed | no_pr | io | post_failed | no_marker | plan_changed
     pub code: String,
 }
 

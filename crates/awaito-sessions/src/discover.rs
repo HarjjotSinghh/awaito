@@ -119,20 +119,6 @@ fn claude_hits(dirs: &[PathBuf], cutoff: f64, old: &HashMap<String, CachedCwd>, 
     }
 }
 
-/// Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm).
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-fn num(p: &Path) -> Option<i64> {
-    p.file_name()?.to_str()?.parse().ok()
-}
-
 fn sorted_dirs(d: &Path) -> Vec<PathBuf> {
     let Ok(rd) = std::fs::read_dir(d) else { return Vec::new() };
     let mut out: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
@@ -140,19 +126,14 @@ fn sorted_dirs(d: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Codex: one hit per rollout, named by its `session_meta` cwd. Day folders more than a week older than the
-/// window are not opened (a long session keeps writing to the folder of the day it started).
+/// Codex: one hit per rollout, named by its `session_meta` cwd. Every day folder is listed, old ones too: a
+/// long session keeps writing to the folder of the day it started, so a rollout begun months ago can still be
+/// active. Files are only stat'ed; a rollout is read only when its mtime is in the window and not cached.
 fn codex_hits(root: &Path, cutoff: f64, old: &HashMap<String, CachedCwd>, new: &mut HashMap<String, CachedCwd>, hits: &mut FolderHits) {
-    let oldest_day = (cutoff / 86_400.0).floor() as i64 - 7;
     let mut files: Vec<(f64, PathBuf)> = jsonl_in(root);
-    'years: for y in sorted_dirs(root) {
+    for y in sorted_dirs(root) {
         for m in sorted_dirs(&y) {
             for d in sorted_dirs(&m) {
-                if let (Some(yy), Some(mm), Some(dd)) = (num(&y), num(&m), num(&d))
-                    && days_from_civil(yy, mm, dd) < oldest_day
-                {
-                    break 'years;
-                }
                 files.extend(jsonl_in(&d));
             }
         }
@@ -182,11 +163,45 @@ pub fn origin_url(common_dir: &Path) -> Option<String> {
             continue;
         }
         if in_origin && let Some((k, v)) = t.split_once('=') && k.trim().eq_ignore_ascii_case("url") {
-            let v = v.trim().trim_matches('"').to_string();
+            let v = config_value(v);
             return (!v.is_empty()).then_some(v);
         }
     }
     None
+}
+
+/// A git-config value as git reads it: double-quoted parts keep their spaces and comment characters, an
+/// unquoted `#` or `;` starts a comment, and `\"`, `\\`, `\t` and `\n` are escapes. Unquoted spaces at the
+/// ends are dropped.
+fn config_value(raw: &str) -> String {
+    let mut out = String::new();
+    let mut quoted = false;
+    // Length of `out` up to its last quoted or non-space character, so trailing unquoted spaces are cut.
+    let mut keep = 0;
+    let mut chars = raw.trim_start().chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => quoted = !quoted,
+            '#' | ';' if !quoted => break,
+            '\\' => {
+                match chars.next() {
+                    Some('t') => out.push('\t'),
+                    Some('n') => out.push('\n'),
+                    Some(e) => out.push(e),
+                    None => break,
+                }
+                keep = out.len();
+            }
+            c => {
+                out.push(c);
+                if quoted || !c.is_whitespace() {
+                    keep = out.len();
+                }
+            }
+        }
+    }
+    out.truncate(keep);
+    out
 }
 
 /// Fold session folders into repos. A folder that is gone or not in a git repo is skipped.
@@ -409,8 +424,38 @@ mod tests {
     }
 
     #[test]
-    fn civil_days() {
-        assert_eq!(days_from_civil(1970, 1, 1), 0);
-        assert_eq!(days_from_civil(2000, 3, 1), 11_017);
+    fn origin_url_drops_comments_and_reads_quoted_values() {
+        let tmp = tempfile::tempdir().unwrap();
+        let g = tmp.path().join(".git");
+        let url = |cfg: &str| {
+            write(&g.join("config"), cfg);
+            origin_url(&g)
+        };
+        let want = Some("https://github.com/acme/api.git".to_string());
+        assert_eq!(url("[remote \"origin\"]\n\turl = https://github.com/acme/api.git # primary\n"), want);
+        assert_eq!(url("[remote \"origin\"]\n\turl = https://github.com/acme/api.git ; primary\n"), want);
+        assert_eq!(url("[remote \"origin\"]\n\turl = \"https://github.com/acme/api.git\" # primary\n"), want);
+        assert_eq!(url("[remote \"origin\"]\n\turl = \"/srv/my repos/a#b.git\"\n").as_deref(), Some("/srv/my repos/a#b.git"));
+        assert_eq!(url("[remote \"origin\"]\n\turl = # nothing\n"), None);
+    }
+
+    #[test]
+    fn an_old_codex_day_folder_with_a_fresh_rollout_is_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path();
+        let (main, _) = fixture(t);
+        let codex = t.join("codex");
+        // Started long ago, still written to today.
+        write(&codex.join("2001/01/01/rollout-live.jsonl"), &codex_line(&main));
+        // Started long ago and untouched since: outside the window, never read.
+        let stale = codex.join("2001/01/02/rollout-old.jsonl");
+        write(&stale, &codex_line(&main));
+        age(&stale, 45);
+        let opts = DiscoverOptions { claude_config_dirs: Some(vec![]), codex_root: Some(codex), ..Default::default() };
+        let mut cache = DiscoveryCache::default();
+        let repos = discover_repos(&opts, &mut cache);
+        assert_eq!(repos.len(), 1, "{repos:?}");
+        assert_eq!(repos[0].sessions, 1);
+        assert_eq!(cache.codex.len(), 1, "only the fresh rollout is read and cached");
     }
 }
