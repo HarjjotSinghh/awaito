@@ -4,6 +4,7 @@
 //!
 //! Pure std plus serde/regex; runs the same on macOS, Linux, WSL and Windows.
 
+pub mod discover;
 pub mod hooks;
 pub mod models;
 pub mod paths;

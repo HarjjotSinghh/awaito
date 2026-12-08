@@ -1248,7 +1248,7 @@ impl Default for FindOptions {
 }
 
 /// session_meta payload of a rollout (in its first 6 lines); Null when unreadable.
-fn codex_meta(path: &Path) -> Value {
+pub(crate) fn codex_meta(path: &Path) -> Value {
     use std::io::BufRead;
     let Ok(f) = std::fs::File::open(path) else { return Value::Null };
     let mut reader = io::BufReader::new(f);
