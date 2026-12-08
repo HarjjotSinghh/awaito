@@ -555,3 +555,53 @@ fn session_record_json_shape() {
     assert_eq!(v["agent"], "claude");
     assert!(v["commands"].as_array().unwrap().iter().any(|c| c["status"] == "passed"));
 }
+
+/// A linked worktree outside the repo folder (how T3 Code, Conductor and Cursor run agents), laid out the way
+/// `git worktree add` writes it. Returns the worktree folder.
+fn add_worktree(d: &Disc, name: &str) -> PathBuf {
+    let wt = d.tmp.path().join("worktrees").join(name);
+    std::fs::create_dir_all(&wt).unwrap();
+    let meta = d.repo.join(".git").join("worktrees").join(name);
+    std::fs::create_dir_all(&meta).unwrap();
+    std::fs::write(meta.join("gitdir"), format!("{}\n", wt.join(".git").display())).unwrap();
+    std::fs::write(meta.join("commondir"), "../..\n").unwrap();
+    std::fs::write(wt.join(".git"), format!("gitdir: {}\n", meta.display())).unwrap();
+    wt
+}
+
+#[test]
+fn discovery_includes_linked_worktrees() {
+    let d = disc();
+    let wt = add_worktree(&d, "feat-a");
+    let wt_n = normalize_cwd(&wt.to_string_lossy());
+    let wt_claude = write_jsonl(&d.cfg.join("projects").join(claude_project_slug(&wt_n)).join("wt.jsonl"), &claude_rows());
+    let day = d.codex.join("2026").join("12").join("01");
+    let wt_codex = write_jsonl(&day.join("rollout-2026-12-01T09-00-02-ccc.jsonl"), &codex_modern_rows(&wt_n));
+
+    let from_repo = d.find(&d.repo, "auto", 10);
+    let names: Vec<String> = from_repo.iter().map(|g| name(&g.path)).collect();
+    assert!(names.contains(&"wt.jsonl".to_string()), "{names:?}");
+    assert!(names.contains(&name(&wt_codex)), "{names:?}");
+    assert_eq!(from_repo.len(), 5, "3 repo sessions + 2 worktree sessions: {names:?}");
+    let hit = from_repo.iter().find(|g| g.path == wt_claude).unwrap();
+    assert_eq!(hit.cwd.as_deref(), Some(wt_n.as_str()), "worktree hits say which checkout they came from");
+
+    // Opened from the worktree, the main checkout's sessions count too: one repo, every checkout.
+    assert_eq!(d.find(&wt, "auto", 10).len(), 5);
+
+    // A removed worktree folder is skipped, not an error.
+    std::fs::remove_dir_all(&wt).unwrap();
+    assert_eq!(d.find(&d.repo, "auto", 10).len(), 3);
+}
+
+#[test]
+fn repo_checkouts_lists_main_and_worktrees() {
+    let d = disc();
+    let a = add_worktree(&d, "a");
+    let b = add_worktree(&d, "b");
+    let got = awaito_sessions::hooks::repo_checkouts(&a.to_string_lossy());
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap();
+    let got: Vec<PathBuf> = got.iter().map(|p| canon(p)).collect();
+    assert_eq!(got, vec![canon(&d.repo), canon(&a), canon(&b)]);
+    assert!(awaito_sessions::hooks::repo_checkouts(&d.tmp.path().join("nope").to_string_lossy()).is_empty());
+}

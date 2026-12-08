@@ -324,3 +324,17 @@ fn checkout_warnings_cover_branch_and_pr_head() {
     let pr = PrInfo { head_sha: Some(HEAD[..7].into()), ..Default::default() };
     assert!(checkout_warnings(None, &g, Some(&pr)).is_empty());
 }
+
+#[test]
+fn sibling_checkout_finds_the_worktree_a_session_ran_in() {
+    let r = repo();
+    let root = r.path().to_string_lossy().into_owned();
+    let wt_parent = tempfile::tempdir().unwrap();
+    let wt = wt_parent.path().join("feat");
+    git(r.path(), &["worktree", "add", "-q", "-b", "wt-feat", &wt.to_string_lossy()]);
+    let wt_n = awaito_sessions::paths::normalize_cwd(&std::fs::canonicalize(&wt).unwrap().to_string_lossy());
+    let root_n = awaito_sessions::paths::normalize_cwd(&std::fs::canonicalize(r.path()).unwrap().to_string_lossy());
+    assert_eq!(sibling_checkout(&root_n, &format!("{wt_n}/src")).as_deref(), Some(wt_n.as_str()));
+    assert_eq!(sibling_checkout(&root_n, &root), None, "same checkout is not a sibling");
+    assert_eq!(sibling_checkout(&root_n, "/somewhere/else"), None);
+}

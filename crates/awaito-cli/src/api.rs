@@ -253,6 +253,20 @@ pub fn list_repo_sessions(cwd: &str, agent: &str, limit: usize) -> Vec<SessionHi
 
 // ---------------------------------------------------------------- draft
 
+/// The other checkout of the repo at `root` (main checkout or linked worktree) that holds `session_cwd`, when
+/// that is not `root` itself and the folder still exists.
+pub fn sibling_checkout(root: &str, session_cwd: &str) -> Option<String> {
+    let scwd = normalize_cwd(session_cwd);
+    if is_within(Some(&scwd), Some(root)) {
+        return None;
+    }
+    awaito_sessions::hooks::repo_checkouts(root)
+        .into_iter()
+        .map(|p| normalize_cwd(&p.to_string_lossy()))
+        .find(|c| is_within(Some(&scwd), Some(c)))
+}
+
+
 /// A drafted card: the evidence it came from, the renderer's input and the Markdown to approve.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DraftResult {
@@ -270,6 +284,13 @@ pub fn draft_card(cwd: &str, agent: &str, session_path: Option<&str>, pr: Option
     let cwd = normalize_cwd(cwd);
     let mut warnings = Vec::new();
     let session = load_session(&cwd, agent, session_path, &mut warnings)?;
+    // A session from another checkout of this repo (a linked worktree) is drafted there: that is where its
+    // branch is checked out, so git and gh read the right HEAD.
+    let cwd = session
+        .as_ref()
+        .and_then(|s| s.cwd.as_deref())
+        .and_then(|scwd| sibling_checkout(&find_repo_root(&cwd).unwrap_or_else(|| cwd.clone()), scwd))
+        .unwrap_or(cwd);
     let gh = GhClient::system();
     let pr_info = if gh.gh_available() { gh.fetch_pr_info(Path::new(&cwd), pr) } else { None };
     if let Some(p) = pr.filter(|p| !p.is_empty())
@@ -306,7 +327,7 @@ pub fn load_session(
         && let Some(scwd) = s.cwd.as_deref().filter(|c| !c.is_empty())
     {
         let root = find_repo_root(cwd).unwrap_or_else(|| cwd.to_string());
-        if !is_within(Some(scwd), Some(&root)) {
+        if !is_within(Some(scwd), Some(&root)) && sibling_checkout(&root, scwd).is_none() {
             warnings.push(format!(
                 "warning: this session ran in {scwd}, not in {root}; its checks may not apply here"
             ));

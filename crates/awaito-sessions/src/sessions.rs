@@ -1325,27 +1325,44 @@ pub fn find_sessions_with(cwd: &str, agent: &str, limit: usize, opts: &FindOptio
     let target = normalize_cwd(cwd);
     let root = find_repo_root(&target).unwrap_or_else(|| target.clone());
     let cfg = opts.claude_config_dirs.as_deref();
+    // The repo's other checkouts (main checkout or linked worktrees). Agents often run in a worktree outside
+    // the repo folder, so their sessions are filed under that folder, not this one.
+    let others: Vec<String> = crate::hooks::repo_checkouts(&root)
+        .into_iter()
+        .map(|p| normalize_cwd(&p.to_string_lossy()))
+        .filter(|c| !is_within(Some(c), Some(&root)))
+        .collect();
     let mut found: Vec<SessionHit> = Vec::new();
     if agent == "auto" || agent == "claude" {
-        let mut dirs: Vec<PathBuf> = Vec::new();
+        let mut dirs: Vec<(PathBuf, Option<String>)> = Vec::new();
+        let push = |d: PathBuf, from: Option<String>, dirs: &mut Vec<(PathBuf, Option<String>)>| {
+            if !dirs.iter().any(|(x, _)| x == &d) {
+                dirs.push((d, from));
+            }
+        };
         for c in [&target, &root] {
             for d in claude_project_dir_candidates(c, cfg, false, 300) {
-                if !dirs.contains(&d) {
-                    dirs.push(d);
-                }
+                push(d, None, &mut dirs);
             }
         }
         if dirs.is_empty() {
-            dirs = claude_project_dir_candidates(&root, cfg, true, 300);
+            for d in claude_project_dir_candidates(&root, cfg, true, 300) {
+                push(d, None, &mut dirs);
+            }
         }
-        for d in &dirs {
+        for o in &others {
+            for d in claude_project_dir_candidates(o, cfg, false, 300) {
+                push(d, Some(o.clone()), &mut dirs);
+            }
+        }
+        for (d, from) in &dirs {
             for f in jsonl_files(d) {
                 found.push(SessionHit {
                     agent: "claude".into(),
                     session_id: file_stem(&f),
                     mtime: mtime(&f),
                     path: f,
-                    cwd: None,
+                    cwd: from.clone(),
                 });
             }
         }
@@ -1356,7 +1373,10 @@ pub fn find_sessions_with(cwd: &str, agent: &str, limit: usize, opts: &FindOptio
             let meta = codex_meta(&f);
             let Some(c) = get(&meta, "cwd").as_str() else { continue };
             let c = strip_file_url(c);
-            if is_within(Some(&c), Some(&root)) || is_within(Some(&c), Some(&target)) {
+            if is_within(Some(&c), Some(&root))
+                || is_within(Some(&c), Some(&target))
+                || others.iter().any(|o| is_within(Some(&c), Some(o)))
+            {
                 let id = get(&meta, "id");
                 let session_id = if truthy(id) { py_str(id) } else { file_stem(&f) };
                 found.push(SessionHit { agent: "codex".into(), session_id, mtime: mtime(&f), path: f, cwd: Some(c) });
