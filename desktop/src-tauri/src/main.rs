@@ -4,11 +4,13 @@
 //! state at once and fills in the data when it lands.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod folders;
 mod preview;
 mod state;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -18,6 +20,8 @@ use awaito_cli::api::{
     RepoStatus, RepoSummary, SessionSummary, SetupPlanItem, SetupResult, SetupState,
 };
 use awaito_sessions::discover::{DiscoverOptions, DiscoveryCache};
+use awaito_sessions::paths::AgentFolders;
+use folders::FolderRow;
 use serde::Serialize;
 use state::Saved;
 use tauri::{AppHandle, Manager, State};
@@ -30,6 +34,8 @@ type Res<T> = Result<T, ApiError>;
 struct AppState {
     saved: Mutex<Option<Saved>>,
     access: Arc<Mutex<AccessState>>,
+    /// The login shell was asked for its agent folders this launch.
+    shell_checked: AtomicBool,
 }
 
 /// Repo access answers and the background job that refreshes them. Holds no token.
@@ -71,6 +77,12 @@ impl AppState {
             let _ = saved.save(&p);
         }
         out
+    }
+
+    /// The agent folders to search: defaults, shell folders that are on, and added ones.
+    fn folders(&self, app: &AppHandle) -> AgentFolders {
+        let defaults = AgentFolders::defaults();
+        self.with(app, |s| s.agent_folders(&defaults))
     }
 
     /// `root` when it is the top of a git repo the app found or the user added. Every command that runs git
@@ -132,6 +144,7 @@ fn boot(app: AppHandle, state: State<'_, AppState>) -> Boot {
 #[tauri::command]
 async fn discover(app: AppHandle, state: State<'_, AppState>) -> Res<Inbox> {
     let added = state.with(&app, |s| s.added.clone());
+    let folders = state.folders(&app);
     let cache_path = config_dir(&app).map(|d| api::discovery_cache_path(&d));
     let repos = blocking(move || {
         let mut cache: DiscoveryCache = cache_path
@@ -139,7 +152,7 @@ async fn discover(app: AppHandle, state: State<'_, AppState>) -> Res<Inbox> {
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default();
-        let mut repos = api::discover_repo_summaries(&DiscoverOptions::default(), &mut cache);
+        let mut repos = api::discover_repo_summaries(&DiscoverOptions::in_folders(&folders), &mut cache);
         if let Some(p) = cache_path
             && let Ok(text) = serde_json::to_string(&cache)
         {
@@ -380,12 +393,94 @@ fn access_job(shared: &Mutex<AccessState>, names: &[String], mut force: bool, pa
     }
 }
 
+// ---------------------------------------------------------------- agent folders
+
+#[derive(Debug, Serialize)]
+struct ShellRefresh {
+    rows: Vec<FolderRow>,
+    /// The shell gave other folders than last time, so a new scan may find more sessions.
+    changed: bool,
+}
+
+/// Every agent folder, with its source (default, shell or added), for Settings and the empty states.
+#[tauri::command]
+fn agent_folders(app: AppHandle, state: State<'_, AppState>) -> Vec<FolderRow> {
+    let defaults = AgentFolders::defaults();
+    state.with(&app, |s| s.folder_rows(&defaults))
+}
+
+/// Add a Claude Code config folder (`agent` claude) or a Codex home (`agent` codex) with the folder dialog.
+/// The folder must hold `projects` or `sessions`. None when the dialog is cancelled.
+#[tauri::command]
+async fn add_agent_folder(agent: String, app: AppHandle, state: State<'_, AppState>) -> Res<Option<Vec<FolderRow>>> {
+    let title = match agent.as_str() {
+        "claude" => "Add a Claude Code config folder",
+        "codex" => "Add a Codex home folder",
+        _ => return Err(ApiError::new("bad_agent", "Pick Claude Code or Codex")),
+    };
+    let dialog_app = app.clone();
+    let picked = blocking(move || {
+        Ok(dialog_app.dialog().file().set_title(title).blocking_pick_folder().and_then(|f| f.into_path().ok()))
+    })
+    .await?;
+    let Some(dir) = picked else { return Ok(None) };
+    let defaults = AgentFolders::defaults();
+    let rows = state.with(&app, |s| s.folder_rows(&defaults));
+    let extra = blocking(move || folders::check_new_folder(&agent, &dir, &rows)).await?;
+    Ok(Some(state.with(&app, |s| {
+        s.extra_folders.push(extra);
+        s.folder_rows(&defaults)
+    })))
+}
+
+#[tauri::command]
+fn remove_agent_folder(path: String, app: AppHandle, state: State<'_, AppState>) -> Vec<FolderRow> {
+    let defaults = AgentFolders::defaults();
+    state.with(&app, |s| {
+        s.remove_extra_folder(&path);
+        s.folder_rows(&defaults)
+    })
+}
+
+/// Turn a folder found through the login shell on or off.
+#[tauri::command]
+fn set_shell_folder(path: String, on: bool, app: AppHandle, state: State<'_, AppState>) -> Res<Vec<FolderRow>> {
+    let defaults = AgentFolders::defaults();
+    state.with(&app, |s| {
+        if s.set_shell_folder(&path, on) {
+            Ok(s.folder_rows(&defaults))
+        } else {
+            Err(ApiError::new("not_shell_folder", "That folder did not come from your shell"))
+        }
+    })
+}
+
+/// Ask the login shell for `CLAUDE_CONFIG_DIR` and `CODEX_HOME`, once per launch. The saved answer is used
+/// until this one lands. Skipped on Windows and when the app already has both variables.
+#[tauri::command]
+async fn refresh_shell_folders(app: AppHandle, state: State<'_, AppState>) -> Res<ShellRefresh> {
+    let defaults = AgentFolders::defaults();
+    let skip = cfg!(windows) || folders::env_has_both() || state.shell_checked.swap(true, Ordering::SeqCst);
+    let read = if skip { None } else { blocking(|| Ok(folders::read_login_shell(Duration::from_secs(3)))).await? };
+    Ok(state.with(&app, |s| {
+        let changed = match read {
+            Some(f) if f != s.shell_folders => {
+                s.shell_folders = f;
+                true
+            }
+            _ => false,
+        };
+        ShellRefresh { rows: s.folder_rows(&defaults), changed }
+    }))
+}
+
 // ---------------------------------------------------------------- setup
 
 #[tauri::command]
 async fn repo_status(root: String, app: AppHandle, state: State<'_, AppState>) -> Res<RepoStatus> {
     let root = state.root(&app, &root)?;
-    blocking(move || Ok(api::check_repo_status(&root))).await
+    let folders = state.folders(&app);
+    blocking(move || Ok(api::check_repo_status_in(&root, &folders))).await
 }
 
 fn checked_roots(app: &AppHandle, state: &AppState, roots: &[String]) -> Res<Vec<String>> {
@@ -443,7 +538,8 @@ async fn setup_step(root: String, step: String, app: AppHandle, state: State<'_,
 async fn sessions(root: String, limit: Option<usize>, app: AppHandle, state: State<'_, AppState>) -> Res<Vec<SessionSummary>> {
     let repo = state.root(&app, &root)?;
     let limit = limit.unwrap_or(30).clamp(1, 50);
-    blocking(move || Ok(api::list_session_summaries(&repo, "auto", limit))).await
+    let folders = state.folders(&app);
+    blocking(move || Ok(api::list_session_summaries_in(&repo, "auto", limit, &folders))).await
 }
 
 /// Open PRs, read as `login` (gh's active account when None). `login` is also the viewer whose card is
@@ -495,11 +591,12 @@ async fn draft(
 ) -> Res<Draft> {
     let repo = state.root(&app, &root)?;
     let login = checked_login(login)?;
+    let folders = state.folders(&app);
     blocking(move || {
-        let session_path = checked_session(&session_path, &session_roots())?;
+        let session_path = checked_session(&session_path, &folders.session_roots())?;
         let pr = pr.map(|n| n.to_string());
         let mut d = api::with_login(login.as_deref(), |tok| {
-            api::draft_card_as(&repo, &agent, Some(&session_path), pr.as_deref(), tok)
+            api::draft_card_in(&repo, &agent, Some(&session_path), pr.as_deref(), tok, &folders)
         })?;
         if d.card.drafted_at.is_empty() {
             d.card.drafted_at = awaito_card::util::now_iso();
@@ -508,14 +605,6 @@ async fn draft(
         Ok(Draft { draft: d, view })
     })
     .await
-}
-
-/// The folders agent session files may come from: each Claude Code config's `projects` and Codex's
-/// `sessions`.
-fn session_roots() -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = awaito_sessions::paths::claude_config_dirs().into_iter().map(|d| d.join("projects")).collect();
-    out.push(awaito_sessions::paths::codex_sessions_dir());
-    out
 }
 
 /// `path` when it is a `.jsonl` file inside one of `roots`, after resolving links and `..`. The path comes
@@ -635,7 +724,12 @@ fn main() {
             draft,
             render,
             post,
-            compare
+            compare,
+            agent_folders,
+            add_agent_folder,
+            remove_agent_folder,
+            set_shell_folder,
+            refresh_shell_folders
         ])
         .run(tauri::generate_context!())
         .expect("error while running the Awaito desktop app");
