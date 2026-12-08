@@ -29,7 +29,7 @@ Everything runs on your machine and in your own repo. There is no Awaito server 
 
 ## Install
 
-The desktop app for macOS, Windows and Linux is on the [releases page](https://github.com/HarjjotSinghh/awaito/releases). The builds are not signed yet, so the release notes say how to open them the first time.
+From v0.1.0 on, installers for the desktop app (macOS, Windows and Linux) are attached to each release on the [releases page](https://github.com/HarjjotSinghh/awaito/releases). Until then, build it from [`desktop/`](desktop/README.md). The builds are not signed yet, so the release notes say how to open them the first time.
 
 The CLI alone:
 

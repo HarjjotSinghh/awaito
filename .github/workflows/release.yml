@@ -57,11 +57,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG exists; the build jobs will replace its files."
-          else
-            gh release create "$TAG" --draft --verify-tag --title "Awaito $TAG" --notes-file notes.md
-          fi
+          draft="$(gh release view "$TAG" --json isDraft -q .isDraft 2>/dev/null || echo none)"
+          case "$draft" in
+            true) echo "Draft release $TAG exists; the build jobs will replace its files." ;;
+            false) echo "Release $TAG is already published. Installers on a published release are never replaced."; exit 1 ;;
+            *) gh release create "$TAG" --draft --verify-tag --title "Awaito $TAG" --notes-file notes.md ;;
+          esac
 
   build:
     needs: draft
