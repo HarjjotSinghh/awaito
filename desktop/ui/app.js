@@ -330,7 +330,7 @@ function paintMenu() {
 }
 function toggleMenu(on) { S.menu = on === undefined ? !S.menu : on; paintMenu(); }
 function setView(to) {
-  S.view = to; fixView(); S.sel = 0; S.note = null; S.menu = false; paintMenu();
+  S.view = to; fixView(); S.sel = 0; S.menu = false; paintMenu();
   invoke('set_view', { view: S.view }).catch(() => {});
   goSessions();
 }
@@ -577,8 +577,7 @@ function sessRow(r, i, multi) {
   const s = r.s, ds = S.diffs[dk(r)];
   const meta = [durTxt(s.minutes), s.ended_at ? `ended ${when(s.ended_at)}` : ''].filter(Boolean).join(', ');
   const rn = multi ? `<span class="rn">${esc(r.repo.name)}</span> · ` : '';
-  const t2 = S.note && S.note.path === s.path ? `<span class="t2 note">${esc(S.note.text)}</span>`
-    : `<span class="t2">${rn}${esc(s.agent_name)}${s.branch ? ` on <span class="br">${esc(s.branch)}</span>` : ''}${meta ? `, ${esc(meta)}` : ''}</span>`;
+  const t2 = `<span class="t2">${rn}${esc(s.agent_name)}${s.branch ? ` on <span class="br">${esc(s.branch)}</span>` : ''}${meta ? `, ${esc(meta)}` : ''}</span>`;
   const diff = r.wait ? skel('70%') : ds === undefined ? (r.key ? skel('70%') : '<span class="t2">No branch</span>')
     : ds ? `<span class="t2">${diffStat(ds.added, ds.removed)} in ${plural(ds.files, 'file', 'files')}</span>` : '<span class="t2">No changes found</span>';
   const prl = r.wait ? skel('46%') : r.pr ? `${ic(r.pr.is_draft ? 'prdraft' : 'pr', 'sm')}PR #${r.pr.number}<span class="st-l">${r.pr.is_draft ? 'Draft' : 'Open'}</span>` : `${ic('branch', 'sm')}No PR yet`;
@@ -709,21 +708,52 @@ async function loadDiffs(repo, my) {
   if (my === seq && S.screen === 'sessions') schedulePaint(true);
 }
 function goSessions() {
-  S.screen = 'sessions'; S.note = null; S.refreshed = false;
+  S.screen = 'sessions'; S.refreshed = false;
   const repos = viewRepos(), limit = viewKind() === 'repo' ? 30 : 10;
   S.sess = repos.some(r => RD[r.root] && RD[r.root].state !== 'loading' && RD[r.root].limit >= limit) ? 'list' : 'loading';
   render();
   loadView();
 }
 function paintSel() { $$('#slist .srow').forEach(r => r.setAttribute('aria-selected', String(+r.dataset.i === S.sel))); const b = $('#openBtn'); if (b) b.outerHTML = openBtn(); }
+/* ---------- Toast: one at a time, auto-hides, click or swipe down to dismiss ---------- */
+let toastT = 0;
+function hideToast() {
+  const el = $('#toast'); clearTimeout(toastT);
+  if (!el || el.hidden) return;
+  el.classList.remove('on'); el.style.transform = '';
+  toastT = setTimeout(() => { el.hidden = true; }, 160);
+}
+function toast(title, body = '', ms = 4500) {
+  const el = $('#toast'); if (!el) return;
+  clearTimeout(toastT);
+  el.innerHTML = `${ic('alert', 'sm')}<span class="tx"><b>${esc(title)}</b>${body ? `<span>${esc(body)}</span>` : ''}</span>`;
+  el.style.transform = '';
+  el.hidden = false;
+  el.classList.remove('on'); void el.offsetWidth; el.classList.add('on');
+  el.dataset.ms = ms;
+  toastT = setTimeout(hideToast, ms);
+}
+(() => {
+  const el = $('#toast'); if (!el) return;
+  let y0 = null;
+  el.addEventListener('pointerenter', () => clearTimeout(toastT));
+  el.addEventListener('pointerleave', () => { if (!el.hidden && y0 === null) toastT = setTimeout(hideToast, 2000); });
+  el.addEventListener('pointerdown', e => { y0 = e.clientY; el.setPointerCapture(e.pointerId); el.style.transition = 'none'; });
+  el.addEventListener('pointermove', e => { if (y0 !== null) el.style.transform = `translate(-50%, ${Math.max(0, e.clientY - y0)}px)`; });
+  el.addEventListener('pointerup', e => {
+    const dy = y0 === null ? 0 : e.clientY - y0; y0 = null; el.style.transition = '';
+    if (dy > 24 || Math.abs(dy) < 4) hideToast(); else el.style.transform = '';
+  });
+  el.addEventListener('pointercancel', () => { y0 = null; el.style.transition = ''; el.style.transform = ''; });
+})();
 function openRow(i) {
   const r = orderedRows()[i]; if (!r) return;
-  let note = '';
-  if (r.wait) note = 'Still reading the pull requests for this repo';
-  else if (!r.repo.owner) note = 'Cards post to GitHub PRs only. This repo has no GitHub remote';
-  else if (noAccess(r.repo)) note = `No signed-in GitHub account can see ${r.repo.owner_repo}`;
-  else if (!r.pr) note = 'Push the branch and open a PR first';
-  if (note) { S.note = { path: r.s.path, text: note }; const rows = $('#rows'); if (rows) rows.innerHTML = sessRows(); return; }
+  let t = null;
+  if (r.wait) t = ['Still reading pull requests', `Awaito is checking ${r.repo.name} on GitHub. Try again in a moment.`];
+  else if (!r.repo.owner) t = ['Cards post to GitHub PRs only', `${r.repo.name} has no GitHub remote, so there is nowhere to post.`];
+  else if (noAccess(r.repo)) t = ['No access to this repo', `None of your GitHub logins can see ${r.repo.owner_repo}.`];
+  else if (!r.pr) t = ['Push the branch and open a PR first', /^(main|master|trunk|develop)$/.test(r.s.branch || '') ? `This session ran on ${r.s.branch}. Cards need a branch with an open PR.` : r.s.branch ? `${r.s.branch} has no open pull request yet.` : 'This session has no branch with an open pull request.'];
+  if (t) return toast(t[0], t[1]);
   if (r.card && r.card.stale && !r.older) return goStale(r);
   openCard(r);
 }
@@ -1180,7 +1210,7 @@ document.addEventListener('click', e => {
   if (a === 'rm-folder') return removeFolder(+b.dataset.i);
   if (a === 'to-repo') return toRepo();
   if (a === 'copy') return copyFrom(b);
-  if (a === 'filter') { const o = ['all', 'claude', 'codex']; S.filter = o[(o.indexOf(S.filter) + 1) % 3]; S.sel = 0; S.note = null; return render(false); }
+  if (a === 'filter') { const o = ['all', 'claude', 'codex']; S.filter = o[(o.indexOf(S.filter) + 1) % 3]; S.sel = 0; return render(false); }
   if (a === 'open-sel') return openRow(S.sel);
   if (a === 'rescan') { dropRepoData(); loadAccess(true); return goSessions(); }
   if (a === 'wait') return cycle('waiting_on', S.waitOpts);
@@ -1208,6 +1238,7 @@ document.addEventListener('keydown', e => {
     }
     return;
   }
+  if (e.key === 'Escape' && !$('#toast').hidden) { e.preventDefault(); return hideToast(); }
   if (S.menu) { if (e.key === 'Escape') { e.preventDefault(); toggleMenu(false); } return; }
   const inField = e.target.matches('input, textarea');
   const onBtn = e.target.matches('button');
