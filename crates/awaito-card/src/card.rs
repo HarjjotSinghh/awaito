@@ -217,8 +217,6 @@ pub fn render_card_at(
     };
     let mut l: Vec<String> = Vec::new();
     l.push(format!("<!-- awaito:handoff-card v=1 sha={sha} posted_at={posted} -->"));
-    l.push("### Awaito handoff card".into());
-    l.push(String::new());
     l.push("<!-- awaito:banner:start -->".into());
     l.push(format!("> [!{}]", alert_kind(data)));
     l.push(banner_text(data));
@@ -413,7 +411,8 @@ pub(crate) mod tests {
             parse_card_marker(&c),
             Some(CardMarker { version: s("1"), sha: s(HEAD), posted_at: s(POSTED) })
         );
-        assert_eq!(lines[1], "### Awaito handoff card");
+        assert_eq!(lines[1], "<!-- awaito:banner:start -->", "no heading: the footer names Awaito");
+        assert!(!c.contains("### Awaito handoff card"));
         assert!(c.ends_with("</sub>\n"));
     }
 

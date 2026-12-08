@@ -171,7 +171,7 @@ mod tests {
             ..Default::default()
         };
         let h = render_markdown(&awaito_card::render_card(&data, None));
-        assert!(h.contains("<h3>Awaito handoff card</h3>"), "{h}");
+        assert!(!h.contains("Awaito handoff card"), "{h}");
         assert!(h.contains("<blockquote class=\"markdown-alert-warning\">"), "{h}");
         assert!(h.contains("<use href=\"#i-alert\"></use></svg>Warning</p>"), "{h}");
         assert!(h.contains("<table>"), "{h}");
