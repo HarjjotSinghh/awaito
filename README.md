@@ -29,6 +29,10 @@ Everything runs on your machine and in your own repo. There is no Awaito server 
 
 ## Install
 
+The desktop app for macOS, Windows and Linux is on the [releases page](https://github.com/HarjjotSinghh/awaito/releases). The builds are not signed yet, so the release notes say how to open them the first time.
+
+The CLI alone:
+
 ```sh
 cargo install --git https://github.com/HarjjotSinghh/awaito awaito-cli
 ```
@@ -70,6 +74,7 @@ Every command takes `--help`.
 | Part | macOS | Linux | Windows |
 |---|---|---|---|
 | `awaito` CLI | Yes | Yes | Yes |
+| Desktop app | Yes | Yes | Yes |
 | `awaito-engined` daemon | Yes | Yes | Not yet |
 
 The engine builds on Windows, but its Windows transport isn't written yet.
