@@ -407,3 +407,15 @@ div.sec-l{min-height:28px}
 .gnote{font-weight:400;font-size:14px;color:var(--fg-3);white-space:nowrap}
 .t2 .rn{color:var(--fg-2);font-weight:500}
 .cmp .frow .t2{white-space:normal}
+
+/* Agent folders: full paths wrap instead of being cut; a folder turned off fades */
+.frow2 .fp{display:block;white-space:normal;overflow-wrap:anywhere;font-family:var(--mono);font-size:var(--fs-sm);font-weight:400}
+.frow2.off .disc,.frow2.off .fp{opacity:.55}
+.addrow .t1{font-weight:400;color:var(--fg-2)}
+.addrow:hover{opacity:.85}
+.addrow[disabled]{opacity:.5;cursor:default}
+.flist{list-style:none;display:grid;gap:6px;justify-items:center;margin:6px 0 10px;max-width:100%}
+.flist li{display:flex;align-items:center;gap:8px;color:var(--fg-2);max-width:100%;min-width:0}
+.flist code{font-family:var(--mono);font-size:var(--fs-sm);overflow-wrap:anywhere;text-align:left}
+.flist .ic{flex:none}
+.flist .more{color:var(--fg-3);font-size:var(--fs-sm)}
