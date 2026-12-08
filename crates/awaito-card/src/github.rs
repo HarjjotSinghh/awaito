@@ -78,15 +78,34 @@ pub trait CommandRunner {
     fn which(&self, program: &str) -> Option<PathBuf>;
 }
 
-/// The real runner: `std::process` with a timeout.
-#[derive(Debug, Clone)]
+/// The real runner: `std::process` with a timeout, plus extra environment for every command it runs (for
+/// example `GH_TOKEN` to act as one signed-in GitHub account without switching the active one).
+#[derive(Clone)]
 pub struct SystemRunner {
     pub timeout: Duration,
+    env: Vec<(String, String)>,
+}
+
+impl SystemRunner {
+    /// Add `key=value` to the environment of every command this runner starts.
+    #[must_use]
+    pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.push((key.into(), value.into()));
+        self
+    }
+}
+
+/// Debug names the extra variables but never prints their values: they can hold a token.
+impl std::fmt::Debug for SystemRunner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let keys: Vec<&str> = self.env.iter().map(|(k, _)| k.as_str()).collect();
+        f.debug_struct("SystemRunner").field("timeout", &self.timeout).field("env", &keys).finish()
+    }
 }
 
 impl Default for SystemRunner {
     fn default() -> Self {
-        SystemRunner { timeout: GH_TIMEOUT }
+        SystemRunner { timeout: GH_TIMEOUT, env: Vec::new() }
     }
 }
 
@@ -102,6 +121,9 @@ impl CommandRunner for SystemRunner {
             .stderr(Stdio::piped());
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
+        }
+        for (k, v) in &self.env {
+            cmd.env(k, v);
         }
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -852,6 +874,17 @@ mod tests {
         assert_eq!(json_chunks("[1] garbage").len(), 1);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn system_runner_env_reaches_the_command_and_stays_out_of_debug() {
+        let r = SystemRunner::default().with_env("AWAITO_TEST_SECRET", "s3cret-value");
+        let out = r.run(&["sh".into(), "-c".into(), "printf %s \"$AWAITO_TEST_SECRET\"".into()], None, None);
+        assert_eq!(out.stdout, "s3cret-value");
+        let dbg = format!("{r:?}");
+        assert!(dbg.contains("AWAITO_TEST_SECRET"), "{dbg}");
+        assert!(!dbg.contains("s3cret"), "{dbg}");
+    }
+
     #[test]
     fn system_runner_missing_binary_and_io() {
         let r = SystemRunner::default();
@@ -860,7 +893,7 @@ mod tests {
         if cfg!(unix) {
             let out = r.run(&["sh".into(), "-c".into(), "cat; echo err >&2; exit 3".into()], None, Some("hi"));
             assert_eq!(out, CmdOutput::new(3, "hi", "err\n"));
-            let slow = SystemRunner { timeout: Duration::from_millis(200) };
+            let slow = SystemRunner { timeout: Duration::from_millis(200), ..Default::default() };
             let out = slow.run(&["sh".into(), "-c".into(), "sleep 5".into()], None, None);
             assert_eq!(out.code, 124);
         }
