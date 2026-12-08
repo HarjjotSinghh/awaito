@@ -574,3 +574,4 @@ div.sec-l{min-height:28px}
 #menu .mi>.av{width:22px;height:22px;font-size:12px}
 #menu .mi>.av.sq{border-radius:7px}
 #menu .mrow .av.xs{width:17px;height:17px}
+.rcpt .v .lnk{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
