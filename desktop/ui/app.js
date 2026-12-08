@@ -9,7 +9,11 @@ const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&a
 const ic = (id, cls = '') => `<svg class="ic ${cls}" aria-hidden="true"><use href="#i-${id}"/></svg>`;
 const mark = a => ic(a, 'sm');
 const RET = '<kbd aria-label="Enter"><svg class="kk"><use href="#k-ret"/></svg></kbd>';
-const CMD = '<kbd aria-label="Command"><svg class="kk"><use href="#k-cmd"/></svg></kbd>';
+/* Which computer the copy names: the sessions are read from this machine, whatever the OS. */
+const OS = /Windows/i.test(navigator.userAgent) ? 'win' : /Mac/i.test(navigator.userAgent) ? 'mac' : 'other';
+const HOST = { win: 'this PC', mac: 'this Mac', other: 'this computer' }[OS];
+const HOST_NB = HOST.replace(' ', '&nbsp;');
+const CMD = OS === 'mac' ? '<kbd aria-label="Command"><svg class="kk"><use href="#k-cmd"/></svg></kbd>' : '<kbd aria-label="Control">Ctrl</kbd>';
 const reduce = matchMedia('(prefers-reduced-motion: reduce)');
 /* no lone last word: join the last two words with a no-break space */
 const nb = t => String(t).replace(/ (\S+)$/, ' $1');
@@ -390,10 +394,10 @@ function toolRows() {
   const rows = [
     ['claude', 'Claude Code', ag('claude')],
     ['codex', 'Codex', ag('codex')],
-  ].map(([i, t, a]) => [i, t, a && a.installed ? 'Its sessions are on this Mac' : 'Not found on this Mac', a && a.installed ? 'ok' : '', a && a.installed ? 'Found' : 'Not found']);
+  ].map(([i, t, a]) => [i, t, a && a.installed ? `Its sessions are on ${HOST}` : `Not found on ${HOST}`, a && a.installed ? 'ok' : '', a && a.installed ? 'Found' : 'Not found']);
   const gh = !st ? ['', 'Not found'] : st.gh_login ? ['ok', 'Signed in'] : st.gh_available ? ['warn', 'Signed out'] : ['', 'Not found'];
-  rows.push(['term', 'GitHub CLI', st && st.gh_login ? `Signed in as @${st.gh_login}` : st && st.gh_available ? 'Run gh auth login first' : 'Not found on this Mac', gh[0], gh[1]]);
-  const html = rows.map(([i, t, s, k, ok]) => `<div class="row"><span class="disc">${mark(i)}</span><span><span class="t1">${t}</span><span class="t2">${looking ? 'Looking on this&nbsp;Mac' : esc(s)}</span></span>
+  rows.push(['term', 'GitHub CLI', st && st.gh_login ? `Signed in as @${st.gh_login}` : st && st.gh_available ? 'Run gh auth login first' : `Not found on ${HOST}`, gh[0], gh[1]]);
+  const html = rows.map(([i, t, s, k, ok]) => `<div class="row"><span class="disc">${mark(i)}</span><span><span class="t1">${t}</span><span class="t2">${looking ? `Looking on ${HOST_NB}` : esc(s)}</span></span>
     <span class="stat">${looking ? '<span class="dot pulse"></span>Looking' : `<span class="dot ${k}"></span>${ok}`}</span></div>`).join('');
   return { html, found: looking ? 0 : rows.filter(r => r[3] === 'ok').length };
 }
@@ -411,10 +415,10 @@ function scrSetup() {
     <div class="row"><span class="disc">${ic('paste', 'sm')}</span><span><span class="t1">Codex line</span><span class="t2">Paste once into Codex config</span></span><span class="stat"><button class="btn sm" data-act="copy" data-copy="notify" ${st ? '' : 'disabled'}>${ic('copy', 'sm')}<span>Copy</span></button></span></div>`;
   const title = s === 'done' ? `${esc(name)} is ready` : `Set up Awaito for ${esc(name)}`;
   const sub = s === 'done' ? 'Next, pick an agent session and turn it into a card for its pull&nbsp;request.'
-    : 'Awaito reads your agent sessions on this Mac and drafts one card for each pull&nbsp;request.';
+    : `Awaito reads your agent sessions on ${HOST} and drafts one card for each pull&nbsp;request.`;
   const body = `
     <div class="headrow">${backBtn('to-sessions', 'Back to sessions')}<div class="head"><h1>${title}</h1><p class="sub">${sub}</p></div></div>
-    <div class="g2"><div><p class="sec-l">Found on this Mac</p><div class="list">${tools.html}</div></div>
+    <div class="g2"><div><p class="sec-l">Found on ${HOST}</p><div class="list">${tools.html}</div></div>
       <div><p class="sec-l">Added to this repo</p><div class="list">${add}</div></div></div>`
     + (S.setupErr ? fine('alert', esc(nb(S.setupErr)), true)
       : s === 'done' ? fine('check', 'Commit the new files when you are&nbsp;ready.') : fine('shield', 'Nothing else in this repo&nbsp;changes.'));
@@ -617,7 +621,7 @@ function scrSessions() {
     : loading && loading < repos.length ? fine('cycle', `Reading ${plural(loading, 'more repo', 'more repos')}`)
     : blind ? fine('alert', esc(nb(`No signed-in GitHub account can see ${blind.owner_repo}. Run gh auth login with an account that can.`)), true)
     : prsErr ? fine('alert', esc(nb(`Pull requests are hidden for ${prsErr[0].name}: ${prsErr[1]}`)), true)
-    : fine('lock', 'Read from this Mac. Nothing leaves it until you&nbsp;post.');
+    : fine('lock', `Read from ${HOST}. Nothing leaves it until you&nbsp;post.`);
   return { w: PW, html: prog(1) + `<div class="pbody"><div class="headrow"><div class="head"><h1>Pick a session to share</h1><p class="sub">${headSub()}</p></div>${headActs()}</div>${body}${foot}</div>`, dock: d };
 }
 /* paints from data landing are coalesced: at most one per frame, rows only when that is enough */
@@ -833,7 +837,7 @@ function scrPost() {
   const rows = steps.map(([t, d], i) => `<div class="row"><span class="dot ${done > i ? 'ok' : done === i ? 'pulse' : ''}"></span><span class="t1">${t}</span><span class="t2">${d}</span></div>`).join('');
   let body;
   if (posting) {
-    const left = `<div class="post"><span class="ring busy"><span class="dot pulse"></span></span><div class="head flush"><h1>${S.updated ? 'Updating' : 'Posting to'} PR #${n}</h1><p class="sub">This takes a few&nbsp;seconds.</p></div>${fine('lock', 'Only the card text leaves this&nbsp;Mac.')}</div>`;
+    const left = `<div class="post"><span class="ring busy"><span class="dot pulse"></span></span><div class="head flush"><h1>${S.updated ? 'Updating' : 'Posting to'} PR #${n}</h1><p class="sub">This takes a few&nbsp;seconds.</p></div>${fine('lock', `Only the card text leaves ${HOST_NB}.`)}</div>`;
     body = `<div class="g2">${left}<div><p class="sec-l">Steps</p><div class="list steps">${rows}</div></div></div>`;
   } else {
     const p = S.posted, ev = evItems(S.card), now = hm(new Date());
