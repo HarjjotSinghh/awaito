@@ -552,3 +552,8 @@ div.sec-l{min-height:28px}
 .pmenu .psearch{margin-bottom:8px}
 .pmenu .psearch+.pscroll{border-top:1px solid var(--line)}
 .pmenu .mi .go{justify-self:end}
+.pmenu .mi:not(.pp){column-gap:8px}
+.pmenu .mi .hint{font-size:13px}
+.pmenu.narrow .mi:not(.pp):not([data-act="cal-open"]){grid-template-columns:16px 20px minmax(0,1fr)}
+.pmenu.narrow .mi:not(.pp)>.ck,.pmenu.narrow .mi:not(.pp)>.ic{grid-row:span 2}
+.pmenu.narrow .mi:not(.pp) .hint{grid-column:3;text-align:left;line-height:1.3}

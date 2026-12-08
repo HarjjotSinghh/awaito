@@ -998,6 +998,9 @@ function placePick() {
   const mw = Math.round(S.calOn ? Math.max(264, r.width) : r.width);
   m.style.width = `${mw}px`;
   m.style.left = `${Math.round(Math.min(r.left, w.right - 12 - mw) - w.left)}px`; m.style.right = 'auto';
+  /* a narrow chip: hints that would be cut drop under their date instead */
+  m.classList.remove('narrow');
+  if ([...m.querySelectorAll('.mi .hint')].some(x => x.scrollWidth > x.clientWidth + 1)) m.classList.add('narrow');
   const need = m.scrollHeight, down = need <= below || below >= above, room = Math.max(160, Math.floor(down ? below : above));
   const h = Math.min(need, room);
   m.style.maxHeight = `${room}px`;
