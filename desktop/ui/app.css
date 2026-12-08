@@ -439,7 +439,7 @@ div.sec-l{min-height:28px}
 
 /* ---------- Windows: the app draws its own title bar controls (decorations off) ---------- */
 .wctl[hidden]{display:none}
-:root[data-os="win"] .tbar{padding-right:0}
+:root[data-os="win"] .tbar{padding:0}
 :root[data-os="win"] .tbar .lead{width:0}
 :root[data-os="win"] .where{grid-column:3;grid-row:1;margin-right:146px}
 .wctl{grid-column:3;grid-row:1;justify-self:end;align-self:stretch;display:flex}
