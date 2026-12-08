@@ -7,9 +7,35 @@ const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const ic = (id, cls = '') => `<svg class="ic ${cls}" aria-hidden="true"><use href="#i-${id}"/></svg>`;
-const mark = a => ic(a, 'sm');
+/* Agent logos are real brand marks (filled, b-* symbols); every other icon is a stroked line icon. */
+const BRANDS = new Set(['claude', 'codex', 'cursor', 'gemini', 'copilot', 'opencode', 'amp', 'cline', 'windsurf', 'kiro', 'roo', 'goose', 'kilo']);
+const brand = (a, cls = '') => BRANDS.has(a) ? `<svg class="ic brand ${cls}" aria-hidden="true"><use href="#b-${a}"/></svg>` : ic('term', cls);
+const mark = a => BRANDS.has(a) ? brand(a, 'sm') : ic(a, 'sm');
 const RET = '<kbd aria-label="Enter"><svg class="kk"><use href="#k-ret"/></svg></kbd>';
-const CMD = '<kbd aria-label="Command"><svg class="kk"><use href="#k-cmd"/></svg></kbd>';
+/* Which computer the copy names: the sessions are read from this machine, whatever the OS. */
+const OS = /Windows/i.test(navigator.userAgent) ? 'win' : /Mac/i.test(navigator.userAgent) ? 'mac' : 'other';
+const HOST = { win: 'this PC', mac: 'this Mac', other: 'this computer' }[OS];
+const HOST_NB = HOST.replace(' ', '&nbsp;');
+document.documentElement.dataset.os = OS;
+function winCall(fn) {
+  const w = window.__TAURI__ && window.__TAURI__.window;
+  if (w) w.getCurrentWindow()[fn]().catch(() => {});
+}
+function paintWinCtl(max) {
+  const c = $('#wctl'); if (!c) return;
+  c.hidden = false;
+  const btn = (act, glyph, label, cls = '') => `<button class="wc ${cls}" data-act="${act}" aria-label="${label}" tabindex="-1"><svg aria-hidden="true"><use href="#w-${glyph}"/></svg></button>`;
+  c.innerHTML = btn('win-min', 'min', 'Minimize') + btn('win-max', max ? 'restore' : 'max', max ? 'Restore' : 'Maximize') + btn('win-close', 'close', 'Close', 'x');
+}
+function initWinCtl() {
+  if (OS !== 'win') return;
+  const w = window.__TAURI__ && window.__TAURI__.window; if (!w) return;
+  const win = w.getCurrentWindow();
+  const sync = () => win.isMaximized().then(paintWinCtl).catch(() => paintWinCtl(false));
+  paintWinCtl(false); sync();
+  win.onResized(sync).catch(() => {});
+}
+const CMD = OS === 'mac' ? '<kbd aria-label="Command"><svg class="kk"><use href="#k-cmd"/></svg></kbd>' : '<kbd aria-label="Control">Ctrl</kbd>';
 const reduce = matchMedia('(prefers-reduced-motion: reduce)');
 /* no lone last word: join the last two words with a no-break space */
 const nb = t => String(t).replace(/ (\S+)$/, ' $1');
@@ -54,6 +80,8 @@ const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 /* ---------- State ---------- */
 const S = {
   screen: 'sessions',
+  /* the owner whose login picker is open, or null */
+  lmenu: null,
   /* the inbox: repos grouped by GitHub owner, muted ones apart */
   inbox: { groups: [], muted: [] }, scanned: false, scanning: true, scanErr: '',
   view: 'all', ownerLogins: {}, access: null, setupSt: {}, menu: false, adding: false,
@@ -270,7 +298,8 @@ function loginChip(owner) {
   /* no signed-in login sees this owner: the rows say so, a chip would only mislead */
   if (!cur || (S.access && !opts.length && !S.ownerLogins[lc(owner)])) return '';
   if (opts.length < 2) return `<span class="lg">@${esc(cur)}</span>`;
-  return `<button class="cyc sm" data-act="login" data-owner="${esc(owner)}" aria-label="Change the GitHub login for ${esc(owner)}">@${esc(cur)}${ic('cycle', 'sm')}</button>`;
+  const open = S.lmenu && lc(S.lmenu) === lc(owner);
+  return `<button class="cyc sm" data-act="login" data-owner="${esc(owner)}" aria-haspopup="menu" aria-expanded="${!!open}" aria-label="GitHub login for ${esc(owner)}: @${esc(cur)}">@${esc(cur)}${ic('chev', 'sm')}</button>`;
 }
 function menuRepo(r) {
   const cur = S.view === `repo:${r.root}`;
@@ -331,9 +360,25 @@ async function setPref(root, kind, on) {
   try { takeInbox(await invoke('set_repo_pref', { root, kind, on })); } catch (e) { /* the next scan repaints the truth */ }
   if (S.screen === 'sessions') { render(false); loadView(); }
 }
-function cycleLogin(owner) {
+/* The login picker: a small menu under the chip that lists every login that sees this owner. */
+function toggleLoginMenu(owner, btn) {
+  const m = $('#lmenu');
+  if (!owner || (S.lmenu && lc(S.lmenu) === lc(owner))) { S.lmenu = null; m.hidden = true; return syncLoginChips(); }
   const opts = ownerLogins(owner); if (opts.length < 2) return;
-  const cur = shownLogin({ owner }), next = opts[(opts.findIndex(l => lc(l) === lc(cur)) + 1) % opts.length];
+  const cur = lc(shownLogin({ owner }));
+  S.lmenu = owner;
+  m.innerHTML = `<p class="mlab">Post as</p>` + opts.map(l => `<div class="mrow" aria-current="${lc(l) === cur}"><button class="mi" role="menuitemradio" aria-checked="${lc(l) === cur}" data-act="pick-login" data-owner="${esc(owner)}" data-login="${esc(l)}">${lc(l) === cur ? ic('check', 'sm') : '<span></span>'}<span class="t1">@${esc(l)}</span></button></div>`).join('');
+  m.hidden = false;
+  const r = btn.getBoundingClientRect(), w = $('#win').getBoundingClientRect();
+  m.style.top = `${Math.round(r.bottom - w.top + 6)}px`;
+  m.style.right = `${Math.round(w.right - r.right)}px`;
+  syncLoginChips();
+  const first = m.querySelector('[aria-checked="true"]') || m.querySelector('button'); if (first) first.focus();
+}
+function syncLoginChips() { $$('[data-act="login"]').forEach(b => b.setAttribute('aria-expanded', String(!!S.lmenu && lc(S.lmenu) === lc(b.dataset.owner)))); }
+function setLogin(owner, next) {
+  toggleLoginMenu(null);
+  if (!next || lc(next) === lc(shownLogin({ owner }))) return;
   S.ownerLogins[lc(owner)] = next;
   paintMenu();
   if (S.screen === 'sessions') { render(false); loadView(); }
@@ -390,10 +435,10 @@ function toolRows() {
   const rows = [
     ['claude', 'Claude Code', ag('claude')],
     ['codex', 'Codex', ag('codex')],
-  ].map(([i, t, a]) => [i, t, a && a.installed ? 'Its sessions are on this Mac' : 'Not found on this Mac', a && a.installed ? 'ok' : '', a && a.installed ? 'Found' : 'Not found']);
+  ].map(([i, t, a]) => [i, t, a && a.installed ? `Its sessions are on ${HOST}` : `Not found on ${HOST}`, a && a.installed ? 'ok' : '', a && a.installed ? 'Found' : 'Not found']);
   const gh = !st ? ['', 'Not found'] : st.gh_login ? ['ok', 'Signed in'] : st.gh_available ? ['warn', 'Signed out'] : ['', 'Not found'];
-  rows.push(['term', 'GitHub CLI', st && st.gh_login ? `Signed in as @${st.gh_login}` : st && st.gh_available ? 'Run gh auth login first' : 'Not found on this Mac', gh[0], gh[1]]);
-  const html = rows.map(([i, t, s, k, ok]) => `<div class="row"><span class="disc">${mark(i)}</span><span><span class="t1">${t}</span><span class="t2">${looking ? 'Looking on this&nbsp;Mac' : esc(s)}</span></span>
+  rows.push(['term', 'GitHub CLI', st && st.gh_login ? `Signed in as @${st.gh_login}` : st && st.gh_available ? 'Run gh auth login first' : `Not found on ${HOST}`, gh[0], gh[1]]);
+  const html = rows.map(([i, t, s, k, ok]) => `<div class="row"><span class="disc">${mark(i)}</span><span><span class="t1">${t}</span><span class="t2">${looking ? `Looking on ${HOST_NB}` : esc(s)}</span></span>
     <span class="stat">${looking ? '<span class="dot pulse"></span>Looking' : `<span class="dot ${k}"></span>${ok}`}</span></div>`).join('');
   return { html, found: looking ? 0 : rows.filter(r => r[3] === 'ok').length };
 }
@@ -411,10 +456,10 @@ function scrSetup() {
     <div class="row"><span class="disc">${ic('paste', 'sm')}</span><span><span class="t1">Codex line</span><span class="t2">Paste once into Codex config</span></span><span class="stat"><button class="btn sm" data-act="copy" data-copy="notify" ${st ? '' : 'disabled'}>${ic('copy', 'sm')}<span>Copy</span></button></span></div>`;
   const title = s === 'done' ? `${esc(name)} is ready` : `Set up Awaito for ${esc(name)}`;
   const sub = s === 'done' ? 'Next, pick an agent session and turn it into a card for its pull&nbsp;request.'
-    : 'Awaito reads your agent sessions on this Mac and drafts one card for each pull&nbsp;request.';
+    : `Awaito reads your agent sessions on ${HOST} and drafts one card for each pull&nbsp;request.`;
   const body = `
     <div class="headrow">${backBtn('to-sessions', 'Back to sessions')}<div class="head"><h1>${title}</h1><p class="sub">${sub}</p></div></div>
-    <div class="g2"><div><p class="sec-l">Found on this Mac</p><div class="list">${tools.html}</div></div>
+    <div class="g2"><div><p class="sec-l">Found on ${HOST}</p><div class="list">${tools.html}</div></div>
       <div><p class="sec-l">Added to this repo</p><div class="list">${add}</div></div></div>`
     + (S.setupErr ? fine('alert', esc(nb(S.setupErr)), true)
       : s === 'done' ? fine('check', 'Commit the new files when you are&nbsp;ready.') : fine('shield', 'Nothing else in this repo&nbsp;changes.'));
@@ -541,7 +586,7 @@ function sessRow(r, i, multi) {
         <span class="t2">${r.checks}</span>`;
   return `
     <div class="row srow" role="option" data-i="${i}" aria-selected="${i === S.sel}">
-      <span class="disc ag">${ic(s.agent === 'codex' ? 'codex' : 'claude', 'ag')}</span>
+      <span class="disc ag">${brand(s.agent || 'claude', 'ag')}</span>
       <span class="cl"><span class="t1">${esc(s.summary || 'Untitled session')}</span>${t2}</span>
       <span class="cl"><span class="l1 prl">${prl}</span>${diff}</span>
       <span class="rt">${rt}</span>
@@ -617,7 +662,7 @@ function scrSessions() {
     : loading && loading < repos.length ? fine('cycle', `Reading ${plural(loading, 'more repo', 'more repos')}`)
     : blind ? fine('alert', esc(nb(`No signed-in GitHub account can see ${blind.owner_repo}. Run gh auth login with an account that can.`)), true)
     : prsErr ? fine('alert', esc(nb(`Pull requests are hidden for ${prsErr[0].name}: ${prsErr[1]}`)), true)
-    : fine('lock', 'Read from this Mac. Nothing leaves it until you&nbsp;post.');
+    : fine('lock', `Read from ${HOST}. Nothing leaves it until you&nbsp;post.`);
   return { w: PW, html: prog(1) + `<div class="pbody"><div class="headrow"><div class="head"><h1>Pick a session to share</h1><p class="sub">${headSub()}</p></div>${headActs()}</div>${body}${foot}</div>`, dock: d };
 }
 /* paints from data landing are coalesced: at most one per frame, rows only when that is enough */
@@ -833,7 +878,7 @@ function scrPost() {
   const rows = steps.map(([t, d], i) => `<div class="row"><span class="dot ${done > i ? 'ok' : done === i ? 'pulse' : ''}"></span><span class="t1">${t}</span><span class="t2">${d}</span></div>`).join('');
   let body;
   if (posting) {
-    const left = `<div class="post"><span class="ring busy"><span class="dot pulse"></span></span><div class="head flush"><h1>${S.updated ? 'Updating' : 'Posting to'} PR #${n}</h1><p class="sub">This takes a few&nbsp;seconds.</p></div>${fine('lock', 'Only the card text leaves this&nbsp;Mac.')}</div>`;
+    const left = `<div class="post"><span class="ring busy"><span class="dot pulse"></span></span><div class="head flush"><h1>${S.updated ? 'Updating' : 'Posting to'} PR #${n}</h1><p class="sub">This takes a few&nbsp;seconds.</p></div>${fine('lock', `Only the card text leaves ${HOST_NB}.`)}</div>`;
     body = `<div class="g2">${left}<div><p class="sec-l">Steps</p><div class="list steps">${rows}</div></div></div>`;
   } else {
     const p = S.posted, ev = evItems(S.card), now = hm(new Date());
@@ -1108,7 +1153,8 @@ document.addEventListener('click', e => {
   const t = e.target;
   const b = t.closest('button');
   /* a click anywhere outside the switcher closes it */
-  if (S.menu && !t.closest('#menu') && !(b && b.dataset.act === 'menu')) toggleMenu(false);
+  if (S.lmenu && !t.closest('#lmenu') && !(b && b.dataset.act === 'login')) toggleLoginMenu(null);
+  if (S.menu && !t.closest('#menu') && !t.closest('#lmenu') && !(b && b.dataset.act === 'menu')) toggleMenu(false);
   const row = t.closest('.srow:not(.sk)');
   if (row) { S.sel = +row.dataset.i; paintSel(); return openRow(S.sel); }
   if (!b || b.disabled) return;
@@ -1117,7 +1163,11 @@ document.addEventListener('click', e => {
   if (a === 'menu') return toggleMenu();
   if (a === 'view') return setView(b.dataset.to);
   if (a === 'pin' || a === 'mute') return setPref(b.dataset.root, a, b.dataset.on === 'true');
-  if (a === 'login') return cycleLogin(b.dataset.owner);
+  if (a === 'login') return toggleLoginMenu(b.dataset.owner, b);
+  if (a === 'pick-login') return setLogin(b.dataset.owner, b.dataset.login);
+  if (a === 'win-min') return winCall('minimize');
+  if (a === 'win-max') return winCall('toggleMaximize');
+  if (a === 'win-close') return winCall('close');
   if (a === 'add') return addRepo();
   if (a === 'setup') return goSetup(b.dataset.root);
   if (a === 'bulk') return goBulk(b.dataset.owner);
@@ -1150,6 +1200,14 @@ document.addEventListener('input', e => {
 });
 document.addEventListener('keydown', e => {
   viaKey = true; setTimeout(() => { viaKey = false; }, 0);
+  if (S.lmenu) {
+    if (e.key === 'Escape') { e.preventDefault(); const o = S.lmenu; toggleLoginMenu(null); const c = $(`[data-act="login"][data-owner="${CSS.escape(o)}"]`); if (c) c.focus(); return; }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault(); const bs = $$('#lmenu button'), i = bs.indexOf(document.activeElement);
+      const n = e.key === 'ArrowDown' ? (i + 1) % bs.length : (i - 1 + bs.length) % bs.length; if (bs[n]) bs[n].focus();
+    }
+    return;
+  }
   if (S.menu) { if (e.key === 'Escape') { e.preventDefault(); toggleMenu(false); } return; }
   const inField = e.target.matches('input, textarea');
   const onBtn = e.target.matches('button');
@@ -1183,7 +1241,10 @@ function setTheme() { document.documentElement.dataset.theme = dark.matches ? 'd
 function setWidth() { document.documentElement.dataset.w = window.innerWidth >= 1200 ? '1280' : '1024'; }
 dark.addEventListener('change', () => { setTheme(); refit(); });
 window.addEventListener('resize', () => { setWidth(); refit(); });
-setTheme(); setWidth();
+setTheme(); setWidth(); initWinCtl();
+/* the login picker is placed under its chip, so any scroll or resize closes it */
+document.addEventListener('scroll', e => { if (S.lmenu && !(e.target.closest && e.target.closest('#lmenu'))) toggleLoginMenu(null); }, true);
+window.addEventListener('resize', () => { if (S.lmenu) toggleLoginMenu(null); });
 
 /* boot: paint the inbox from the last scan at once, then scan again (cached by file time), then read
    setup states and which GitHub login sees each repo in the background */
