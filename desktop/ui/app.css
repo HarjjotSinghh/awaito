@@ -427,3 +427,24 @@ div.sec-l{min-height:28px}
 .flist code{font-family:var(--mono);font-size:var(--fs-sm);overflow-wrap:anywhere;text-align:left}
 .flist .ic{flex:none}
 .flist .more{color:var(--fg-3);font-size:var(--fs-sm)}
+
+/* ---------- Agent logos: filled brand marks, not line icons ---------- */
+.ic.brand{fill:currentColor;stroke:none}
+
+/* ---------- Login picker: a menu under the @login chip ---------- */
+.lmenu{z-index:12;width:auto;min-width:220px;max-width:320px}
+.lmenu .mi{grid-template-columns:16px minmax(0,1fr)}
+.lmenu .mi .ic{color:var(--fg-2)}
+.cyc.sm[aria-expanded="true"]{color:var(--fg);border-color:var(--line-2)}
+
+/* ---------- Windows: the app draws its own title bar controls (decorations off) ---------- */
+.wctl[hidden]{display:none}
+:root[data-os="win"] .tbar{padding-right:0}
+:root[data-os="win"] .tbar .lead{width:0}
+:root[data-os="win"] .where{grid-column:3;grid-row:1;margin-right:146px}
+.wctl{grid-column:3;grid-row:1;justify-self:end;align-self:stretch;display:flex}
+.wc{width:46px;height:100%;display:grid;place-items:center;color:var(--fg-2)}
+.wc svg{width:10px;height:10px;fill:none;stroke:currentColor;stroke-width:1}
+.wc:hover{background:var(--raise);color:var(--fg)}
+.wc.x:hover{background:#c42b1c;color:#fff}
+.wc:active{opacity:.8}
