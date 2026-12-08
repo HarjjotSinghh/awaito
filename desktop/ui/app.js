@@ -894,18 +894,29 @@ function goFolders() {
 /* the list changed: look for repos again with the new folders */
 async function rescanFolders() {
   S.fDirty = false;
+  const before = allRepos().map(r => r.root).join('\n');
   try {
     takeInbox(await invoke('discover')); S.scanErr = '';
   } catch (e) { S.scanErr = `Could not look for repos: ${errText(e)}`; }
   /* an open card keeps the rows it was opened from; they go stale and are read again later */
   if (S.screen !== 'card' && S.screen !== 'stale') dropRepoData();
   if (S.screen === 'sessions') goSessions();
+  /* repos the new folders revealed get the same setup and access reads as repos found at launch */
+  if (allRepos().map(r => r.root).join('\n') !== before) {
+    loadAccess(false);
+    await loadSetupStates();
+    if (S.screen === 'sessions') render(false);
+  }
 }
 function leaveFolders() {
   goSessions();
   if (S.fDirty) rescanFolders();
 }
-function takeFolders(rows) { S.folders = rows || []; S.fDirty = true; }
+/* a change that lands after the user left the folders screen rescans at once, since leaving saw nothing to do */
+function takeFolders(rows) {
+  S.folders = rows || []; S.fDirty = true;
+  if (S.screen !== 'folders') rescanFolders();
+}
 async function addFolder(agent) {
   if (S.fAdding) return;
   S.fAdding = agent; S.fErr = ''; render(false);
