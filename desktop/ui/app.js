@@ -641,7 +641,7 @@ function headSub() {
 function headActs() {
   const k = viewKind(), repos = viewRepos();
   const fl = { all: 'All agents', claude: 'Claude Code', codex: 'Codex' }[S.filter];
-  const filter = rowsAll().length ? `<button class="cyc" data-act="filter" aria-label="Change agent filter">${esc(fl)}${ic('cycle', 'sm')}</button>` : '';
+  const filter = rowsAll().length ? `<button class="cyc" data-act="filter" aria-label="Change agent filter">${S.filter === 'all' ? '' : mark(S.filter)}${esc(fl)}${ic('cycle', 'sm')}</button>` : '';
   let setup = '';
   if (k === 'repo' && repos[0] && S.setupSt[repos[0].root] && !isReady(repos[0].root)) setup = `<button class="btn" data-act="setup" data-root="${esc(repos[0].root)}">Set up this repo</button>`;
   if (k === 'owner' && repos.some(r => S.setupSt[r.root] && !isReady(r.root))) setup = `<button class="btn" data-act="bulk" data-owner="${esc(viewLabel())}">Set up all repos in ${esc(viewLabel())}</button>`;
@@ -1135,7 +1135,7 @@ const FSRC = { default: 'Default folder', shell: 'From your shell profile', adde
 /* the folders searched, for the empty states, with a way to change them */
 function searched() {
   const on = S.folders.filter(f => f.on);
-  const shown = on.slice(0, 4).map(f => `<li>${ic(f.agent, 'sm')}<code>${esc(f.path)}</code></li>`).join('');
+  const shown = on.slice(0, 4).map(f => `<li>${mark(f.agent)}<code>${esc(f.path)}</code></li>`).join('');
   const more = on.length > 4 ? `<li class="more">and ${plural(on.length - 4, 'more folder', 'more folders')}</li>` : '';
   return `${shown || more ? `<ul class="flist">${shown}${more}</ul>` : ''}<button class="btn" data-act="folders">${ic('folder', 'sm')}<span>Change folders</span></button>`;
 }
@@ -1144,7 +1144,7 @@ function folderRow(f, i) {
   const act = f.source === 'shell' ? `<button class="btn" data-act="shell-folder" data-i="${i}">${f.on ? 'Turn off' : 'Turn on'}</button>`
     : f.source === 'added' ? `<button class="btn" data-act="rm-folder" data-i="${i}">Remove</button>`
     : '<span class="stat">Always on</span>';
-  return `<div class="row frow2${f.on ? '' : ' off'}"><span class="disc">${ic(f.agent, 'sm')}</span><span><code class="t1 fp">${esc(f.path)}</code><span class="t2">${FSRC[f.source] || ''}${note}</span></span>${act}</div>`;
+  return `<div class="row frow2${f.on ? '' : ' off'}"><span class="disc">${mark(f.agent)}</span><span><code class="t1 fp">${esc(f.path)}</code><span class="t2">${FSRC[f.source] || ''}${note}</span></span>${act}</div>`;
 }
 function scrFolders() {
   const col = agent => {
