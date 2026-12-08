@@ -1325,6 +1325,7 @@ function alignCols() {
 }
 function pvEnd(t) {
   t.classList.toggle('end', t.scrollTop + t.clientHeight >= t.scrollHeight - 2);
+  t.classList.toggle('moved', t.scrollTop > 4);
   const pill = t.parentElement && t.parentElement.querySelector('.pv-more'); if (!pill) return;
   const lis = [...t.querySelectorAll('li')];
   if (!lis.length) { pill.innerHTML = 'Scroll for the&nbsp;rest'; return; }

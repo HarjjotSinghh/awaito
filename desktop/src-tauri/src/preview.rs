@@ -101,7 +101,7 @@ pub fn render_markdown(md: &str) -> String {
                 let (icon, title) = alert_title(kind);
                 events.push(Event::InlineHtml(
                     format!(
-                        "<p class=\"markdown-alert-title\"><svg class=\"gi\" aria-hidden=\"true\"><use href=\"#{icon}\"></use></svg>{title}</p>"
+                        "<p class=\"markdown-alert-title\"><svg class=\"ic gi\" aria-hidden=\"true\"><use href=\"#{icon}\"></use></svg>{title}</p>"
                     )
                     .into(),
                 ));
