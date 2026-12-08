@@ -1036,7 +1036,7 @@ function closePick(refocus) {
 function syncPickChips() { $$('[data-act="wait"],[data-act="date"],[data-act="filter"]').forEach(b => b.setAttribute('aria-expanded', String(S.pick === b.dataset.act))); }
 function setPick(v) {
   const k = S.pick, c = S.card; if (!k) return;
-  if (k === 'filter') { closePick(true); if (S.filter !== v) { S.filter = v; S.sel = 0; render(false); const b = $('[data-act="filter"]'); if (b) b.focus(); } return; }
+  if (k === 'filter') { closePick(true); if (S.filter !== v) { if (S.filter === 'all') S.fMinH = panel.offsetHeight; if (v === 'all') S.fMinH = 0; S.filter = v; S.sel = 0; render(false); const b = $('[data-act="filter"]'); if (b) b.focus(); } return; }
   if (!c) return;
   const field = k === 'wait' ? 'waiting_on' : 'expected_result_date';
   closePick(true);
@@ -1336,7 +1336,7 @@ document.addEventListener('scroll', e => { if (e.target.id === 'pvb') pvEnd(e.ta
 /* keyboard actions repaint in place: no fade, no resize motion */
 let viaKey = false;
 function render(fade) {
-  if (S.pick && S.screen !== 'card') closePick();
+  if (S.pick && S.screen !== (S.pick === 'filter' ? 'sessions' : 'card')) closePick();
   const key = S.screen + (S.screen === 'card' ? S.phase : '');
   const out = { setup: scrSetup, bulk: scrBulk, sessions: scrSessions, card: scrCard, stale: scrStale, folders: scrFolders }[S.screen]();
   const fromW = panel.offsetWidth, fromH = panel.offsetHeight;
@@ -1349,7 +1349,9 @@ function render(fade) {
   pin.style.width = w + 'px';
   pin.style.height = 'auto';
   fitCard();
-  const h = Math.min(pin.offsetHeight + 2, maxH());
+  let h = Math.min(pin.offsetHeight + 2, maxH());
+  /* a filtered list keeps the panel's unfiltered height, so the filter chip stays under the pointer */
+  if (S.screen === 'sessions' && S.filter !== 'all' && S.fMinH) h = Math.max(h, Math.min(S.fMinH, maxH()));
   snapPv();
   pin.style.height = '100%';
   if (fade !== false && !viaKey && key !== lastScreen) { pin.classList.remove('enter'); void pin.offsetWidth; pin.classList.add('enter'); }
@@ -1357,6 +1359,7 @@ function render(fade) {
   panel.style.transition = 'none'; panel.style.width = fromW + 'px'; panel.style.height = fromH + 'px'; void panel.offsetWidth;
   if (!viaKey && !reduce.matches) panel.style.transition = '';
   panel.style.width = (w + 2) + 'px'; panel.style.height = h + 'px';
+  if (S.pick === 'filter') placePick();
 }
 function refit() { render(false); }
 
