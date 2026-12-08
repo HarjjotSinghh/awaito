@@ -383,7 +383,10 @@ mod tests {
         let mut cache = DiscoveryCache::default();
         assert_eq!(discover_repos(&opts, &mut cache).len(), 1);
         // Same mtime: the cached cwd wins over the file, so the file is not read again.
-        let key = f.parent().unwrap().to_string_lossy().into_owned();
+        // One project folder, one cache entry. Read its key back rather than rebuilding it: on Windows the
+        // test's "projects/a" join mixes separators, so a rebuilt string would not match.
+        assert_eq!(cache.claude.len(), 1);
+        let key = cache.claude.keys().next().unwrap().clone();
         let other = t.join("elsewhere");
         fs::create_dir_all(other.join(".git")).unwrap();
         cache.claude.get_mut(&key).unwrap().cwd = Some(other.to_string_lossy().into_owned());
