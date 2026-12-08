@@ -92,18 +92,35 @@ function viewLabel() {
   return 'All repos';
 }
 const activeLogin = () => { const a = S.access && S.access.logins.find(l => l.active); return a ? a.login : null; };
-/* the login that posts for a repo: the user's pick for its owner, else the one that can see it */
+/* the login that reads and posts for a repo: the user's pick for its owner when that login can see this
+   repo, else the active login when it can, else the first login that can */
 function loginFor(repo) {
   if (!repo || !repo.owner) return null;
-  const k = lc(repo.owner);
-  return S.ownerLogins[k] || (S.access && S.access.defaults[k]) || null;
+  const k = lc(repo.owner), pick = S.ownerLogins[k] || (S.access && S.access.defaults[k]) || null;
+  const a = accessOf(repo);
+  if (!a || !a.logins.length) return pick;
+  const sees = l => !!l && a.logins.some(x => lc(x) === lc(l));
+  if (sees(pick)) return pick;
+  const act = activeLogin();
+  return sees(act) ? act : a.logins[0];
 }
 const shownLogin = repo => loginFor(repo) || activeLogin();
 function accessOf(repo) {
   if (!S.access || !repo || !repo.owner_repo) return null;
   return S.access.repos.find(a => lc(a.owner_repo) === lc(repo.owner_repo)) || null;
 }
-const noAccess = repo => { const a = accessOf(repo); return !!(a && !a.logins.length); };
+/* no login sees it, as far as gh answered: a failed or pending check is not "no access" */
+const noAccess = repo => {
+  const a = accessOf(repo);
+  return !!(a && !a.logins.length && !(a.unknown || []).length && !a.pending && !S.access.error);
+};
+/* the PRs of a repo are read only once its login is known, so a late answer never reads them twice */
+function accessLanded(repo) {
+  if (!repo.owner_repo || S.accessFailed) return true;
+  if (!S.access) return false;
+  const a = accessOf(repo);
+  return a ? !a.pending : !S.access.busy;
+}
 /* logins that can see any repo of an owner, in gh's order */
 function ownerLogins(owner) {
   if (!S.access) return [];
@@ -126,27 +143,42 @@ const RD = {};
 let active = 0; const waitq = [];
 const slot = () => active < 4 ? (active++, Promise.resolve()) : new Promise(r => waitq.push(r));
 const free = () => { const n = waitq.shift(); if (n) n(); else active--; };
+/* sessions load at once; open PRs wait for access (ensurePrs), so they are read once, as the right login */
 function ensureRepo(repo, limit) {
-  const d = RD[repo.root], login = loginFor(repo);
-  if (d && d.limit >= limit && d.login === login && d.state !== 'error') return d.p;
-  const nd = RD[repo.root] = { state: 'loading', sessions: [], prs: [], prsErr: '', err: '', limit, login, p: null };
+  const old = RD[repo.root];
+  if (old && old.limit >= limit && old.state !== 'error') return old.p;
+  const nd = RD[repo.root] = {
+    state: 'loading', sessions: [], err: '', limit, p: null,
+    prs: old ? old.prs : [], prsErr: old ? old.prsErr : '', prsDone: old ? old.prsDone : false, prsLogin: old ? old.prsLogin : undefined, pp: old ? old.pp : null,
+  };
   nd.p = (async () => {
     await slot();
-    try {
-      const [sessions, prs] = await Promise.all([
-        invoke('sessions', { root: repo.root, limit }),
-        repo.owner_repo ? invoke('open_prs', { root: repo.root, login }).catch(e => { nd.prsErr = errText(e); return []; }) : Promise.resolve([]),
-      ]);
-      nd.sessions = sessions; nd.prs = prs; nd.state = 'ok';
-    } catch (e) { nd.state = 'error'; nd.err = errText(e); } finally { free(); }
+    try { nd.sessions = await invoke('sessions', { root: repo.root, limit }); nd.state = 'ok'; } catch (e) { nd.state = 'error'; nd.err = errText(e); } finally { free(); }
   })();
   return nd.p;
+}
+function ensurePrs(repo) {
+  const d = RD[repo.root]; if (!d) return null;
+  if (!repo.owner_repo) { d.prsDone = true; return Promise.resolve(); }
+  if (!accessLanded(repo)) return null;
+  const login = loginFor(repo);
+  if (d.pp && d.prsLogin === login) return d.pp;
+  d.prsLogin = login;
+  const p = d.pp = (async () => {
+    await slot();
+    try {
+      const prs = await invoke('open_prs', { root: repo.root, login });
+      const t = RD[repo.root]; if (t && t.pp === p) { t.prs = prs; t.prsErr = ''; }
+    } catch (e) { const t = RD[repo.root]; if (t && t.pp === p) { t.prs = []; t.prsErr = errText(e); } } finally { free(); const t = RD[repo.root]; if (t && t.pp === p) t.prsDone = true; }
+  })();
+  return p;
 }
 const dropRepoData = () => { Object.keys(RD).forEach(k => delete RD[k]); S.diffs = {}; };
 
 /* ---------- Derived: sessions matched to pull requests ---------- */
 function repoRows(repo) {
   const d = RD[repo.root]; if (!d || d.state !== 'ok') return [];
+  if (!d.prsDone) return d.sessions.filter(s => !s.error).map(s => ({ s, pr: null, card: null, older: false, status: { k: '', t: '' }, need: false, checks: '', repo, key: '', wait: true }));
   const byRef = new Map(d.prs.map(p => [p.head_ref, p]));
   const seen = new Set(), blind = noAccess(repo);
   return d.sessions.filter(s => !s.error).map(s => {
@@ -301,6 +333,7 @@ async function addRepo() {
     S.adding = false; S.menu = false;
     if (a) {
       takeInbox(a.inbox); S.view = `repo:${a.root}`; paintMenu();
+      loadAccess(false);
       await loadSetupStates();
       if (!isReady(a.root)) return goSetup(a.root);
       return goSessions();
@@ -312,12 +345,21 @@ async function loadSetupStates() {
   const roots = allRepos().map(r => r.root); if (!roots.length) return;
   try { (await invoke('setup_states', { roots })).forEach(s => { S.setupSt[s.root] = s; }); } catch (e) { /* states stay unknown */ }
 }
-async function loadAccess() {
-  try { S.access = await invoke('repo_access'); } catch (e) { S.access = null; return; }
+/* access answers come from a cache at once and refresh in the background: ask again while it runs.
+   A failed call leaves access unknown, and PRs are then read as gh's active login. */
+let accessTimer = 0, accessAt = 0;
+async function loadAccess(force) {
+  accessAt = Date.now(); clearTimeout(accessTimer);
+  try {
+    const a = await invoke('repo_access', { force: !!force });
+    S.access = a; S.accessFailed = !!(a.error && !a.logins.length);
+    if (a.busy) accessTimer = setTimeout(() => loadAccess(false), 400);
+  } catch (e) { S.accessFailed = true; }
   if (S.menu) paintMenu();
-  /* a login that changed means the PR reads change too */
-  if (S.screen === 'sessions') { render(false); loadView(); }
+  /* PRs start for each repo whose access landed; a login that changed reads them again */
+  if (S.screen === 'sessions') { schedulePaint(); viewRepos().forEach(r => startPrs(r, seq)); }
 }
+window.addEventListener('focus', () => { if (Date.now() - accessAt > 60000) loadAccess(false); });
 
 /* ---------- Setup of one repo ---------- */
 function toolRows() {
@@ -458,16 +500,17 @@ function sessRow(r, i, multi) {
   const rn = multi ? `<span class="rn">${esc(r.repo.name)}</span> · ` : '';
   const t2 = S.note && S.note.path === s.path ? `<span class="t2 note">${esc(S.note.text)}</span>`
     : `<span class="t2">${rn}${esc(s.agent_name)}${s.branch ? ` on <span class="br">${esc(s.branch)}</span>` : ''}${meta ? `, ${esc(meta)}` : ''}</span>`;
-  const diff = ds === undefined ? (r.key ? skel('70%') : '<span class="t2">No branch</span>')
+  const diff = r.wait ? skel('70%') : ds === undefined ? (r.key ? skel('70%') : '<span class="t2">No branch</span>')
     : ds ? `<span class="t2">${diffStat(ds.added, ds.removed)} in ${plural(ds.files, 'file', 'files')}</span>` : '<span class="t2">No changes found</span>';
-  const prl = r.pr ? `${ic(r.pr.is_draft ? 'prdraft' : 'pr', 'sm')}PR #${r.pr.number}<span class="st-l">${r.pr.is_draft ? 'Draft' : 'Open'}</span>` : `${ic('branch', 'sm')}No PR yet`;
+  const prl = r.wait ? skel('46%') : r.pr ? `${ic(r.pr.is_draft ? 'prdraft' : 'pr', 'sm')}PR #${r.pr.number}<span class="st-l">${r.pr.is_draft ? 'Draft' : 'Open'}</span>` : `${ic('branch', 'sm')}No PR yet`;
+  const rt = r.wait ? `${skel('70px')}${skel('92px')}` : `<span class="stat"><span class="dot ${r.status.k}"></span>${r.status.t}</span>
+        <span class="t2">${r.checks}</span>`;
   return `
     <div class="row srow" role="option" data-i="${i}" aria-selected="${i === S.sel}">
       <span class="disc ag">${ic(s.agent === 'codex' ? 'codex' : 'claude', 'ag')}</span>
       <span class="cl"><span class="t1">${esc(s.summary || 'Untitled session')}</span>${t2}</span>
       <span class="cl"><span class="l1 prl">${prl}</span>${diff}</span>
-      <span class="rt"><span class="stat"><span class="dot ${r.status.k}"></span>${r.status.t}</span>
-        <span class="t2">${r.checks}</span></span>
+      <span class="rt">${rt}</span>
     </div>`;
 }
 function groupHead(x) {
@@ -543,25 +586,48 @@ function scrSessions() {
     : fine('lock', 'Read from this Mac. Nothing leaves it until you&nbsp;post.');
   return { w: PW, html: prog(1) + `<div class="pbody"><div class="headrow"><div class="head"><h1>Pick a session to share</h1><p class="sub">${headSub()}</p></div>${headActs()}</div>${body}${foot}</div>`, dock: d };
 }
+/* paints from data landing are coalesced: at most one per frame, rows only when that is enough */
+let paintQ = 0, paintAll = false;
+function schedulePaint(rowsOnly) {
+  if (!rowsOnly) paintAll = true;
+  if (paintQ) return;
+  paintQ = requestAnimationFrame(() => {
+    const all = paintAll; paintQ = 0; paintAll = false;
+    if (S.screen !== 'sessions') return;
+    const rows = $('#rows');
+    if (!all && rows) { rows.innerHTML = sessRows(); return; }
+    S.sess = 'list'; render(false);
+  });
+}
 function loadView() {
   const my = ++seq, repos = viewRepos(), limit = viewKind() === 'repo' ? 30 : 10;
-  const paint = () => { if (my !== seq || S.screen !== 'sessions') return; S.sess = 'list'; render(false); };
-  const ps = repos.map(r => ensureRepo(r, limit).then(paint));
-  Promise.all(ps).then(() => { if (my === seq && S.screen === 'sessions') loadDiffs(my); });
+  repos.forEach(r => {
+    ensureRepo(r, limit).then(() => { if (my === seq && S.screen === 'sessions') schedulePaint(); });
+    startPrs(r, my);
+  });
 }
-async function loadDiffs(my) {
-  const per = new Map();
-  for (const r of rowsAll()) {
+/* PRs for one repo once access has landed for it; then its diff sizes */
+function startPrs(repo, my) {
+  const p = ensurePrs(repo); if (!p) return;
+  Promise.all([p, RD[repo.root] && RD[repo.root].p]).then(() => {
+    if (my !== seq || S.screen !== 'sessions') return;
+    schedulePaint();
+    loadDiffs(repo, my);
+  });
+}
+const diffBusy = new Set();
+async function loadDiffs(repo, my) {
+  const keys = [], reqs = [];
+  for (const r of repoRows(repo)) {
     const k = dk(r);
-    if (!r.key || S.diffs[k] !== undefined) continue;
-    const q = per.get(r.repo.root) || { keys: [], reqs: [] };
-    if (q.keys.includes(k)) continue;
-    q.keys.push(k); q.reqs.push(diffReq(r.s, r.pr)); per.set(r.repo.root, q);
+    if (!r.key || S.diffs[k] !== undefined || diffBusy.has(k) || keys.includes(k)) continue;
+    keys.push(k); reqs.push(diffReq(r.s, r.pr));
   }
-  await Promise.all([...per].map(async ([root, q]) => {
-    try { const out = await invoke('diff_stats', { root, reqs: q.reqs }); q.keys.forEach((k, i) => { S.diffs[k] = out[i] || null; }); } catch (e) { q.keys.forEach(k => { S.diffs[k] = null; }); }
-  }));
-  if (my === seq && S.screen === 'sessions') { const rows = $('#rows'); if (rows) rows.innerHTML = sessRows(); }
+  if (!keys.length) return;
+  keys.forEach(k => diffBusy.add(k));
+  await slot();
+  try { const out = await invoke('diff_stats', { root: repo.root, reqs }); keys.forEach((k, i) => { S.diffs[k] = out[i] || null; }); } catch (e) { keys.forEach(k => { S.diffs[k] = null; }); } finally { free(); keys.forEach(k => diffBusy.delete(k)); }
+  if (my === seq && S.screen === 'sessions') schedulePaint(true);
 }
 function goSessions() {
   S.screen = 'sessions'; S.note = null; S.refreshed = false;
@@ -574,7 +640,8 @@ function paintSel() { $$('#slist .srow').forEach(r => r.setAttribute('aria-selec
 function openRow(i) {
   const r = orderedRows()[i]; if (!r) return;
   let note = '';
-  if (!r.repo.owner) note = 'Cards post to GitHub PRs only. This repo has no GitHub remote';
+  if (r.wait) note = 'Still reading the pull requests for this repo';
+  else if (!r.repo.owner) note = 'Cards post to GitHub PRs only. This repo has no GitHub remote';
   else if (noAccess(r.repo)) note = `No signed-in GitHub account can see ${r.repo.owner_repo}`;
   else if (!r.pr) note = 'Push the branch and open a PR first';
   if (note) { S.note = { path: r.s.path, text: note }; const rows = $('#rows'); if (rows) rows.innerHTML = sessRows(); return; }
@@ -940,7 +1007,7 @@ document.addEventListener('click', e => {
   if (a === 'copy') return copyFrom(b);
   if (a === 'filter') { const o = ['all', 'claude', 'codex']; S.filter = o[(o.indexOf(S.filter) + 1) % 3]; S.sel = 0; S.note = null; return render(false); }
   if (a === 'open-sel') return openRow(S.sel);
-  if (a === 'rescan') { dropRepoData(); return goSessions(); }
+  if (a === 'rescan') { dropRepoData(); loadAccess(true); return goSessions(); }
   if (a === 'wait') return cycle('waiting_on', S.waitOpts);
   if (a === 'date') return cycle('expected_result_date', S.dateOpts);
   if (a === 'post') return post();
@@ -998,16 +1065,18 @@ invoke('boot').then(b => {
   S.view = b.view || 'all'; S.ownerLogins = b.owner_logins || {}; S.scanned = !!b.scanned;
   takeInbox(b.inbox);
   if (S.scanned) goSessions(); else render(false);
+  loadAccess(false);
 }).catch(e => { S.scanErr = errText(e); render(false); }).then(async () => {
   try {
     const before = allRepos().map(r => r.root).join('\n');
     takeInbox(await invoke('discover')); S.scanned = true;
-    if (S.screen === 'sessions') { if (allRepos().map(r => r.root).join('\n') !== before) goSessions(); else render(false); }
+    const changed = allRepos().map(r => r.root).join('\n') !== before;
+    if (changed) loadAccess(false);
+    if (S.screen === 'sessions') { if (changed) goSessions(); else render(false); }
   } catch (e) { S.scanned = true; S.scanErr = `Could not look for repos: ${errText(e)}`; if (S.screen === 'sessions') render(false); }
   S.scanning = false;
   await loadSetupStates();
   if (S.screen === 'sessions') render(false);
-  loadAccess();
 });
 document.fonts && document.fonts.ready.then(() => refit());
 })();
