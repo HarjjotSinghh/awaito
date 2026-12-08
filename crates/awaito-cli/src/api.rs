@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::evidence::{GitInfo, HandoffEvidence, build_evidence, collect_git_info};
+pub use crate::repos::*;
 
 /// A failed API call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -281,6 +282,17 @@ pub struct DraftResult {
 /// Draft the handoff card (same steps as `awaito card --dry-run`). `pr` is a number or URL; None means
 /// the PR for the current branch, when gh can see one.
 pub fn draft_card(cwd: &str, agent: &str, session_path: Option<&str>, pr: Option<&str>) -> ApiResult<DraftResult> {
+    draft_card_as(cwd, agent, session_path, pr, None)
+}
+
+/// [`draft_card`] reading the PR as the account of `token` (gh's active account when None).
+pub fn draft_card_as(
+    cwd: &str,
+    agent: &str,
+    session_path: Option<&str>,
+    pr: Option<&str>,
+    token: Option<&GhToken>,
+) -> ApiResult<DraftResult> {
     let cwd = normalize_cwd(cwd);
     let mut warnings = Vec::new();
     let session = load_session(&cwd, agent, session_path, &mut warnings)?;
@@ -291,7 +303,7 @@ pub fn draft_card(cwd: &str, agent: &str, session_path: Option<&str>, pr: Option
         .and_then(|s| s.cwd.as_deref())
         .and_then(|scwd| sibling_checkout(&find_repo_root(&cwd).unwrap_or_else(|| cwd.clone()), scwd))
         .unwrap_or(cwd);
-    let gh = GhClient::system();
+    let gh = token.map_or_else(GhClient::system, GhToken::client);
     let pr_info = if gh.gh_available() { gh.fetch_pr_info(Path::new(&cwd), pr) } else { None };
     if let Some(p) = pr.filter(|p| !p.is_empty())
         && pr_info.is_none()
@@ -360,7 +372,22 @@ pub fn post_approved_card(
     owner_repo: Option<&str>,
     approved_markdown: &str,
 ) -> ApiResult<PostResult> {
-    let gh = GhClient::system();
+    post_approved_card_as(cwd, pr_number, owner_repo, approved_markdown, None)
+}
+
+/// [`post_approved_card`] as the account of `token` (gh's active account when None). The author check for
+/// "edit my existing card" uses the same account.
+pub fn post_approved_card_as(
+    cwd: &str,
+    pr_number: u64,
+    owner_repo: Option<&str>,
+    approved_markdown: &str,
+    token: Option<&GhToken>,
+) -> ApiResult<PostResult> {
+    if owner_repo.is_some_and(|r| !r.is_empty() && !is_owner_repo(r)) {
+        return Err(ApiError::new("post_failed", "that is not a GitHub repo name"));
+    }
+    let gh = token.map_or_else(GhClient::system, GhToken::client);
     if !gh.gh_available() {
         return Err(ApiError::new(
             "no_gh",
@@ -400,12 +427,18 @@ pub fn check_stale(body: &str, head_sha: &str, commits_since: Option<u64>) -> Ap
 /// Run a program and return (exit code, stdout); stderr stands in when stdout is empty on failure. Spawn
 /// failure gives 127. A run past `evidence::GIT_TIMEOUT` is killed and gives 124, so a hung `gh` (network,
 /// auth prompt) never freezes the app.
-fn run_out(program: &str, args: &[&str], cwd: &Path) -> (i32, String) {
+///
+/// `env` adds variables for this one command (for example `GH_TOKEN`); their values are never logged or
+/// returned.
+pub(crate) fn run_out_env(program: &str, args: &[&str], cwd: &Path, env: &[(&str, &str)]) -> (i32, String) {
     use std::io::Read;
     use std::process::Stdio;
     use std::time::{Duration, Instant};
     let mut cmd = std::process::Command::new(program);
     cmd.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -747,14 +780,21 @@ pub fn prs_from_json(data: &Value, viewer: Option<&str>) -> Vec<PrSummary> {
 
 /// Open PRs of the repo at `cwd` (newest 50), each with the viewer's card if there is one.
 pub fn list_open_prs(cwd: &str, viewer: Option<&str>) -> ApiResult<Vec<PrSummary>> {
+    list_open_prs_as(cwd, viewer, None)
+}
+
+/// [`list_open_prs`] as the account of `token` (gh's active account when None).
+pub fn list_open_prs_as(cwd: &str, viewer: Option<&str>, token: Option<&GhToken>) -> ApiResult<Vec<PrSummary>> {
     if !GhClient::system().gh_available() {
         return Err(ApiError::new("no_gh", "reading pull requests needs the GitHub CLI (gh)"));
     }
     let root = repo_root(cwd);
-    let (code, out) = run_out(
+    let env = token.map(GhToken::env);
+    let (code, out) = run_out_env(
         "gh",
         &["pr", "list", "--state", "open", "--limit", "50", "--json", PR_LIST_FIELDS],
         &root,
+        env.as_ref().map_or(&[][..], |e| &e[..]),
     );
     if code != 0 {
         let msg = out.lines().next().unwrap_or("gh pr list failed").trim().to_string();
@@ -933,17 +973,32 @@ pub fn compare_from_github_json(data: &Value) -> CompareResult {
 
 /// What landed between the card's commit and the PR head: local git first, then GitHub through gh.
 pub fn compare_commits(cwd: &str, owner_repo: Option<&str>, base: &str, head: &str) -> ApiResult<CompareResult> {
+    compare_commits_as(cwd, owner_repo, base, head, None)
+}
+
+/// [`compare_commits`] reading GitHub as the account of `token` (gh's active account when None).
+pub fn compare_commits_as(
+    cwd: &str,
+    owner_repo: Option<&str>,
+    base: &str,
+    head: &str,
+    token: Option<&GhToken>,
+) -> ApiResult<CompareResult> {
+    if !is_safe_rev(base) || !is_safe_rev(head) {
+        return Err(ApiError::new("gh_failed", "that is not a commit"));
+    }
     if let Some(local) = compare_local(cwd, base, head) {
         return Ok(local);
     }
-    let Some(repo) = owner_repo.filter(|r| !r.is_empty()) else {
+    let Some(repo) = owner_repo.filter(|r| is_owner_repo(r)) else {
         return Err(ApiError::new("gh_failed", "these commits are not on this Mac, and the GitHub repo is unknown"));
     };
     if !GhClient::system().gh_available() {
         return Err(ApiError::new("no_gh", "these commits are not on this Mac; reading them needs the GitHub CLI (gh)"));
     }
     let path = format!("repos/{repo}/compare/{base}...{head}");
-    let (code, out) = run_out("gh", &["api", &path], &repo_root(cwd));
+    let env = token.map(GhToken::env);
+    let (code, out) = run_out_env("gh", &["api", &path], &repo_root(cwd), env.as_ref().map_or(&[][..], |e| &e[..]));
     if code != 0 {
         return Err(ApiError::new("gh_failed", out.lines().next().unwrap_or("gh api failed").trim().to_string()));
     }
