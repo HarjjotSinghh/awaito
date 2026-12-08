@@ -197,7 +197,8 @@ fn fold(hits: FolderHits) -> Vec<FoundRepo> {
             continue;
         }
         let Some(root) = find_repo_root(&folder) else { continue };
-        let Some(common) = common_git_dir(&root) else { continue };
+        // A worktree whose repo was deleted or archived still has a `.git` file pointing at the gone repo.
+        let Some(common) = common_git_dir(&root).filter(|c| c.is_dir()) else { continue };
         let key = resolve_lenient(&common).to_string_lossy().into_owned();
         let main = (common.file_name().is_some_and(|f| f == ".git"))
             .then(|| common.parent().map(Path::to_path_buf))
@@ -283,6 +284,23 @@ mod tests {
             "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"r1\",\"cwd\":{}}}}}\n",
             serde_json::to_string(&cwd.to_string_lossy()).unwrap()
         )
+    }
+
+    #[test]
+    fn skips_worktrees_whose_repo_is_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path();
+        let orphan = t.join("wt/orphan");
+        fs::create_dir_all(&orphan).unwrap();
+        write(&orphan.join(".git"), &format!("gitdir: {}\n", t.join("deleted-repo/.git/worktrees/orphan").display()));
+        let cfg = t.join("claude");
+        write(&cfg.join("projects/o/s1.jsonl"), &claude_line(&orphan));
+        let opts = DiscoverOptions {
+            claude_config_dirs: Some(vec![cfg]),
+            codex_root: Some(t.join("codex")),
+            ..Default::default()
+        };
+        assert!(discover_repos(&opts, &mut DiscoveryCache::default()).is_empty());
     }
 
     #[test]
