@@ -309,8 +309,7 @@ pub fn draft_card_as(
     } else if let Some(t) = token {
         // A token run never happens inside the checkout (see `repos::neutral_dir`): name the repo with -R and
         // find the branch's PR by its head name.
-        let root = find_repo_root(&cwd).unwrap_or_else(|| cwd.clone());
-        remote_owner_repo(&root).and_then(|repo| {
+        origin_github_repo(&cwd).and_then(|repo| {
             let named = pr.filter(|p| !p.is_empty()).map(str::to_string);
             let pr = named.or_else(|| {
                 let branch = git_line(&["rev-parse", "--abbrev-ref", "HEAD"], &cwd).filter(|b| b != "HEAD")?;
@@ -448,7 +447,7 @@ pub fn post_approved_card_as(
     let cwd = normalize_cwd(cwd);
     // A token run happens outside the checkout, so `gh repo view` cannot name the repo there: name it here.
     let derived = (token.is_some() && owner_repo.is_none_or(str::is_empty))
-        .then(|| remote_owner_repo(&find_repo_root(&cwd).unwrap_or_else(|| cwd.clone())))
+        .then(|| origin_github_repo(&cwd))
         .flatten();
     if token.is_some() && owner_repo.is_none_or(str::is_empty) && derived.is_none() {
         return Err(ApiError::new("post_failed", "this repo has no GitHub origin to post to"));
@@ -849,7 +848,7 @@ pub fn list_open_prs_as(cwd: &str, viewer: Option<&str>, token: Option<&GhToken>
     }
     let root = repo_root(cwd);
     let env = token.map(GhToken::env);
-    let repo = token.and_then(|_| remote_owner_repo(&root.to_string_lossy()));
+    let repo = token.and_then(|_| origin_github_repo(&root.to_string_lossy()));
     let (args, dir) = gh_plan(
         &["pr", "list", "--state", "open", "--limit", "50", "--json", PR_LIST_FIELDS],
         &root,

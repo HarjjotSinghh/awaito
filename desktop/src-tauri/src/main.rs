@@ -8,12 +8,13 @@ mod preview;
 mod state;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use awaito_card::types::{HandoffCardData, PostResult};
 use awaito_cli::api::{
-    self, ApiError, CompareResult, DiffRequest, DiffStat, DraftResult, GhLogin, Inbox, PrSummary, RepoAccess,
+    self, AccessCache, ApiError, CompareResult, DiffRequest, DiffStat, DraftResult, GhLogin, Inbox, PrSummary, RepoAccess,
     RepoStatus, RepoSummary, SessionSummary, SetupPlanItem, SetupResult, SetupState,
 };
 use awaito_sessions::discover::{DiscoverOptions, DiscoveryCache};
@@ -28,6 +29,25 @@ type Res<T> = Result<T, ApiError>;
 #[derive(Default)]
 struct AppState {
     saved: Mutex<Option<Saved>>,
+    access: Arc<Mutex<AccessState>>,
+}
+
+/// Repo access answers and the background job that refreshes them. Holds no token.
+#[derive(Default)]
+struct AccessState {
+    cache: AccessCache,
+    /// The saved cache was read from disk.
+    loaded: bool,
+    logins: Option<Vec<GhLogin>>,
+    logins_at: Option<Instant>,
+    error: Option<String>,
+    running: bool,
+    /// A forced refresh came in while a job ran: run once more when it ends.
+    again: bool,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn config_dir(app: &AppHandle) -> Option<PathBuf> {
@@ -123,11 +143,14 @@ async fn discover(app: AppHandle, state: State<'_, AppState>) -> Res<Inbox> {
         if let Some(p) = cache_path
             && let Ok(text) = serde_json::to_string(&cache)
         {
+            if let Some(dir) = p.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
             let _ = std::fs::write(p, text);
         }
         for root in added {
-            if !repos.iter().any(|r| r.root == root)
-                && let Ok(r) = api::summary_for_root(&root)
+            if let Ok(r) = api::summary_for_root(&root)
+                && !repos.iter().any(|f| same_repo(f, &r))
             {
                 repos.push(r);
             }
@@ -136,13 +159,33 @@ async fn discover(app: AppHandle, state: State<'_, AppState>) -> Res<Inbox> {
     })
     .await?;
     Ok(state.with(&app, |s| {
-        let mut repos = repos;
-        for r in &mut repos {
-            r.added = s.added.contains(&r.root);
-        }
-        s.repos = repos;
+        s.repos = merge_scan(&s.repos, &s.added, repos);
         inbox_of(s)
     }))
+}
+
+/// Same repo: same root, or the same shared git dir (a worktree and its main checkout).
+fn same_repo(a: &RepoSummary, b: &RepoSummary) -> bool {
+    a.root == b.root || (!a.common_dir.is_empty() && a.common_dir == b.common_dir)
+}
+
+/// The new repo list after a scan. Rows come from the scan; a repo added while the scan ran (or one the scan
+/// could not read) keeps its old row, so a scan never drops an added repo.
+fn merge_scan(old: &[RepoSummary], added: &[String], scan: Vec<RepoSummary>) -> Vec<RepoSummary> {
+    let was_added = |r: &RepoSummary| added.contains(&r.root) || old.iter().any(|o| o.added && same_repo(o, r));
+    let mut out: Vec<RepoSummary> = Vec::new();
+    for mut r in scan {
+        r.added = was_added(&r);
+        if !out.iter().any(|o| same_repo(o, &r)) {
+            out.push(r);
+        }
+    }
+    for o in old {
+        if (o.added || added.contains(&o.root)) && !out.iter().any(|r| same_repo(r, o)) {
+            out.push(RepoSummary { added: true, ..o.clone() });
+        }
+    }
+    out
 }
 
 #[derive(Debug, Serialize)]
@@ -177,7 +220,9 @@ async fn add_repo(app: AppHandle, state: State<'_, AppState>) -> Res<Option<Adde
         if !s.added.contains(&row.root) {
             s.added.push(row.root.clone());
         }
-        if !s.repos.iter().any(|r| r.root == row.root) {
+        if let Some(r) = s.repos.iter_mut().find(|r| same_repo(r, &row)) {
+            r.added = true;
+        } else {
             s.repos.push(row);
         }
         s.view = format!("repo:{root}");
@@ -234,20 +279,105 @@ struct Access {
     repos: Vec<RepoAccess>,
     /// Lowercase owner to the login that sees most of its repos.
     defaults: BTreeMap<String, String>,
+    /// A refresh is running: ask again soon for more answers.
+    busy: bool,
+    /// gh could not list the signed-in accounts.
+    error: Option<String>,
 }
 
-/// Which signed-in account can read each GitHub repo in the inbox.
+/// How often the list of signed-in accounts is read again.
+const LOGINS_TTL: Duration = Duration::from_secs(60);
+
+fn access_path(app: &AppHandle) -> Option<PathBuf> {
+    config_dir(app).map(|d| d.join("access.json"))
+}
+
+fn access_snapshot(st: &AccessState, names: &[String]) -> Access {
+    let logins = st.logins.clone().unwrap_or_default();
+    let ids: Vec<String> = logins.iter().map(|l| l.login.clone()).collect();
+    let mut repos = st.cache.snapshot(names, &ids, st.running);
+    if st.running && st.logins.is_none() {
+        for r in &mut repos {
+            r.pending = true; // the accounts are not known yet
+        }
+    }
+    let defaults = api::default_owner_logins(&repos, &logins);
+    Access { logins, repos, defaults, busy: st.running, error: st.error.clone() }
+}
+
+/// Which signed-in account can read each GitHub repo in the inbox. Returns what is known at once (saved and
+/// cached answers) and refreshes old or missing answers in the background; while `busy` is true the window
+/// asks again for the answers that landed since. `force` re-checks every repo ("Look again").
 #[tauri::command]
-async fn repo_access(app: AppHandle, state: State<'_, AppState>) -> Res<Access> {
+async fn repo_access(force: Option<bool>, app: AppHandle, state: State<'_, AppState>) -> Res<Access> {
     let names: Vec<String> = state.with(&app, |s| s.repos.iter().filter_map(|r| r.owner_repo.clone()).collect());
+    let path = access_path(&app);
+    let shared = state.access.clone();
+    let force = force.unwrap_or(false);
     blocking(move || {
-        let logins = api::gh_logins()?;
-        let ids: Vec<String> = logins.iter().map(|l| l.login.clone()).collect();
-        let repos = api::repo_access(&names, &ids);
-        let defaults = api::default_owner_logins(&repos, &logins);
-        Ok(Access { logins, repos, defaults })
+        let mut st = lock(&shared);
+        if !st.loaded {
+            st.loaded = true;
+            if let Some(c) = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()) {
+                st.cache = c;
+            }
+        }
+        let ids: Vec<String> = st.logins.iter().flatten().map(|l| l.login.clone()).collect();
+        let logins_old = st.logins_at.is_none_or(|t| t.elapsed() >= LOGINS_TTL);
+        let due = !st.cache.due(&names, &ids, api::now_secs(), false).is_empty();
+        if st.running {
+            st.again |= force;
+        } else if force || logins_old || due {
+            st.running = true;
+            let job = shared.clone();
+            let names = names.clone();
+            std::thread::spawn(move || access_job(&job, &names, force, path.as_deref()));
+        }
+        Ok(access_snapshot(&st, &names))
     })
     .await
+}
+
+/// Read the signed-in accounts, check every due (account, repo) pair from one queue, store each answer as
+/// it lands, then save the known answers.
+fn access_job(shared: &Mutex<AccessState>, names: &[String], mut force: bool, path: Option<&Path>) {
+    loop {
+        let read = api::gh_logins();
+        let ids: Vec<String> = {
+            let mut st = lock(shared);
+            st.logins_at = Some(Instant::now());
+            match read {
+                Ok(l) => {
+                    st.logins = Some(l);
+                    st.error = None;
+                }
+                Err(e) => {
+                    st.error = Some(e.message);
+                    st.logins.get_or_insert_with(Vec::new);
+                }
+            }
+            st.logins.iter().flatten().map(|l| l.login.clone()).collect()
+        };
+        let pairs = lock(shared).cache.due(names, &ids, api::now_secs(), force);
+        api::check_access(&pairs, |login, repo, can| lock(shared).cache.put(login, repo, can, api::now_secs()));
+        let keep = lock(shared).cache.to_save(api::now_secs());
+        if let Some(p) = path
+            && let Ok(text) = serde_json::to_string(&keep)
+        {
+            if let Some(dir) = p.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(p, text);
+        }
+        let mut st = lock(shared);
+        if st.again {
+            st.again = false;
+            force = true;
+            continue;
+        }
+        st.running = false;
+        return;
+    }
 }
 
 // ---------------------------------------------------------------- setup
@@ -360,6 +490,7 @@ async fn draft(
     let repo = state.root(&app, &root)?;
     let login = checked_login(login)?;
     blocking(move || {
+        let session_path = checked_session(&session_path, &session_roots())?;
         let pr = pr.map(|n| n.to_string());
         let mut d = api::with_login(login.as_deref(), |tok| {
             api::draft_card_as(&repo, &agent, Some(&session_path), pr.as_deref(), tok)
@@ -371,6 +502,40 @@ async fn draft(
         Ok(Draft { draft: d, view })
     })
     .await
+}
+
+/// The folders agent session files may come from: each Claude Code config's `projects` and Codex's
+/// `sessions`.
+fn session_roots() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = awaito_sessions::paths::claude_config_dirs().into_iter().map(|d| d.join("projects")).collect();
+    out.push(awaito_sessions::paths::codex_sessions_dir());
+    out
+}
+
+/// `path` when it is a `.jsonl` file inside one of `roots`, after resolving links and `..`. The path comes
+/// from the webview, so anything else (another file on disk, a link out of the folder) is refused.
+fn checked_session(path: &str, roots: &[PathBuf]) -> Res<String> {
+    let bad = || ApiError::new("no_session", "that is not an agent session file");
+    let real = std::fs::canonicalize(path).map_err(|_| bad())?;
+    if !real.is_file() || real.extension().is_none_or(|e| e != "jsonl") {
+        return Err(bad());
+    }
+    let inside = roots.iter().filter_map(|r| std::fs::canonicalize(r).ok()).any(|r| real.starts_with(&r));
+    if !inside {
+        return Err(bad());
+    }
+    Ok(real.to_string_lossy().into_owned())
+}
+
+/// The repo to post to: the GitHub origin of `root`. A name from the window must match it.
+fn post_target(origin: Option<String>, asked: Option<&str>) -> Res<String> {
+    let origin = origin.ok_or_else(|| ApiError::new("post_failed", "this repo has no GitHub origin to post to"))?;
+    match asked.filter(|a| !a.is_empty()) {
+        Some(a) if !a.eq_ignore_ascii_case(&origin) => {
+            Err(ApiError::new("post_failed", format!("this card is for {a}, but this repo is {origin}")))
+        }
+        _ => Ok(origin),
+    }
 }
 
 /// Re-render after an edit. Cheap and pure, but kept off the UI thread like the rest.
@@ -403,10 +568,11 @@ async fn post(
     let repo = state.root(&app, &root)?;
     let login = checked_login(login)?;
     blocking(move || {
+        let target = post_target(api::origin_github_repo(&repo), owner_repo.as_deref())?;
         let view = api::render_for_review(&card);
         let text = awaito_card::redact::redact_text(&view.markdown);
         let result = api::with_login(login.as_deref(), |tok| {
-            api::post_approved_card_as(&repo, pr_number, owner_repo.as_deref(), &text, tok)
+            api::post_approved_card_as(&repo, pr_number, Some(&target), &text, tok)
         })?;
         Ok(Posted {
             result,
@@ -488,6 +654,63 @@ mod tests {
         assert!(checked_login(Some("acme-dev".into())).unwrap().is_some());
         assert!(checked_login(Some(String::new())).unwrap().is_none());
         assert!(checked_login(Some("--user".into())).is_err());
+        assert!(checked_login(Some("jdoe_acme".into())).unwrap().is_some());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn only_session_files_in_agent_folders_are_read() {
+        let tmp = std::env::temp_dir().join(format!("awaito-desktop-session-{}", std::process::id()));
+        let projects = tmp.join("claude/projects/acme-frontend");
+        let codex = tmp.join("codex/sessions/2026/12/08");
+        for d in [&projects, &codex] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let ok = projects.join("s.jsonl");
+        let rollout = codex.join("rollout.jsonl");
+        let other = tmp.join("notes.jsonl");
+        let wrong_ext = projects.join("s.json");
+        for f in [&ok, &rollout, &other, &wrong_ext] {
+            std::fs::write(f, "{}\n").unwrap();
+        }
+        let roots = vec![tmp.join("claude/projects"), tmp.join("codex/sessions")];
+        let real = |p: &Path| std::fs::canonicalize(p).unwrap().to_string_lossy().into_owned();
+        assert_eq!(checked_session(&ok.to_string_lossy(), &roots).unwrap(), real(&ok));
+        assert_eq!(checked_session(&rollout.to_string_lossy(), &roots).unwrap(), real(&rollout));
+        let escape = projects.join("../../../notes.jsonl");
+        for bad in [other.clone(), wrong_ext, escape, projects.clone(), tmp.join("missing.jsonl")] {
+            let e = checked_session(&bad.to_string_lossy(), &roots).unwrap_err();
+            assert_eq!(e.code, "no_session", "{}", bad.display());
+        }
+        #[cfg(unix)]
+        {
+            let link = projects.join("link.jsonl");
+            std::os::unix::fs::symlink(&other, &link).unwrap();
+            assert!(checked_session(&link.to_string_lossy(), &roots).is_err(), "a link out of the folder");
+        }
+        assert!(checked_session("", &roots).is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_card_posts_only_to_the_repo_of_its_folder() {
+        assert_eq!(post_target(Some("acme/frontend".into()), None).unwrap(), "acme/frontend");
+        assert_eq!(post_target(Some("acme/frontend".into()), Some("Acme/Frontend")).unwrap(), "acme/frontend");
+        assert!(post_target(Some("acme/frontend".into()), Some("globex/site")).is_err());
+        assert!(post_target(None, Some("acme/frontend")).is_err());
+    }
+
+    fn row(root: &str, common: &str, added: bool) -> RepoSummary {
+        RepoSummary { root: root.into(), common_dir: common.into(), added, ..Default::default() }
+    }
+
+    #[test]
+    fn a_scan_keeps_added_repos_and_lists_each_repo_once() {
+        let old = vec![row("/w/frontend", "/w/frontend/.git", true), row("/w/api", "/w/api/.git", true), row("/w/old", "", false)];
+        let scan = vec![row("/w/frontend", "/w/frontend/.git", false), row("/w/frontend-wt", "/w/frontend/.git", false), row("/w/site", "", false)];
+        let out = merge_scan(&old, &["/w/frontend".into(), "/w/api".into(), "/w/new".into()], scan);
+        let roots: Vec<&str> = out.iter().map(|r| r.root.as_str()).collect();
+        assert_eq!(roots, ["/w/frontend", "/w/site", "/w/api"]);
+        assert!(out[0].added && !out[1].added && out[2].added);
     }
 }

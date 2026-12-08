@@ -146,6 +146,13 @@ pub fn summary_for_root(folder: &str) -> ApiResult<RepoSummary> {
     Ok(s)
 }
 
+/// `owner/repo` of the GitHub `origin` of the repo that holds `folder` (a main checkout or a worktree). None
+/// when the folder is not in a repo or origin is not on github.com.
+pub fn origin_github_repo(folder: &str) -> Option<String> {
+    let k = repo_key(&normalize_cwd(folder))?;
+    github_owner_repo(&origin_url(&k.common)?)
+}
+
 /// The key that makes two rows the same repo: the common git dir, else the root.
 pub fn repo_identity(r: &RepoSummary) -> &str {
     if r.common_dir.is_empty() { &r.root } else { &r.common_dir }
