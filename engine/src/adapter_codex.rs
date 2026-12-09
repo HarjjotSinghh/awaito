@@ -121,6 +121,22 @@ fn error_kind(err: &Value) -> Option<String> {
     }
 }
 
+/// A `contextCompaction` item, from `item/started` or `item/completed`: reported once per item id.
+/// Codex 0.173 sends `item/started`, then the `tokenUsage` with the size after, then
+/// `item/completed`, so the compaction must start on whichever notice comes first.
+fn codex_compaction_item(st: &mut ProcState, item: &Value) -> Option<Value> {
+    if str_of(item, "type") != Some("contextCompaction") {
+        return None;
+    }
+    if let Some(id) = str_of(item, "id") {
+        if st.compact_item.as_deref() == Some(id) {
+            return None;
+        }
+        st.compact_item = Some(id.to_string());
+    }
+    codex_compacted(st)
+}
+
 /// Codex compacted the thread: a running compaction with the size before; the next `tokenUsage`
 /// ends it with the size after. Repeated notices for one compaction add nothing.
 fn codex_compacted(st: &mut ProcState) -> Option<Value> {
@@ -252,6 +268,9 @@ struct ProcState {
     /// size after is the next `tokenUsage` (codex's notification has no counts).
     ctx_used: u64,
     compacting: bool,
+    /// The `contextCompaction` item already reported: codex sends it as `item/started` and again
+    /// as `item/completed`, with the `tokenUsage` for the size after in between.
+    compact_item: Option<String>,
     model: Option<String>,
     effort: Option<String>,
     access: Access,
@@ -990,6 +1009,9 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                     }
                 }
                 "item/started" => {
+                    if let Some(item) = params.get("item") {
+                        out.extend(codex_compaction_item(&mut st, item));
+                    }
                     if let Some(item) = params.get("item")
                         && let Some(mut ev) = tool_event(item)
                     {
@@ -1028,9 +1050,7 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                         out.push(json!({"kind": "tool_result", "id": id, "error": failed,
                                         "digest": format!("{:016x}", health::fnv(&body))}));
                     }
-                    if str_of(&item, "type") == Some("contextCompaction") {
-                        out.extend(codex_compacted(&mut st));
-                    }
+                    out.extend(codex_compaction_item(&mut st, &item));
                     if str_of(&item, "type") == Some("agentMessage")
                         && let Some(t) = str_of(&item, "text").filter(|t| !t.is_empty())
                     {
@@ -1662,6 +1682,34 @@ mod tests {
         assert_eq!(
             (evs[0]["state"].as_str(), evs[0]["after"].as_u64()),
             (Some("done"), Some(30_000))
+        );
+    }
+
+    #[test]
+    fn compaction_item_started_then_usage_then_completed_is_one_compaction() {
+        // the order a real codex 0.173 app-server sent for thread/compact/start (9 Dec 2026)
+        let (p, sh) = bare();
+        let usage = |n: u64| {
+            json!({"method": "thread/tokenUsage/updated", "params": {"tokenUsage": {
+            "last": {"totalTokens": n, "inputTokens": n, "cachedInputTokens": 0, "outputTokens": 0},
+            "modelContextWindow": 272000}}})
+        };
+        let item = |m: &str| {
+            json!({"method": m, "params": {"threadId": "x", "turnId": "t",
+            "item": {"type": "contextCompaction", "id": "c1"}}})
+        };
+        on_line(&p, &sh, &usage(150_000));
+        let evs = on_line(&p, &sh, &item("item/started")).1;
+        assert_eq!(
+            (evs[0]["state"].as_str(), evs[0]["before"].as_u64()),
+            (Some("running"), Some(150_000))
+        );
+        let evs = on_line(&p, &sh, &usage(20_000)).1;
+        assert_eq!(kinds(&evs), ["compaction", "context"]);
+        assert_eq!(evs[0]["after"].as_u64(), Some(20_000));
+        assert!(
+            on_line(&p, &sh, &item("item/completed")).1.is_empty(),
+            "item/completed of the same compaction adds nothing"
         );
     }
 
