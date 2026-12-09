@@ -1,0 +1,9 @@
+{
+  "bundle": {
+    "active": true,
+    "category": "DeveloperTool",
+    "shortDescription": "Hand off agent sessions on the pull request",
+    "longDescription": "Awaito turns a local Claude Code or Codex session into a handoff card on its GitHub pull request: what ran, on which commit, what did not run, and who the PR waits on.",
+    "copyright": "Copyright (c) 2026 Harjot Singh Rana. MIT licence."
+  }
+}

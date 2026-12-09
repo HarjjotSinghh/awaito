@@ -1,0 +1,124 @@
+name: release
+# Builds the desktop installers for macOS, Windows and Linux and attaches them to a draft GitHub release.
+# Push a tag such as v0.1.0 (it must match the version in desktop/src-tauri/tauri.conf.json), then review
+# the draft release and publish it by hand. Nothing here signs or notarizes the apps yet.
+# Pull requests that touch packaging build the same installers as workflow artifacts and publish nothing.
+on:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - desktop/src-tauri/tauri*.json
+      - desktop/src-tauri/Cargo.toml
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build, for example v0.1.0
+        required: true
+permissions:
+  contents: write
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+env:
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+  TAURI_CLI: '@tauri-apps/cli@2.13.0'
+
+jobs:
+  draft:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - name: Check the tag matches the app version
+        run: |
+          app="v$(jq -r .version desktop/src-tauri/tauri.conf.json)"
+          if [ "$app" != "$TAG" ]; then
+            echo "Tag $TAG does not match the app version $app in desktop/src-tauri/tauri.conf.json."
+            exit 1
+          fi
+      - name: Release notes from the changelog
+        run: |
+          v="${TAG#v}"
+          awk -v v="$v" '
+            $0 ~ "^## \\[" v "\\]" { on = 1; next }
+            on && /^## \[/ { exit }
+            on { print }
+          ' CHANGELOG.md > notes.md
+          if ! grep -q '[^[:space:]]' notes.md; then
+            echo "CHANGELOG.md has no section for [$v]."
+            exit 1
+          fi
+          cat .github/release-install.md >> notes.md
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          draft="$(gh release view "$TAG" --json isDraft -q .isDraft 2>/dev/null || echo none)"
+          case "$draft" in
+            true) echo "Draft release $TAG exists; the build jobs will replace its files." ;;
+            false) echo "Release $TAG is already published. Installers on a published release are never replaced."; exit 1 ;;
+            *) gh release create "$TAG" --draft --verify-tag --title "Awaito $TAG" --notes-file notes.md ;;
+          esac
+
+  build:
+    needs: draft
+    if: always() && (needs.draft.result == 'success' || needs.draft.result == 'skipped')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            bundles: app,dmg
+            args: --target universal-apple-darwin
+            out: desktop/src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+          - os: windows-latest
+            bundles: msi,nsis
+            args: ''
+            out: desktop/src-tauri/target/release/bundle/msi/*.msi desktop/src-tauri/target/release/bundle/nsis/*.exe
+          - os: ubuntu-22.04
+            bundles: appimage,deb
+            args: ''
+            out: desktop/src-tauri/target/release/bundle/appimage/*.AppImage desktop/src-tauri/target/release/bundle/deb/*.deb
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.sha || env.TAG }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Rust targets for a universal macOS app
+        if: runner.os == 'macOS'
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: WebKitGTK and bundler packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+      - name: Build the installers
+        shell: bash
+        working-directory: desktop/src-tauri
+        run: npx --yes "$TAURI_CLI" build --bundles ${{ matrix.bundles }} ${{ matrix.args }} --config tauri.bundle.conf.json
+      - name: Keep them as workflow artifacts (pull requests)
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: installers-${{ runner.os }}
+          path: |
+            desktop/src-tauri/target/*/release/bundle/dmg/*.dmg
+            desktop/src-tauri/target/release/bundle/msi/*.msi
+            desktop/src-tauri/target/release/bundle/nsis/*.exe
+            desktop/src-tauri/target/release/bundle/appimage/*.AppImage
+            desktop/src-tauri/target/release/bundle/deb/*.deb
+          if-no-files-found: error
+          retention-days: 7
+      - name: Attach them to the release
+        if: github.event_name != 'pull_request'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" ${{ matrix.out }} --clobber

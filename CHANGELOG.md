@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-09
+
 ### Added
 
 - `awaito` CLI with the `init`, `inspect`, `card`, `stale-check` and `hook` commands.
@@ -22,5 +24,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - GitHub login per owner, picked from `gh auth status` by which login can see the repo. Posting uses that login's token for one command only.
 - Desktop agent folders: sessions are also read from the `CLAUDE_CONFIG_DIR` and `CODEX_HOME` your login shell sets (read once per launch, so an app opened from Finder finds them) and from folders added in Agent folders. The empty inbox lists the folders it searched.
 - Session search and discovery take an explicit list of agent folders (`AgentFolders`, `FindOptions::in_folders`, `DiscoverOptions::in_folders`).
+- Card v2: a GitHub alert at the top (tip, warning or caution), tables for the people fields and the checks, and the agent's own claims folded into a `<details>` block. Stale cards get a caution alert. Cards from before v2 still parse.
+- Desktop: "Waiting on" and "Result by" pickers (search-first reviewer list, Monday-first calendar), an agent filter with counts, GitHub avatars, and Claude Code and Codex logos.
+- Desktop: after posting, a toast and the receipt link straight to the comment on GitHub.
+- Desktop installers for macOS (universal), Windows and Linux, built by the release workflow and attached to each GitHub release.
+- Desktop: the app adds the usual install folders (Homebrew, MacPorts, cargo, `~/.local/bin`) to its `PATH` at startup, so `gh` is found when the app is opened from Finder or the Dock.
 
-[Unreleased]: https://github.com/HarjjotSinghh/awaito/commits/main
+[Unreleased]: https://github.com/HarjjotSinghh/awaito/compare/v0.1.0...main
+[0.1.0]: https://github.com/HarjjotSinghh/awaito/releases/tag/v0.1.0

@@ -5,6 +5,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod folders;
+mod pathfix;
 mod preview;
 mod state;
 
@@ -785,6 +786,7 @@ fn read_stdin_if_piped() -> String {
 }
 
 fn main() {
+    pathfix::widen_path();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(code) = hook_launch(&args, read_stdin_if_piped) {
         std::process::exit(code);
