@@ -30,4 +30,5 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Desktop installers for macOS (universal), Windows and Linux, built by the release workflow and attached to each GitHub release.
 - Desktop: the app adds the usual install folders (Homebrew, MacPorts, cargo, `~/.local/bin`) to its `PATH` at startup, so `gh` is found when the app is opened from Finder or the Dock.
 
-[Unreleased]: https://github.com/HarjjotSinghh/awaito/commits/main
+[Unreleased]: https://github.com/HarjjotSinghh/awaito/compare/v0.1.0...main
+[0.1.0]: https://github.com/HarjjotSinghh/awaito/releases/tag/v0.1.0
