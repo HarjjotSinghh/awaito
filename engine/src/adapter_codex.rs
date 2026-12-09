@@ -20,7 +20,7 @@
 //! - `sessions()` reads the rollout files under `$CODEX_HOME/sessions` (default `~/.codex`), so
 //!   threads started outside Awaito are listed read-only, like Claude's.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -283,6 +283,59 @@ struct ProcState {
     model: Option<String>,
     effort: Option<String>,
     access: Access,
+    /// The model time of this turn: codex reports none, so the turn's clock runs while no tool
+    /// item and no ask is open.
+    clock: ModelClock,
+    /// `total.totalTokens` of the last `tokenUsage` counted: codex can repeat a notification
+    /// (a rate-limit update resends it), and a repeat has the same total.
+    seen_total: Option<u64>,
+}
+
+/// Codex item types that run a tool: the model waits while one is open.
+const TOOL_ITEMS: [&str; 6] = [
+    "commandExecution",
+    "fileChange",
+    "mcpToolCall",
+    "webSearch",
+    "dynamicToolCall",
+    "collabAgentToolCall",
+];
+
+/// Time the turn spends on the model: wall time from `turn/started` with tool runs and open asks
+/// left out. It includes network time, as Claude's `duration_api_ms` does.
+#[derive(Default)]
+struct ModelClock {
+    ms: u64,
+    since: Option<Instant>,
+    waits: HashSet<String>,
+}
+
+impl ModelClock {
+    fn start(&mut self) {
+        *self = ModelClock {
+            since: Some(Instant::now()),
+            ..ModelClock::default()
+        };
+    }
+    fn pause(&mut self, id: &str) {
+        if let Some(t) = self.since.take() {
+            self.ms += t.elapsed().as_millis() as u64;
+        }
+        self.waits.insert(id.to_string());
+    }
+    fn resume(&mut self, id: &str) {
+        if self.waits.remove(id) && self.waits.is_empty() && self.since.is_none() {
+            self.since = Some(Instant::now());
+        }
+    }
+    /// The model time so far; the clock stops.
+    fn stop(&mut self) -> u64 {
+        if let Some(t) = self.since.take() {
+            self.ms += t.elapsed().as_millis() as u64;
+        }
+        self.waits.clear();
+        std::mem::take(&mut self.ms)
+    }
 }
 
 impl ProcState {
@@ -295,8 +348,12 @@ impl ProcState {
     /// Per-turn state back to idle; the `finished` event for `status`.
     fn finished(&mut self, status: &str, err: Option<&Value>) -> Value {
         let mut ev = json!({"kind": "finished"});
+        let ms = self.clock.stop();
         if let Some(u) = &self.usage {
             ev["usage"] = u.clone();
+            if ms > 0 {
+                ev["usage"]["api_ms"] = json!(ms);
+            }
         }
         let blocked = self.blocked || err.and_then(error_kind).as_deref() == Some(USAGE_LIMIT);
         match status {
@@ -1006,6 +1063,7 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
         // a request from the server
         (Some(m), Some(id)) => match request_event(m, v.get("params").unwrap_or(&json!({})), id) {
             Some((rid, ask, ev)) => {
+                st.clock.pause(&rid);
                 st.asks.insert(rid, ask);
                 out.push(ev);
             }
@@ -1023,10 +1081,16 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                     if let Some(t) = params.get("turn").and_then(|t| str_of(t, "id")) {
                         st.turn_id = Some(t.to_string());
                     }
+                    st.clock.start();
                 }
                 "item/started" => {
                     if let Some(item) = params.get("item") {
                         out.extend(codex_compaction_item(&mut st, item));
+                        if let (Some(ty), Some(id)) = (str_of(item, "type"), str_of(item, "id"))
+                            && TOOL_ITEMS.contains(&ty)
+                        {
+                            st.clock.pause(id);
+                        }
                     }
                     if let Some(item) = params.get("item")
                         && let Some(mut ev) = tool_event(item)
@@ -1048,6 +1112,9 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                 }
                 "item/completed" => {
                     let item = params.get("item").cloned().unwrap_or(json!({}));
+                    if let Some(id) = str_of(&item, "id") {
+                        st.clock.resume(id);
+                    }
                     if tool_event(&item).is_some()
                         && let Some(id) = str_of(&item, "id")
                     {
@@ -1099,12 +1166,28 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                             out.push(health::context_event(used, window, None));
                         }
                     }
-                    if let Some(last) = params.get("tokenUsage").and_then(|u| u.get("last")) {
+                    // `last` is one model call: the turn's usage adds up its calls
+                    let total = usage
+                        .and_then(|u| u.get("total"))
+                        .and_then(|t| t.get("totalTokens"))
+                        .and_then(Value::as_u64);
+                    let repeat = total.is_some() && total == st.seen_total;
+                    if let Some(last) = usage.and_then(|u| u.get("last")).filter(|_| !repeat) {
+                        st.seen_total = total.or(st.seen_total);
                         let n = |k: &str| last.get(k).and_then(Value::as_u64).unwrap_or(0);
+                        let was = |k: &str, u: &Option<Value>| {
+                            u.as_ref()
+                                .and_then(|u| u.get(k))
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0)
+                        };
+                        let prev = st.usage.take();
                         st.usage = Some(json!({
-                            "input_tokens": n("inputTokens").saturating_sub(n("cachedInputTokens")),
-                            "cache_read_input_tokens": n("cachedInputTokens"),
-                            "output_tokens": n("outputTokens"),
+                            "input_tokens": was("input_tokens", &prev)
+                                + n("inputTokens").saturating_sub(n("cachedInputTokens")),
+                            "cache_read_input_tokens": was("cache_read_input_tokens", &prev)
+                                + n("cachedInputTokens"),
+                            "output_tokens": was("output_tokens", &prev) + n("outputTokens"),
                         }));
                     }
                 }
@@ -1156,6 +1239,7 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                     if let Some(rid) = rid
                         && st.asks.remove(&rid).is_some()
                     {
+                        st.clock.resume(&rid);
                         out.push(json!({"kind": "request_closed", "id": rid, "state": "resolved"}));
                     }
                 }
@@ -1426,7 +1510,9 @@ impl Respond for CodexAdapter {
         let line = json!({"id": ask.rpc_id, "result": answer_result(&ask, decision)});
         p.write(&line.to_string())?;
         drop(st);
-        lock(&p.st).asks.remove(request_id);
+        let mut st = lock(&p.st);
+        st.asks.remove(request_id);
+        st.clock.resume(request_id);
         Ok(true)
     }
 }
@@ -1703,6 +1789,53 @@ mod tests {
             (evs[0]["state"].as_str(), evs[0]["after"].as_u64()),
             (Some("done"), Some(30_000))
         );
+    }
+
+    #[test]
+    fn turn_usage_adds_up_its_calls_and_times_the_model_without_tools() {
+        let (p, sh) = bare();
+        let usage = |total: u64, inp: u64, cached: u64, out: u64| {
+            json!({"method": "thread/tokenUsage/updated", "params": {"tokenUsage": {
+            "total": {"totalTokens": total},
+            "last": {"totalTokens": inp + out, "inputTokens": inp, "cachedInputTokens": cached,
+                     "outputTokens": out},
+            "modelContextWindow": 272000}}})
+        };
+        let item = |m: &str| {
+            json!({"method": m, "params": {"item": {"id": "c1", "type": "commandExecution",
+                   "command": "sleep 1", "status": "inProgress"}}})
+        };
+        on_line(
+            &p,
+            &sh,
+            &json!({"method": "turn/started", "params": {"turn": {"id": "t"}}}),
+        );
+        thread::sleep(Duration::from_millis(30));
+        on_line(&p, &sh, &usage(1_100, 1_000, 400, 100));
+        on_line(&p, &sh, &item("item/started"));
+        thread::sleep(Duration::from_millis(300));
+        on_line(&p, &sh, &item("item/completed"));
+        // a repeat of the same call (same total) is not counted twice
+        on_line(&p, &sh, &usage(1_100, 1_000, 400, 100));
+        thread::sleep(Duration::from_millis(30));
+        on_line(&p, &sh, &usage(2_350, 1_200, 1_000, 50));
+        let done = json!({"method": "turn/completed", "params": {"turn": {"id": "t", "status": "completed"}}});
+        let evs = on_line(&p, &sh, &done).1;
+        let f = evs
+            .iter()
+            .find(|e| e["kind"] == "finished")
+            .expect("finished");
+        let u = &f["usage"];
+        assert_eq!(
+            (
+                u["input_tokens"].as_u64(),
+                u["cache_read_input_tokens"].as_u64(),
+                u["output_tokens"].as_u64()
+            ),
+            (Some(800), Some(1_400), Some(150))
+        );
+        let ms = u["api_ms"].as_u64().expect("api_ms");
+        assert!((50..250).contains(&ms), "the tool run is left out: {ms}ms");
     }
 
     #[test]
