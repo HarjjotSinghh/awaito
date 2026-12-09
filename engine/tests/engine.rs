@@ -865,8 +865,13 @@ fn busy(t: &T) -> String {
         .eng
         .start("fake", &t.b.proj, "sleep:20 work", StartArgs::default())
         .unwrap();
+    // the fake's own sleep tool lands after Running: wait for it, so it cannot reset progress
+    // after a test has moved the clock
     assert!(common::until(
-        || t.get(&r.id).status == Status::Running,
+        || {
+            let g = t.get(&r.id);
+            g.status == Status::Running && g.activity == "sleep 20"
+        },
         5.0
     ));
     r.id
@@ -996,5 +1001,35 @@ fn test_a_quiet_tool_gets_longer_than_a_quiet_model() {
         (v["stalled"].as_str(), v["stalledOn"].as_str()),
         (Some("stalled"), Some("model"))
     );
+    t.eng.stop(&id, None).unwrap();
+}
+
+#[test]
+fn test_parallel_tools_keep_the_tool_wait_until_the_last_result() {
+    let now = Arc::new(Mutex::new(1_800_000_000.0_f64));
+    let read = now.clone();
+    let b = Base::new();
+    let fake = fake("fake");
+    let config = EngineConfig {
+        clock: Some(Arc::new(move || *read.lock().unwrap())),
+        ..EngineConfig::default()
+    };
+    let eng = Engine::with_config(b.store.clone(), vec![dyn_a(&fake)], config).unwrap();
+    let t = T { b, fake, eng };
+    let id = busy(&t);
+    let bump = |s: f64| *now.lock().unwrap() += s;
+    let view = |t: &T| as_json(&t.eng.view(&id).unwrap());
+    tool(&t, &id, "build", "Bash:cargo build");
+    tool(&t, &id, "read", "Read:a.rs");
+    result(&t, &id, "read", "ok", false); // the quick read ends; the build still runs
+    bump(300.0);
+    let v = view(&t);
+    assert_eq!(
+        (v["stalled"].as_str(), v["stalledOn"].as_str()),
+        (Some("quiet"), Some("tool"))
+    );
+    result(&t, &id, "build", "ok", false);
+    bump(300.0);
+    assert_eq!(view(&t)["stalledOn"], "model");
     t.eng.stop(&id, None).unwrap();
 }

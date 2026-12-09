@@ -37,7 +37,7 @@ pub const LAST_AGENT_CHARS: usize = 600;
 pub const LAST_USER_CHARS: usize = 300;
 
 /// `threads.FIELDS`: the record keys `update` may change.
-pub const FIELDS: [&str; 36] = [
+pub const FIELDS: [&str; 41] = [
     "title",
     "status",
     "session",
@@ -74,6 +74,11 @@ pub const FIELDS: [&str; 36] = [
     "subagents",
     "movedTo",
     "movedFrom",
+    "lastError",
+    "retry",
+    "context",
+    "compactions",
+    "looping",
 ];
 
 // --- record types --------------------------------------------------------------------------------

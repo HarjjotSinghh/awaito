@@ -92,7 +92,7 @@ fn code_kind(code: &str) -> Option<&'static str> {
         "usageLimitExceeded" => "usage_limit",
         "rate_limit" => "rate_limit",
         "authentication_failed" | "unauthorized" | "Unauthorized" => "auth",
-        "billing_error" | "error_max_budget_usd" => "budget",
+        "billing_error" | "error_max_budget_usd" | "budget_exhausted" => "budget",
         "prompt_too_long" | "contextWindowExceeded" | "ContextWindowExceeded" => "context_overflow",
         "rapid_refill_breaker" => "context_overflow",
         "serverOverloaded" | "overloaded_error" => "overloaded",
@@ -409,8 +409,17 @@ impl Loops {
         }
         // dense: one call LOOP_DENSE times among the last LOOP_DENSE_WINDOW, result unchanged
         let start = all.len().saturating_sub(LOOP_DENSE_WINDOW);
+        // counted back from the newest call: a different result for the same call is progress,
+        // so nothing before it counts
         let last = *all.last()?;
-        let n = all[start..].iter().filter(|c| same(c, last)).count();
+        let mut n = 0;
+        for c in all[start..].iter().rev() {
+            if same(c, last) {
+                n += 1;
+            } else if c.sig == last.sig && c.result.is_some() {
+                break;
+            }
+        }
         if n >= LOOP_DENSE {
             return hit("dense", last, n);
         }
@@ -657,6 +666,19 @@ mod tests {
         .unwrap();
         assert_eq!(hit["rule"], "dense");
         assert_eq!(hit["count"], 4);
+        // a changed result in between is progress: r r new r r is not a dense loop
+        let calls = [
+            ("a", "r", "Read"),
+            ("b", "1", "Grep"),
+            ("a", "r", "Read"),
+            ("c", "2", "Glob"),
+            ("a", "new", "Read"),
+            ("d", "3", "Grep"),
+            ("a", "r", "Read"),
+            ("e", "4", "Glob"),
+            ("a", "r", "Read"),
+        ];
+        assert!(run(&mut Loops::default(), &calls).is_none());
         // varied work: nothing
         let calls: Vec<(String, String)> = (0..10)
             .map(|i| (format!("s{i}"), format!("r{i}")))

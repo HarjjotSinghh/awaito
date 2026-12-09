@@ -267,6 +267,8 @@ struct ProcState {
     /// The context in use from the last `tokenUsage` (`last.totalTokens`), and a compaction whose
     /// size after is the next `tokenUsage` (codex's notification has no counts).
     ctx_used: u64,
+    /// The `modelContextWindow` of that `tokenUsage`, so a window change alone still reports.
+    ctx_window: Option<u64>,
     compacting: bool,
     /// The `contextCompaction` item already reported: codex sends it as `item/started` and again
     /// as `item/completed`, with the `tokenUsage` for the size after in between.
@@ -1041,11 +1043,14 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                                 .get("exitCode")
                                 .and_then(Value::as_i64)
                                 .is_some_and(|c| c != 0);
+                        // MCP and other tool items carry their output in `result` / `error`
                         let body = format!(
-                            "{}|{}|{}",
+                            "{}|{}|{}|{}|{}",
                             str_of(&item, "aggregatedOutput").unwrap_or(""),
                             item.get("exitCode").unwrap_or(&Value::Null),
-                            str_of(&item, "status").unwrap_or("")
+                            str_of(&item, "status").unwrap_or(""),
+                            item.get("result").unwrap_or(&Value::Null),
+                            item.get("error").unwrap_or(&Value::Null),
                         );
                         out.push(json!({"kind": "tool_result", "id": id, "error": failed,
                                         "digest": format!("{:016x}", health::fnv(&body))}));
@@ -1074,8 +1079,9 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                         if std::mem::take(&mut st.compacting) {
                             out.push(json!({"kind": "compaction", "state": "done", "after": used}));
                         }
-                        if used != st.ctx_used {
+                        if used != st.ctx_used || window != st.ctx_window {
                             st.ctx_used = used;
+                            st.ctx_window = window;
                             out.push(health::context_event(used, window, None));
                         }
                     }

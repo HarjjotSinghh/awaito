@@ -310,12 +310,13 @@ struct Registry {
     caps: BTreeMap<String, Capabilities>,
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 struct Seen {
     event: Option<f64>,
     progress: Option<f64>,
-    /// The main thread's last tool call has no result yet: a quiet thread waits on its tool.
-    open_tool: bool,
+    /// Main-thread tool calls with no result yet: a quiet thread waits on its tools. Parallel
+    /// calls each hold an id, so a quick read finishing never ends a long build's wait.
+    open_tools: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -814,8 +815,18 @@ impl Engine {
         let mut turns = lock(&self.0.mu);
         let s = turns.seen.entry(tid.into()).or_default();
         match kind {
-            "tool" if main && closable => s.open_tool = true,
-            "tool_result" | "text" | "finished" | "error" => s.open_tool = false,
+            "tool" if main && closable => {
+                if let Some(id) = ev.get("id").and_then(Value::as_str) {
+                    s.open_tools.insert(id.into());
+                }
+            }
+            "tool_result" => match ev.get("id").and_then(Value::as_str) {
+                Some(id) => {
+                    s.open_tools.remove(id);
+                }
+                None => s.open_tools.clear(),
+            },
+            "text" | "finished" | "error" => s.open_tools.clear(),
             _ => {}
         }
         let id = ev.get("id").and_then(Value::as_str);
@@ -1888,14 +1899,14 @@ impl Engine {
         let seen = lock(&self.0.mu)
             .seen
             .get(&rec.id)
-            .copied()
+            .cloned()
             .unwrap_or_default();
         let upd = parse_iso(&rec.updated_at).unwrap_or(now);
         let last_event = seen.event.unwrap_or(upd);
         let last_progress = seen.progress.unwrap_or(last_event);
         let quiet = (now - last_progress).max(0.0);
         // a long build or test is not a stuck model: a tool gets three times as long
-        let (quiet_after, stalled_after) = if seen.open_tool {
+        let (quiet_after, stalled_after) = if !seen.open_tools.is_empty() {
             (health::TOOL_QUIET_AFTER, health::TOOL_STALLED_AFTER)
         } else {
             (QUIET_AFTER, STALLED_AFTER)
@@ -1905,7 +1916,7 @@ impl Engine {
             Status::Starting | Status::Running if quiet >= quiet_after => Some(Stall::Quiet),
             _ => None,
         };
-        let stalled_on = stalled.map(|_| if seen.open_tool { "tool" } else { "model" });
+        let stalled_on = stalled.map(|_| if !seen.open_tools.is_empty() { "tool" } else { "model" });
         View {
             record: rec,
             last_event_at: iso(last_event),
