@@ -26,6 +26,9 @@
 //!   it inside the turn; `marketing` and `season page` run in the background (`Async agent
 //!   launched`). The turn ends; `<secs>` later `marketing` reports `completed`, and `<secs>` after
 //!   that `season page` reports `failed`. No turn of claude's own follows.
+//! - `wire: <json> ||| <json> ...` writes each JSON line as given (with `session_id` added), for
+//!   tests of line shapes the scripts above do not cover (api_retry, compact_boundary, sidechain
+//!   frames). Ends with an echo `result` unless one of the lines is a `result`.
 //! - Allow answers with `updatedPermissions` are kept like claude keeps session rules: a later ask
 //!   that a rule (or `setMode acceptEdits`) covers runs without asking and replies `auto-allowed`.
 //! - `FAKE_CLAUDE_SESSIONS=1` writes a session file per session under
@@ -427,6 +430,23 @@ impl Fake {
             let text = "Claude AI usage limit reached";
             self.assistant(json!([{"type": "text", "text": text}]));
             self.result("success", true, text);
+            return;
+        }
+        if let Some(body) = prompt.strip_prefix("wire:") {
+            let mut ended = false;
+            for part in body.split("|||") {
+                let Ok(mut v) = serde_json::from_str::<Value>(part.trim()) else {
+                    continue;
+                };
+                if v.get("session_id").is_none() {
+                    v["session_id"] = json!(self.session);
+                }
+                ended |= v.get("type").and_then(Value::as_str) == Some("result");
+                out(&v);
+            }
+            if !ended {
+                self.result("success", false, "wired");
+            }
             return;
         }
         if let Some(name) = word.strip_prefix("tool:") {

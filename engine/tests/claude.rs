@@ -1954,3 +1954,259 @@ fn test_live_sync_lists_only_sessions_a_person_has_open() {
     other.kill().ok();
     other.wait().ok();
 }
+
+/// A `wire:` prompt for the fake claude: the given stream-json lines in order.
+fn wired(lines: &[Value]) -> String {
+    let parts: Vec<String> = lines.iter().map(Value::to_string).collect();
+    format!("wire: {}", parts.join(" ||| "))
+}
+
+#[test]
+fn test_api_retry_then_overloaded_failure_has_a_kind() {
+    use serde_json::json;
+    let c = C::new(None, None);
+    let prompt = wired(&[
+        json!({"type": "system", "subtype": "api_retry", "attempt": 1, "max_retries": 10,
+               "retry_delay_ms": 600, "error_status": 529, "error": "overloaded_error"}),
+        json!({"type": "result", "subtype": "success", "is_error": true,
+               "result": "API Error: 529 Overloaded", "terminal_reason": "api_error",
+               "api_error_status": 529, "total_cost_usd": 0.0}),
+    ]);
+    let r = c.wait(&c.start(&prompt).id);
+    assert_eq!(r.status, Status::Error);
+    let e = r.last_error.unwrap();
+    assert_eq!(
+        (e["kind"].as_str(), e["status"].as_u64()),
+        (Some("overloaded"), Some(529))
+    );
+    let retry = c
+        .events(&r.id)
+        .into_iter()
+        .find(|e| e["kind"] == "retry")
+        .unwrap();
+    assert_eq!(
+        (retry["attempt"].as_u64(), retry["maxAttempts"].as_u64()),
+        (Some(1), Some(10))
+    );
+    assert_eq!(retry["errorInfo"]["kind"], "overloaded");
+}
+
+#[test]
+fn test_auth_error_from_the_assistant_line() {
+    use serde_json::json;
+    let c = C::new(None, None);
+    let prompt = wired(&[
+        json!({"type": "assistant", "parent_tool_use_id": null, "error": "authentication_failed",
+               "message": {"role": "assistant", "model": "<synthetic>",
+                           "content": [{"type": "text", "text": "Invalid API key. Please run /login"}]}}),
+        json!({"type": "result", "subtype": "success", "is_error": true,
+               "result": "Invalid API key. Please run /login", "total_cost_usd": 0.0}),
+    ]);
+    let r = c.wait(&c.start(&prompt).id);
+    assert_eq!(r.last_error.unwrap()["kind"], "auth");
+}
+
+#[test]
+fn test_claude_exit_mid_turn_is_a_crash() {
+    let c = C::new(None, None);
+    let r = c.wait(&c.start("crash now").id);
+    assert_eq!(r.status, Status::Error);
+    assert_eq!(r.last_error.unwrap()["kind"], "crash");
+}
+
+#[test]
+fn test_context_and_compaction_from_the_stream() {
+    use serde_json::json;
+    let c = C::new(None, None);
+    let usage = |i: u64| {
+        json!({"input_tokens": 5, "cache_creation_input_tokens": 0,
+                               "cache_read_input_tokens": i, "output_tokens": 9})
+    };
+    let prompt = wired(&[
+        json!({"type": "assistant", "parent_tool_use_id": null, "message": {"role": "assistant",
+               "model": "claude-fake", "usage": usage(150_000),
+               "content": [{"type": "text", "text": "reading"}]}}),
+        // a subagent's usage is not the main context
+        json!({"type": "assistant", "parent_tool_use_id": "toolu_x", "message": {"role": "assistant",
+               "model": "claude-fake", "usage": usage(9),
+               "content": [{"type": "text", "text": "sub"}]}}),
+        json!({"type": "system", "subtype": "status", "status": "compacting"}),
+        json!({"type": "system", "subtype": "status", "status": null, "compact_result": "success"}),
+        json!({"type": "system", "subtype": "compact_boundary",
+               "compact_metadata": {"trigger": "auto", "pre_tokens": 150_005, "post_tokens": 21_000}}),
+        json!({"type": "result", "subtype": "success", "is_error": false, "result": "done",
+               "total_cost_usd": 0.0,
+               "modelUsage": {"claude-fake": {"contextWindow": 1_000_000}}}),
+    ]);
+    let r = c.wait(&c.start(&prompt).id);
+    assert_eq!(r.status, Status::Idle);
+    let ctx = r.context.unwrap();
+    assert_eq!(
+        ctx["used"], 21_000,
+        "the bar drops to the size after the compaction"
+    );
+    assert_eq!(
+        (ctx["window"].as_u64(), ctx["source"].as_str()),
+        (Some(1_000_000), Some("wire"))
+    );
+    assert_eq!(ctx["threshold"], 1_000_000 - 33_000);
+    let list = r.compactions.unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    let done = &list[0];
+    assert_eq!(
+        (
+            done["state"].as_str(),
+            done["trigger"].as_str(),
+            done["before"].as_u64(),
+            done["after"].as_u64()
+        ),
+        (Some("done"), Some("auto"), Some(150_005), Some(21_000))
+    );
+    let used: Vec<u64> = c
+        .events(&r.id)
+        .iter()
+        .filter(|e| e["kind"] == "context")
+        .filter_map(|e| e["used"].as_u64())
+        .collect();
+    assert_eq!(used, [150_005, 21_000, 21_000]);
+}
+
+#[test]
+fn test_subagent_steps_prompt_and_result() {
+    use serde_json::json;
+    let c = C::new(None, None);
+    let main = |content: Value| {
+        json!({"type": "assistant", "parent_tool_use_id": null,
+        "message": {"role": "assistant", "model": "claude-fake", "content": content}})
+    };
+    let side = |parent: &str, content: Value| {
+        json!({"type": "assistant",
+        "parent_tool_use_id": parent,
+        "message": {"role": "assistant", "model": "claude-fake", "content": content}})
+    };
+    let prompt = wired(&[
+        main(
+            json!([{"type": "tool_use", "id": "toolu_a", "name": "Agent", "input": {
+            "description": "Audit the auth tests", "subagent_type": "Explore",
+            "prompt": "Find why the auth tests fail."}}]),
+        ),
+        json!({"type": "system", "subtype": "task_started", "task_id": "t1", "tool_use_id": "toolu_a",
+               "task_type": "local_agent", "description": "Audit the auth tests"}),
+        // a background Bash is a task, never a subagent
+        json!({"type": "system", "subtype": "task_started", "task_id": "t2",
+               "tool_use_id": "toolu_bash", "task_type": "local_bash", "description": "pnpm dev"}),
+        side(
+            "toolu_a",
+            json!([{"type": "tool_use", "id": "toolu_r", "name": "Read",
+                                "input": {"file_path": "/w/auth.ts"}}]),
+        ),
+        json!({"type": "system", "subtype": "task_progress", "task_id": "t1",
+               "description": "Reading auth.ts"}),
+        side(
+            "toolu_a",
+            json!([{"type": "text", "text": "Three tests fail on the token check."}]),
+        ),
+        // a frame before its subagent started is held, then follows the start
+        side("toolu_b", json!([{"type": "text", "text": "early frame"}])),
+        main(json!([{"type": "tool_use", "id": "toolu_b", "name": "Task",
+                     "input": {"description": "Scan routes", "prompt": "List the routes."}}])),
+        json!({"type": "user", "parent_tool_use_id": null, "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_a",
+             "content": [{"type": "text", "text": "Found 3 failing tests in auth.ts"}]},
+            {"type": "tool_result", "tool_use_id": "toolu_b", "content": "No routes."}]}}),
+        // a late failure for an ended subagent changes nothing
+        json!({"type": "system", "subtype": "task_notification", "task_id": "t1",
+               "tool_use_id": "toolu_a", "status": "failed"}),
+    ]);
+    let r = c.wait(&c.start(&prompt).id);
+    let subs = r.subagents.unwrap();
+    let subs = subs.as_array().unwrap();
+    assert_eq!(
+        subs.len(),
+        2,
+        "the local_bash task is not a subagent: {subs:?}"
+    );
+    let a = &subs[0];
+    assert_eq!(
+        (
+            a["state"].as_str(),
+            a["type"].as_str(),
+            a["prompt"].as_str()
+        ),
+        (
+            Some("done"),
+            Some("Explore"),
+            Some("Find why the auth tests fail.")
+        )
+    );
+    assert_eq!(a["result"], "Found 3 failing tests in auth.ts");
+    assert_eq!(a["action"], "Reading auth.ts");
+    assert_eq!(subs[1]["result"], "No routes.");
+    let evs = c.events(&r.id);
+    let tool = evs
+        .iter()
+        .find(|e| e["kind"] == "tool" && e["name"] == "Read")
+        .unwrap();
+    assert_eq!(tool["parent"], "toolu_a");
+    let steps: Vec<(&str, &str)> = evs
+        .iter()
+        .filter(|e| e["kind"] == "step")
+        .map(|e| (e["parent"].as_str().unwrap(), e["text"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            ("toolu_a", "Three tests fail on the token check."),
+            ("toolu_b", "early frame")
+        ]
+    );
+    let start_b = evs
+        .iter()
+        .position(|e| e["kind"] == "subagent" && e["id"] == "toolu_b")
+        .unwrap();
+    let early = evs.iter().position(|e| e["text"] == "early frame").unwrap();
+    assert!(early > start_b, "a held frame follows its subagent's start");
+    // the main thread's last words are not the subagent's
+    assert_ne!(r.last_agent, "Three tests fail on the token check.");
+}
+
+#[test]
+fn test_repeated_call_with_the_same_result_is_a_loop_and_breaker_is_a_compaction_loop() {
+    use serde_json::json;
+    let c = C::new(None, None);
+    let mut lines = vec![];
+    for i in 0..3 {
+        let id = format!("toolu_{i}");
+        lines.push(
+            json!({"type": "assistant", "parent_tool_use_id": null, "message": {
+            "role": "assistant", "model": "claude-fake", "content": [{"type": "tool_use", "id": id,
+            "name": "Bash", "input": {"command": "cat missing.txt"}}]}}),
+        );
+        lines.push(
+            json!({"type": "user", "parent_tool_use_id": null, "message": {"role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": id, "is_error": true,
+                         "content": "cat: missing.txt: No such file"}]}}),
+        );
+    }
+    let r = c.wait(&c.start(&wired(&lines)).id);
+    let l = r.looping.unwrap();
+    assert_eq!(
+        (l["rule"].as_str(), l["tool"].as_str()),
+        (Some("repeat"), Some("Bash"))
+    );
+    assert_eq!(
+        r.status,
+        Status::Idle,
+        "a failing tool is not an agent failure"
+    );
+    // claude's own compaction breaker
+    let c = C::new(None, None);
+    let prompt = wired(&[
+        json!({"type": "result", "subtype": "error_during_execution",
+        "is_error": true, "terminal_reason": "rapid_refill_breaker",
+        "errors": ["Context refilled right after compacting"], "total_cost_usd": 0.0}),
+    ]);
+    let r = c.wait(&c.start(&prompt).id);
+    assert_eq!(r.last_error.unwrap()["kind"], "context_overflow");
+    assert_eq!(r.looping.unwrap()["rule"], "breaker");
+}

@@ -35,6 +35,7 @@ use crate::adapter::{
     Adapter, AdapterError, Answer, Availability, Emit, Interrupt, Respond, RunSpec, SessionInfo,
     Sessions, Steer,
 };
+use crate::health;
 use crate::store::realpath;
 use crate::sync::{Flag, lock};
 use crate::time::{iso, parse_iso};
@@ -118,6 +119,45 @@ fn error_kind(err: &Value) -> Option<String> {
         Value::Object(m) => m.keys().next().cloned(),
         _ => None,
     }
+}
+
+/// A `contextCompaction` item, from `item/started` or `item/completed`: reported once per item id.
+/// Codex 0.173 sends `item/started`, then the `tokenUsage` with the size after, then
+/// `item/completed`, so the compaction must start on whichever notice comes first.
+fn codex_compaction_item(st: &mut ProcState, item: &Value) -> Option<Value> {
+    if str_of(item, "type") != Some("contextCompaction") {
+        return None;
+    }
+    if let Some(id) = str_of(item, "id") {
+        if st.compact_item.as_deref() == Some(id) {
+            return None;
+        }
+        st.compact_item = Some(id.to_string());
+    }
+    codex_compacted(st)
+}
+
+/// Codex compacted the thread: a running compaction with the size before; the next `tokenUsage`
+/// ends it with the size after. Repeated notices for one compaction add nothing.
+fn codex_compacted(st: &mut ProcState) -> Option<Value> {
+    if st.compacting {
+        return None;
+    }
+    st.compacting = true;
+    let mut ev = json!({"kind": "compaction", "state": "running", "trigger": "auto"});
+    if st.ctx_used > 0 {
+        ev["before"] = json!(st.ctx_used);
+    }
+    Some(ev)
+}
+
+/// The HTTP status inside `codexErrorInfo` (`{"responseStreamDisconnected": {"httpStatusCode":
+/// 502}}`), when there is one.
+fn http_status(err: &Value) -> Option<u64> {
+    err.get("codexErrorInfo")?
+        .as_object()?
+        .values()
+        .find_map(|v| v.get("httpStatusCode").and_then(Value::as_u64))
 }
 
 /// A window's scope name from its length: `five_hour`, `seven_day`, else `<n>m`.
@@ -221,6 +261,18 @@ struct ProcState {
     text: Option<String>,
     usage: Option<Value>,
     error: Option<String>,
+    /// The `codexErrorInfo` name and HTTP status of this turn's last final error.
+    error_code: Option<String>,
+    error_status: Option<u64>,
+    /// The context in use from the last `tokenUsage` (`last.totalTokens`), and a compaction whose
+    /// size after is the next `tokenUsage` (codex's notification has no counts).
+    ctx_used: u64,
+    /// The `modelContextWindow` of that `tokenUsage`, so a window change alone still reports.
+    ctx_window: Option<u64>,
+    compacting: bool,
+    /// The `contextCompaction` item already reported: codex sends it as `item/started` and again
+    /// as `item/completed`, with the `tokenUsage` for the size after in between.
+    compact_item: Option<String>,
     model: Option<String>,
     effort: Option<String>,
     access: Access,
@@ -263,6 +315,14 @@ impl ProcState {
                     .map(String::from)
                     .or_else(|| self.error.clone())
                     .unwrap_or_else(|| format!("codex turn ended {status}"));
+                let code = err.and_then(error_kind).or_else(|| self.error_code.clone());
+                ev["errorInfo"] = health::error_info(&health::Failure {
+                    code: code.as_deref(),
+                    status: err.and_then(http_status).or(self.error_status),
+                    message: &msg,
+                    blocked,
+                    exited: false,
+                });
                 ev["ok"] = json!(false);
                 ev["error"] = json!(msg);
                 ev["stop_reason"] = json!(if blocked { "limit" } else { "error" });
@@ -280,6 +340,8 @@ impl ProcState {
         self.text = None;
         self.usage = None;
         self.error = None;
+        self.error_code = None;
+        self.error_status = None;
         ev
     }
 }
@@ -639,7 +701,13 @@ fn read_stdout(p: Arc<Proc>, sh: Weak<Shared>, tid: String, stdout: std::process
                     msg.push_str(": ");
                     msg.push_str(&tail);
                 }
-                evs.push(json!({"kind": "error", "message": msg}));
+                let info = health::error_info(&health::Failure {
+                    code: st.error_code.as_deref(),
+                    message: &msg,
+                    exited: st.error.is_none(),
+                    ..health::Failure::default()
+                });
+                evs.push(json!({"kind": "error", "message": msg, "errorInfo": info}));
             }
         }
         st.turn = false;
@@ -943,12 +1011,51 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                     }
                 }
                 "item/started" => {
-                    if let Some(ev) = params.get("item").and_then(tool_event) {
+                    if let Some(item) = params.get("item") {
+                        out.extend(codex_compaction_item(&mut st, item));
+                    }
+                    if let Some(item) = params.get("item")
+                        && let Some(mut ev) = tool_event(item)
+                    {
+                        if let Some(id) = str_of(item, "id") {
+                            ev["id"] = json!(id);
+                        }
+                        let input = ["command", "changes", "arguments", "query"]
+                            .iter()
+                            .find_map(|k| item.get(*k))
+                            .unwrap_or(&Value::Null);
+                        let name = str_of(&ev, "name").unwrap_or("tool").to_string();
+                        ev["sig"] = json!(health::signature(&name, input));
                         out.push(ev);
                     }
                 }
+                "thread/compacted" | "contextCompacted" | "thread/contextCompacted" => {
+                    out.extend(codex_compacted(&mut st));
+                }
                 "item/completed" => {
                     let item = params.get("item").cloned().unwrap_or(json!({}));
+                    if tool_event(&item).is_some()
+                        && let Some(id) = str_of(&item, "id")
+                    {
+                        // what the tool gave back, for the loop detector: output and exit code
+                        let failed = str_of(&item, "status") == Some("failed")
+                            || item
+                                .get("exitCode")
+                                .and_then(Value::as_i64)
+                                .is_some_and(|c| c != 0);
+                        // MCP and other tool items carry their output in `result` / `error`
+                        let body = format!(
+                            "{}|{}|{}|{}|{}",
+                            str_of(&item, "aggregatedOutput").unwrap_or(""),
+                            item.get("exitCode").unwrap_or(&Value::Null),
+                            str_of(&item, "status").unwrap_or(""),
+                            item.get("result").unwrap_or(&Value::Null),
+                            item.get("error").unwrap_or(&Value::Null),
+                        );
+                        out.push(json!({"kind": "tool_result", "id": id, "error": failed,
+                                        "digest": format!("{:016x}", health::fnv(&body))}));
+                    }
+                    out.extend(codex_compaction_item(&mut st, &item));
                     if str_of(&item, "type") == Some("agentMessage")
                         && let Some(t) = str_of(&item, "text").filter(|t| !t.is_empty())
                     {
@@ -960,6 +1067,24 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                     }
                 }
                 "thread/tokenUsage/updated" => {
+                    let usage = params.get("tokenUsage");
+                    if let Some(used) = usage
+                        .and_then(|u| u.get("last"))
+                        .and_then(|l| l.get("totalTokens"))
+                        .and_then(Value::as_u64)
+                    {
+                        let window = usage
+                            .and_then(|u| u.get("modelContextWindow"))
+                            .and_then(Value::as_u64);
+                        if std::mem::take(&mut st.compacting) {
+                            out.push(json!({"kind": "compaction", "state": "done", "after": used}));
+                        }
+                        if used != st.ctx_used || window != st.ctx_window {
+                            st.ctx_used = used;
+                            st.ctx_window = window;
+                            out.push(health::context_event(used, window, None));
+                        }
+                    }
                     if let Some(last) = params.get("tokenUsage").and_then(|u| u.get("last")) {
                         let n = |k: &str| last.get(k).and_then(Value::as_u64).unwrap_or(0);
                         st.usage = Some(json!({
@@ -981,6 +1106,20 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
                     let msg = str_of(&err, "message").unwrap_or("").to_string();
+                    if retry {
+                        // codex retries the request itself: the turn waits on the API
+                        let kind = error_kind(&err);
+                        out.push(json!({"kind": "retry",
+                        "errorInfo": health::error_info(&health::Failure {
+                            code: kind.as_deref(),
+                            status: http_status(&err),
+                            message: &msg,
+                            ..health::Failure::default()
+                        })}));
+                    } else {
+                        st.error_code = error_kind(&err);
+                        st.error_status = http_status(&err);
+                    }
                     if !retry {
                         if !msg.is_empty() {
                             st.error = Some(msg.clone());
@@ -1026,6 +1165,9 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                         for rid in closed {
                             out.push(json!({"kind": "request_closed", "id": rid,
                                             "state": "cancelled"}));
+                        }
+                        if std::mem::take(&mut st.compacting) {
+                            out.push(json!({"kind": "compaction", "state": "done"}));
                         }
                         let ev = st.finished(&status, err.as_ref());
                         out.push(ev);
@@ -1469,8 +1611,9 @@ mod tests {
     #[test]
     fn ok_turn_is_text_then_finished() {
         let (evs, sh) = replay("app_ok");
-        assert_eq!(kinds(&evs), ["text", "finished"]);
-        let f = &evs[1];
+        assert_eq!(kinds(&evs), ["text", "context", "finished"]);
+        assert_eq!(evs[1]["window"], 475000);
+        let f = &evs[2];
         assert_eq!(f["ok"], true);
         assert_eq!(f["stop_reason"], "end_turn");
         assert_eq!(f["text"], "OK");
@@ -1489,7 +1632,10 @@ mod tests {
                 "tool",
                 "request",
                 "request_closed",
+                "tool_result",
+                "context",
                 "text",
+                "context",
                 "finished"
             ]
         );
@@ -1499,7 +1645,8 @@ mod tests {
         assert_eq!(r["summary"], "Run: touch spike.txt");
         assert_eq!(r["payload"]["cwd"], "/tmp/awaito-codex-proj");
         assert_eq!(evs[1]["name"], "Bash");
-        assert_eq!(evs[5]["text"], "DONE");
+        assert_eq!(evs[4]["id"], evs[1]["id"]);
+        assert_eq!(evs[6]["text"], "DONE");
     }
 
     #[test]
@@ -1509,6 +1656,93 @@ mod tests {
         assert_eq!(f["kind"], "finished");
         assert_eq!(f["stop_reason"], "interrupted");
         assert_eq!(f["stopped"], true);
+    }
+
+    #[test]
+    fn token_usage_is_context_and_compaction_takes_the_next_one_as_after() {
+        let (p, sh) = bare();
+        let usage = |n: u64| {
+            json!({"method": "thread/tokenUsage/updated", "params": {"tokenUsage": {
+            "last": {"totalTokens": n, "inputTokens": n, "cachedInputTokens": 0, "outputTokens": 0},
+            "modelContextWindow": 272000}}})
+        };
+        let evs = on_line(&p, &sh, &usage(200_000)).1;
+        assert_eq!(kinds(&evs), ["context"]);
+        assert_eq!(
+            (evs[0]["used"].as_u64(), evs[0]["window"].as_u64()),
+            (Some(200_000), Some(272_000))
+        );
+        let note =
+            json!({"method": "thread/compacted", "params": {"threadId": "x", "turnId": "t"}});
+        let evs = on_line(&p, &sh, &note).1;
+        assert_eq!(
+            (evs[0]["state"].as_str(), evs[0]["before"].as_u64()),
+            (Some("running"), Some(200_000))
+        );
+        assert!(
+            on_line(&p, &sh, &note).1.is_empty(),
+            "one compaction, one event"
+        );
+        let evs = on_line(&p, &sh, &usage(30_000)).1;
+        assert_eq!(kinds(&evs), ["compaction", "context"]);
+        assert_eq!(
+            (evs[0]["state"].as_str(), evs[0]["after"].as_u64()),
+            (Some("done"), Some(30_000))
+        );
+    }
+
+    #[test]
+    fn compaction_item_started_then_usage_then_completed_is_one_compaction() {
+        // the order a real codex 0.173 app-server sent for thread/compact/start (9 Dec 2026)
+        let (p, sh) = bare();
+        let usage = |n: u64| {
+            json!({"method": "thread/tokenUsage/updated", "params": {"tokenUsage": {
+            "last": {"totalTokens": n, "inputTokens": n, "cachedInputTokens": 0, "outputTokens": 0},
+            "modelContextWindow": 272000}}})
+        };
+        let item = |m: &str| {
+            json!({"method": m, "params": {"threadId": "x", "turnId": "t",
+            "item": {"type": "contextCompaction", "id": "c1"}}})
+        };
+        on_line(&p, &sh, &usage(150_000));
+        let evs = on_line(&p, &sh, &item("item/started")).1;
+        assert_eq!(
+            (evs[0]["state"].as_str(), evs[0]["before"].as_u64()),
+            (Some("running"), Some(150_000))
+        );
+        let evs = on_line(&p, &sh, &usage(20_000)).1;
+        assert_eq!(kinds(&evs), ["compaction", "context"]);
+        assert_eq!(evs[0]["after"].as_u64(), Some(20_000));
+        assert!(
+            on_line(&p, &sh, &item("item/completed")).1.is_empty(),
+            "item/completed of the same compaction adds nothing"
+        );
+    }
+
+    #[test]
+    fn usage_limit_finish_has_an_error_kind() {
+        let (evs, _) = replay("app_usage_limit");
+        assert_eq!(evs[1]["errorInfo"]["kind"], "usage_limit");
+    }
+
+    #[test]
+    fn retried_errors_are_retry_events_and_final_ones_have_a_kind() {
+        let (p, sh) = bare();
+        let retry = json!({"method": "error", "params": {"willRetry": true, "error": {
+            "message": "stream disconnected before completion",
+            "codexErrorInfo": {"responseStreamDisconnected": {"httpStatusCode": 502}}}}});
+        let evs = on_line(&p, &sh, &retry).1;
+        assert_eq!(kinds(&evs), ["retry"]);
+        assert_eq!(evs[0]["errorInfo"]["kind"], "network");
+        assert_eq!(evs[0]["errorInfo"]["status"], 502);
+        let fail = json!({"method": "error", "params": {"willRetry": false, "error": {
+            "message": "Context window exceeded", "codexErrorInfo": "contextWindowExceeded"}}});
+        assert!(on_line(&p, &sh, &fail).1.is_empty());
+        let done = json!({"method": "turn/completed", "params": {"turn": {"id": "t", "status": "failed"}}});
+        let evs = on_line(&p, &sh, &done).1;
+        let fin = evs.iter().find(|e| e["kind"] == "finished").unwrap();
+        assert_eq!(fin["errorInfo"]["kind"], "context_overflow");
+        assert_eq!(fin["error"], "Context window exceeded");
     }
 
     #[test]

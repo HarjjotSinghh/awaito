@@ -16,6 +16,7 @@ use crate::adapter::{
     Adapter, AdapterError, Answer, Availability, Emit, RunSpec, SessionInfo, Sessions,
 };
 use crate::caps::{Capabilities, CapsError, ENGINE_OPTIONS, check_caps, refine_caps};
+use crate::health;
 use crate::items;
 use crate::json::{py_list, py_tuple, pystr, truthy};
 use crate::store::{Limit, Patch, Record, Request, StoreError, ThreadStore, is_agent_name};
@@ -297,6 +298,10 @@ pub struct View {
     pub quiet_for: f64,
     /// Busy threads only, never while waiting.
     pub stalled: Option<Stall>,
+    /// What a quiet or stalled thread waits on: `tool` (its last tool call has no result yet; the
+    /// tool thresholds apply) or `model`. Absent when not quiet.
+    #[serde(rename = "stalledOn", skip_serializing_if = "Option::is_none")]
+    pub stalled_on: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -305,10 +310,13 @@ struct Registry {
     caps: BTreeMap<String, Capabilities>,
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 struct Seen {
     event: Option<f64>,
     progress: Option<f64>,
+    /// Main-thread tool calls with no result yet: a quiet thread waits on its tools. Parallel
+    /// calls each hold an id, so a quick read finishing never ends a long build's wait.
+    open_tools: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -322,6 +330,8 @@ struct Turns {
     stopping: HashSet<String>,
     /// Thread id to last event and last progress time, in memory only.
     seen: HashMap<String, Seen>,
+    /// Loop detection over each thread's main tool calls in the current turn, in memory only.
+    loops: HashMap<String, health::Loops>,
 }
 
 struct Inner {
@@ -567,6 +577,9 @@ impl Engine {
                 status: Some(Status::Interrupted),
                 activity: Some(String::new()),
                 error: Some(note.into()),
+                last_error: Some(Some(json!({"kind": "session_ended", "message": note,
+                                            "retryable": false, "at": iso(now)}))),
+                retry: Some(None),
                 ..Patch::default()
             };
             if self
@@ -789,6 +802,69 @@ impl Engine {
         {
             f.set();
         }
+    }
+
+    /// Loop and tool-wait bookkeeping for one event of `tid`: main-thread tool calls open the
+    /// tool clock and feed the loop detector, results close it; a turn's end resets both. Returns
+    /// a loop the event completes.
+    fn watch(&self, tid: &str, kind: &str, ev: &Map<String, Value>) -> Option<Value> {
+        let main = ev.get("parent").is_none_or(Value::is_null);
+        // Only adapters that report tool results (an `id` to close) open the tool clock, so a
+        // tool event with no result to wait for keeps the model thresholds.
+        let closable = ev.get("id").is_some_and(Value::is_string);
+        let mut turns = lock(&self.0.mu);
+        let s = turns.seen.entry(tid.into()).or_default();
+        match kind {
+            "tool" if main && closable => {
+                if let Some(id) = ev.get("id").and_then(Value::as_str) {
+                    s.open_tools.insert(id.into());
+                }
+            }
+            "tool_result" => match ev.get("id").and_then(Value::as_str) {
+                Some(id) => {
+                    s.open_tools.remove(id);
+                }
+                None => s.open_tools.clear(),
+            },
+            "text" | "finished" | "error" => s.open_tools.clear(),
+            _ => {}
+        }
+        let id = ev.get("id").and_then(Value::as_str);
+        match kind {
+            "tool" if main => {
+                let sig = ev.get("sig").and_then(Value::as_str)?;
+                let name = ev.get("name").and_then(Value::as_str).unwrap_or("tool");
+                turns
+                    .loops
+                    .entry(tid.into())
+                    .or_default()
+                    .call(id?, name, sig);
+                None
+            }
+            "tool_result" => {
+                let digest = ev.get("digest").and_then(Value::as_str)?;
+                turns.loops.get_mut(tid)?.result(id?, digest)
+            }
+            "finished" | "error" => {
+                turns.loops.remove(tid);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// A suspected loop: logged as a `loop_suspected` event and returned with its time for
+    /// `record.looping`. Never stops the agent; the user decides.
+    fn suspect(&self, tid: &str, mut hit: Value) -> Value {
+        hit["at"] = json!(iso(self.now()));
+        let mut ev = hit.clone();
+        ev["kind"] = json!("loop_suspected");
+        if let Value::Object(m) = &mut ev {
+            m.remove("at");
+        }
+        ev["loop"] = hit["kind"].clone();
+        let _ = self.0.store.append(tid, ev);
+        hit
     }
 
     fn touch(&self, tid: &str, progress: bool) {
@@ -1061,6 +1137,9 @@ impl Engine {
                 requests: Some(kept),
                 // a new turn starts the now line's clock; a message queued into a busy turn does not
                 turn_started_at: (!cur.status.is_busy()).then(|| Some(iso(wall_now()))),
+                last_error: cur.last_error.is_some().then_some(None),
+                retry: cur.retry.is_some().then_some(None),
+                looping: cur.looping.is_some().then_some(None),
                 model: model.clone().map(Some),
                 effort: effort.clone().map(Some),
                 ..Patch::default()
@@ -1820,23 +1899,31 @@ impl Engine {
         let seen = lock(&self.0.mu)
             .seen
             .get(&rec.id)
-            .copied()
+            .cloned()
             .unwrap_or_default();
         let upd = parse_iso(&rec.updated_at).unwrap_or(now);
         let last_event = seen.event.unwrap_or(upd);
         let last_progress = seen.progress.unwrap_or(last_event);
         let quiet = (now - last_progress).max(0.0);
+        // a long build or test is not a stuck model: a tool gets three times as long
+        let (quiet_after, stalled_after) = if !seen.open_tools.is_empty() {
+            (health::TOOL_QUIET_AFTER, health::TOOL_STALLED_AFTER)
+        } else {
+            (QUIET_AFTER, STALLED_AFTER)
+        };
         let stalled = match rec.status {
-            Status::Starting | Status::Running if quiet >= STALLED_AFTER => Some(Stall::Stalled),
-            Status::Starting | Status::Running if quiet >= QUIET_AFTER => Some(Stall::Quiet),
+            Status::Starting | Status::Running if quiet >= stalled_after => Some(Stall::Stalled),
+            Status::Starting | Status::Running if quiet >= quiet_after => Some(Stall::Quiet),
             _ => None,
         };
+        let stalled_on = stalled.map(|_| if !seen.open_tools.is_empty() { "tool" } else { "model" });
         View {
             record: rec,
             last_event_at: iso(last_event),
             last_progress_at: iso(last_progress),
             quiet_for: round_to(quiet, 1),
             stalled,
+            stalled_on,
         }
     }
 
@@ -2317,9 +2404,68 @@ impl Engine {
         let Ok(Some(rec)) = self.0.store.get(tid) else {
             return;
         };
-        self.touch(tid, PROGRESS.contains(&kind.as_str()));
+        // a context number or a compaction is the model at work too
+        let busy = matches!(
+            kind.as_str(),
+            "context" | "compaction" | "step" | "tool_result"
+        );
+        self.touch(tid, busy || PROGRESS.contains(&kind.as_str()));
         let mut f = Patch::default();
+        if let Some(hit) = self.watch(tid, &kind, &ev)
+            && rec.looping.is_none()
+        {
+            f.looping = Some(Some(self.suspect(tid, hit)));
+        }
+        if rec.retry.is_some() && matches!(kind.as_str(), "text" | "tool" | "session") {
+            f.retry = Some(None); // the API answered again
+        }
         match kind.as_str() {
+            "retry" => {
+                let mut r = json!({"at": iso(self.now())});
+                for k in ["attempt", "maxAttempts", "delayMs"] {
+                    if let Some(n) = ev.get(k).and_then(Value::as_u64) {
+                        r[k] = json!(n);
+                    }
+                }
+                if let Some(info) = ev.get("errorInfo").filter(|i| i.is_object()) {
+                    r["kind"] = info["kind"].clone();
+                    r["message"] = info["message"].clone();
+                }
+                f.retry = Some(Some(r));
+            }
+            "context" => {
+                if let Some(c) = context(&ev, &iso(self.now())) {
+                    f.context = Some(Some(c));
+                }
+            }
+            "compaction" => {
+                let at = iso(self.now());
+                if let Some(list) = health::compactions(rec.compactions.as_ref(), &ev, &at) {
+                    let window = rec
+                        .context
+                        .as_ref()
+                        .and_then(|c| c.get("window"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(health::WINDOW_ASSUMED);
+                    let start = rec.turn_started_at.as_deref().and_then(parse_iso);
+                    if rec.looping.is_none()
+                        && let Some(hit) = health::compact_loop(&list, window, start, parse_iso)
+                    {
+                        f.looping = Some(Some(self.suspect(tid, hit)));
+                    }
+                    f.compactions = Some(Some(list));
+                }
+                // the context drops to the size after at once, before the next model call
+                if let (Some(after), Some(cur)) = (
+                    ev.get("after").and_then(Value::as_u64),
+                    rec.context.as_ref(),
+                ) {
+                    let mut c = cur.clone();
+                    c["used"] = json!(after);
+                    c["at"] = json!(at);
+                    f.context = Some(Some(c));
+                }
+            }
             "session" => {
                 if let Some(s) = text_of(ev.get("session")) {
                     f.session = Some(Some(s));
@@ -2350,6 +2496,16 @@ impl Engine {
                     .or_else(|| text_of(ev.get("name")))
                     .unwrap_or_default();
                 f.activity = Some(chars(&s, 160));
+                // a subagent's own tool call (adapter_claude marks sidechain frames with `parent`)
+                if let Some(p) = ev.get("parent").and_then(Value::as_str) {
+                    let up = json!({"id": p, "state": "running", "action": s});
+                    let at = iso(self.now());
+                    if let Some(list) =
+                        subagents(rec.subagents.as_ref(), up.as_object().unwrap(), &at)
+                    {
+                        f.subagents = Some(Some(list));
+                    }
+                }
             }
             "subagent" => {
                 // a Task or Agent call of the main thread started or ended (adapter_claude)
@@ -2475,6 +2631,20 @@ impl Engine {
                 if let Some(t) = text_of(ev.get("text")) {
                     f.last_agent = Some(t);
                 }
+                f.last_error = last_error(&ev, fin, &f.error, &rec, &iso(self.now()));
+                // claude's own breaker: the context refilled right after compacting, again and again
+                let breaker = ev
+                    .get("errorInfo")
+                    .and_then(|i| i.get("code"))
+                    .and_then(Value::as_str)
+                    == Some("rapid_refill_breaker");
+                if breaker && rec.looping.is_none() {
+                    let hit = json!({"kind": "compact", "rule": "breaker", "count": 0});
+                    f.looping = Some(Some(self.suspect(tid, hit)));
+                }
+                if rec.retry.is_some() {
+                    f.retry = Some(None);
+                }
                 if is_true(ev.get("costUsd"))
                     && let Some(c) = ev.get("costUsd").and_then(Value::as_f64)
                 {
@@ -2502,12 +2672,64 @@ impl Engine {
     }
 }
 
+/// `record.context` from a `context` event: `{used, window, threshold?, source, at}`.
+fn context(ev: &Map<String, Value>, at: &str) -> Option<Value> {
+    let used = ev.get("used").and_then(Value::as_u64)?;
+    let window = ev
+        .get("window")
+        .and_then(Value::as_u64)
+        .filter(|w| *w > 0)
+        .unwrap_or(health::WINDOW_ASSUMED);
+    let mut c = json!({"used": used, "window": window,
+        "source": ev.get("source").and_then(Value::as_str).unwrap_or("wire"), "at": at});
+    if let Some(t) = ev.get("threshold").and_then(Value::as_u64) {
+        c["threshold"] = json!(t);
+    }
+    Some(c)
+}
+
+/// `record.lastError` after a turn ended with `fin`: the adapter's `errorInfo`, else a kind read
+/// from the error text; cleared by a turn that ended well; left alone after a stop.
+fn last_error(
+    ev: &Map<String, Value>,
+    fin: Status,
+    error: &Option<String>,
+    rec: &Record,
+    at: &str,
+) -> Option<Option<Value>> {
+    match fin {
+        Status::Error | Status::Paused => {
+            let mut info = ev
+                .get("errorInfo")
+                .filter(|i| i.is_object())
+                .cloned()
+                .unwrap_or_else(|| {
+                    let msg = error.clone().unwrap_or_default();
+                    health::error_info(&health::Failure {
+                        message: &msg,
+                        blocked: fin == Status::Paused,
+                        ..health::Failure::default()
+                    })
+                });
+            if fin == Status::Paused {
+                info["kind"] = json!("usage_limit"); // the engine paused it on a blocked window
+            }
+            info["at"] = json!(at);
+            Some(Some(info))
+        }
+        Status::Idle | Status::Waiting if rec.last_error.is_some() => Some(None),
+        _ => None,
+    }
+}
+
 /// Subagents kept on a record; the oldest finished ones go first.
 pub const SUBAGENTS_MAX: usize = 24;
 
 /// `record.subagents` after one `subagent` event, or None when nothing changes. A start adds
-/// `{id, name, type?, state: running, startedAt}`; an end sets `state` (done, failed or stopped) and
-/// `endedAt` on the matching entry. An end for an unknown id or a repeated start changes nothing.
+/// `{id, name, type?, prompt?, action?, state: running, startedAt}`; an end sets `state` (done,
+/// failed or stopped) and `endedAt` on the matching entry. `prompt`, `action` and `result` on any
+/// event for a known id merge in. An ended state is sticky; an end for an unknown id or a repeated
+/// bare start changes nothing.
 pub fn subagents(cur: Option<&Value>, ev: &Map<String, Value>, at: &str) -> Option<Value> {
     let id = ev
         .get("id")
@@ -2522,13 +2744,23 @@ pub fn subagents(cur: Option<&Value>, ev: &Map<String, Value>, at: &str) -> Opti
         .iter()
         .position(|s| s.get("id").and_then(Value::as_str) == Some(id));
     match (pos, state) {
-        (Some(_), "running") | (None, "done" | "failed" | "stopped") => return None,
+        (None, "done" | "failed" | "stopped") => return None,
         (Some(i), _) => {
-            if list[i].get("state").and_then(Value::as_str) != Some("running") {
+            // details (prompt, current action, result) merge in; an ended state never changes
+            let before = list[i].clone();
+            for (k, n) in [("prompt", 2000), ("action", 160), ("result", 4000)] {
+                if let Some(v) = ev.get(k).and_then(Value::as_str).filter(|v| !v.is_empty()) {
+                    list[i][k] = json!(chars(v, n));
+                }
+            }
+            if state != "running" && before.get("state").and_then(Value::as_str) == Some("running")
+            {
+                list[i]["state"] = json!(state);
+                list[i]["endedAt"] = json!(at);
+            }
+            if list[i] == before {
                 return None;
             }
-            list[i]["state"] = json!(state);
-            list[i]["endedAt"] = json!(at);
         }
         (None, _) => {
             let name = ev
@@ -2544,6 +2776,11 @@ pub fn subagents(cur: Option<&Value>, ev: &Map<String, Value>, at: &str) -> Opti
                 .filter(|t| !t.is_empty())
             {
                 s["type"] = json!(chars(t, 60));
+            }
+            for (k, n) in [("prompt", 2000), ("action", 160)] {
+                if let Some(v) = ev.get(k).and_then(Value::as_str).filter(|v| !v.is_empty()) {
+                    s[k] = json!(chars(v, n));
+                }
             }
             list.push(s);
             while list.len() > SUBAGENTS_MAX {
@@ -2598,6 +2835,46 @@ mod subagent_tests {
         assert!(subagents(Some(&b), &ev(json!({"id": "t9", "state": "done"})), "T2").is_none());
         assert!(subagents(Some(&a), &ev(json!({"id": "t1", "state": "running"})), "T2").is_none());
         assert!(subagents(Some(&a), &ev(json!({"id": "t1", "state": "maybe"})), "T2").is_none());
+    }
+
+    #[test]
+    fn details_merge_and_an_ended_state_is_sticky() {
+        let a = subagents(
+            None,
+            &ev(json!({"id": "t1", "name": "x", "state": "running", "prompt": "Do it."})),
+            "T0",
+        )
+        .unwrap();
+        assert_eq!(a[0]["prompt"], "Do it.");
+        let b = subagents(
+            Some(&a),
+            &ev(json!({"id": "t1", "state": "running", "action": "Read a.ts"})),
+            "T1",
+        )
+        .unwrap();
+        assert_eq!(
+            (b[0]["action"].as_str(), b[0]["state"].as_str()),
+            (Some("Read a.ts"), Some("running"))
+        );
+        let c = subagents(
+            Some(&b),
+            &ev(json!({"id": "t1", "state": "done", "result": "ok"})),
+            "T2",
+        )
+        .unwrap();
+        assert_eq!(
+            (c[0]["state"].as_str(), c[0]["result"].as_str()),
+            (Some("done"), Some("ok"))
+        );
+        // a later running or failed frame never reopens it
+        assert!(subagents(Some(&c), &ev(json!({"id": "t1", "state": "failed"})), "T3").is_none());
+        let d = subagents(
+            Some(&c),
+            &ev(json!({"id": "t1", "state": "running", "action": "late"})),
+            "T3",
+        )
+        .unwrap();
+        assert_eq!(d[0]["state"], "done");
     }
 
     #[test]

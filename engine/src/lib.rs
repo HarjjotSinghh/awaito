@@ -15,6 +15,7 @@ pub mod caps;
 pub mod daemon;
 pub mod engine;
 pub mod fake;
+pub mod health;
 pub mod items;
 pub mod store;
 pub mod time;

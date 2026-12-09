@@ -7,6 +7,7 @@
 //! - `hang:<s> ...`: like sleep, but ignores stop for `<s>` seconds (tests the engine's grace window)
 //! - `tool:<name> ...`: emits a tool event first
 //! - `fail ...`: finished with ok false
+//! - `overloaded ...`: one API retry (529), then finished with ok false and an `errorInfo`
 //! - `crash ...`: start or send fails before the turn begins
 //! - `limit ...`: emits a usage-limit warning first
 //! - `limitblock ...`: emits a blocked limit with a verified reset (`reset_at`), ends with stop_reason limit
@@ -388,6 +389,19 @@ impl Fake {
                 );
                 return;
             }
+        }
+        if p.starts_with("overloaded") {
+            let info = json!({"kind": "overloaded", "message": "API Error: 529 Overloaded",
+                              "retryable": true, "status": 529});
+            emit(
+                json!({"kind": "retry", "attempt": 1, "maxAttempts": 10, "delayMs": 500,
+                        "errorInfo": info}),
+            );
+            emit(
+                json!({"kind": "finished", "ok": false, "error": "API Error: 529 Overloaded",
+                        "stop_reason": "error", "errorInfo": info}),
+            );
+            return;
         }
         if p.starts_with("fail") {
             emit(

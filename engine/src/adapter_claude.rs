@@ -36,6 +36,7 @@ use crate::adapter::{
     Adapter, AdapterError, Answer, Availability, Emit, Fork, Interrupt, Respond, RunSpec,
     SessionInfo, Sessions, Steer, Waiting,
 };
+use crate::health;
 use crate::store::realpath;
 use crate::sync::{Flag, lock};
 use crate::time::iso;
@@ -292,6 +293,22 @@ struct ProcState {
     /// Our own control requests (`set_model`, `apply_flag_settings`) waiting on claude's
     /// `control_response`, by request id. Dropped when the child ends, which wakes the waiter.
     controls: HashMap<String, Sender<Result<Value, String>>>,
+    /// The API error of this turn's last failed assistant message (`error`, e.g. `rate_limit`) and
+    /// the HTTP status of its last `api_retry`, for the turn's `errorInfo`.
+    api_code: Option<String>,
+    api_status: Option<u64>,
+    /// The context window claude last reported (`result.modelUsage.<model>.contextWindow`) and the
+    /// context in use the engine last heard.
+    window: Option<u64>,
+    ctx_used: u64,
+    /// Every subagent tool_use id this child started (`subs` forgets ended ones), the subagent of
+    /// each task id (`task_started.tool_use_id`), and sidechain frames that came before their
+    /// subagent started, held until it does (at most `ORPHANS_MAX` parents x `ORPHAN_FRAMES_MAX`).
+    known: HashSet<String>,
+    task_sub: HashMap<String, String>,
+    orphans: HashMap<String, Vec<Value>>,
+    /// A compaction started (`status: compacting`) and has not ended.
+    compacting: bool,
 }
 
 impl ProcState {
@@ -346,6 +363,14 @@ impl Default for ProcState {
             seen_model: None,
             switching: false,
             controls: HashMap::new(),
+            api_code: None,
+            api_status: None,
+            window: None,
+            ctx_used: 0,
+            known: HashSet::new(),
+            task_sub: HashMap::new(),
+            orphans: HashMap::new(),
+            compacting: false,
         }
     }
 }
@@ -812,7 +837,12 @@ fn read_stdout(
                     msg.push_str(": ");
                     msg.push_str(&tail);
                 }
-                Some(json!({"kind": "error", "message": msg}))
+                let info = health::error_info(&health::Failure {
+                    message: &msg,
+                    exited: true,
+                    ..health::Failure::default()
+                });
+                Some(json!({"kind": "error", "message": msg, "errorInfo": info}))
             }
         } else {
             None
@@ -923,6 +953,21 @@ fn on_line(
             match (str_of(v, "subtype"), task) {
                 (Some("task_started"), Some(t)) => {
                     st.tasks.insert(t.to_string());
+                    // a background Bash (task_type local_bash) is a task, never a subagent
+                    if str_of(v, "task_type") != Some("local_bash")
+                        && let Some(id) = str_of(v, "tool_use_id")
+                    {
+                        st.task_sub.insert(t.to_string(), id.to_string());
+                    }
+                }
+                (Some("task_progress"), Some(t)) => {
+                    let action = str_of(v, "description").or_else(|| str_of(v, "last_tool_name"));
+                    if let (Some(id), Some(a)) = (st.task_sub.get(t).cloned(), action)
+                        && st.subs.contains_key(&id)
+                    {
+                        out.push(json!({"kind": "subagent", "id": id, "state": "running",
+                                        "action": cut(a, 160)}));
+                    }
                 }
                 (Some("task_notification"), Some(t)) => {
                     st.tasks.remove(t);
@@ -933,13 +978,23 @@ fn on_line(
                 && let Some(id) = str_of(v, "tool_use_id")
                 && st.subs.remove(id).is_some()
             {
+                // status names as Paseo maps them (packages/server, Apache-2.0): completed is
+                // done, failed is failed, killed and stopped are stopped
                 let state = match str_of(v, "status") {
                     Some("completed") | None => "done",
                     Some("failed") => "failed",
                     Some(_) => "stopped",
                 };
-                out.push(subagent_end(id, state));
+                let mut ev = subagent_end(id, state);
+                if let Some(sum) = str_of(v, "summary").filter(|x| !x.is_empty()) {
+                    ev["result"] = json!(cut(sum, 4000));
+                }
+                out.push(ev);
             }
+            if str_of(v, "subtype") == Some("api_retry") {
+                out.push(retry_event(&mut st, v));
+            }
+            out.extend(compaction_events(&mut st, v));
             if str_of(v, "subtype") == Some("init") {
                 if !st.turn {
                     st.auto = true; // claude went on by itself (a background task reported back)
@@ -994,6 +1049,17 @@ fn on_line(
         }
         "assistant" => {
             let main = v.get("parent_tool_use_id").is_none_or(Value::is_null);
+            let parent = str_of(v, "parent_tool_use_id").map(String::from);
+            if main && let Some(code) = str_of(v, "error").filter(|e| !e.is_empty()) {
+                st.api_code = Some(code.to_string()); // rate_limit, authentication_failed, ...
+            }
+            if main
+                && let Some(used) = v.get("message").and_then(health::claude_used)
+                && used != st.ctx_used
+            {
+                st.ctx_used = used;
+                out.push(context_event(&st));
+            }
             let content = v
                 .get("message")
                 .and_then(|m| m.get("content"))
@@ -1006,6 +1072,16 @@ fn on_line(
                             texts.push(t.to_string());
                         }
                     }
+                    Some("text") => {
+                        // a subagent's own words: a step of its transcript, not the thread's
+                        if let (Some(p), Some(t)) = (
+                            &parent,
+                            str_of(block, "text").filter(|t| !t.trim().is_empty()),
+                        ) {
+                            let ev = json!({"kind": "step", "parent": p, "text": cut(t, 4000)});
+                            sidechain(&mut st, &mut out, p, ev);
+                        }
+                    }
                     Some("tool_use") => {
                         let name = str_of(block, "name").unwrap_or("tool");
                         let input = block.get("input").unwrap_or(&Value::Null);
@@ -1015,7 +1091,19 @@ fn on_line(
                         if let Some(id) = id {
                             ev["id"] = json!(id);
                         }
-                        out.push(ev);
+                        if main {
+                            ev["sig"] = json!(health::signature(name, input));
+                        }
+                        match &parent {
+                            Some(p) => {
+                                ev["parent"] = json!(p);
+                                sidechain(&mut st, &mut out, p, ev);
+                                if let (true, Some(id)) = (SUBAGENT_TOOLS.contains(&name), id) {
+                                    st.known.insert(id.to_string()); // a subagent's own subagent
+                                }
+                            }
+                            None => out.push(ev),
+                        }
                         if let (true, true, Some(id)) = (main, SUBAGENT_TOOLS.contains(&name), id)
                             && !st.subs.contains_key(id)
                         {
@@ -1023,7 +1111,10 @@ fn on_line(
                                 .get("run_in_background")
                                 .is_some_and(|b| b == &json!(true));
                             st.subs.insert(id.to_string(), bg);
+                            st.known.insert(id.to_string());
                             out.push(subagent_start(id, input));
+                            // frames that came before the start
+                            out.extend(st.orphans.remove(id).unwrap_or_default());
                         }
                     }
                     _ => {}
@@ -1034,6 +1125,28 @@ fn on_line(
             }
         }
         "result" => {
+            if let Some(w) = context_window(v, st.seen_model.as_deref())
+                && st.window != Some(w)
+            {
+                st.window = Some(w);
+                if st.ctx_used > 0 {
+                    out.push(context_event(&st));
+                }
+            }
+            // frames whose subagent never started go out with the turn, marked with their parent
+            let mut held: Vec<(String, Vec<Value>)> = st.orphans.drain().collect();
+            held.sort_by(|a, b| a.0.cmp(&b.0));
+            out.extend(held.into_iter().flat_map(|(_, f)| f));
+            if st.compacting {
+                // an interrupt during a compaction: claude calls it failed, the user stopped it
+                st.compacting = false;
+                let state = if st.stopping || st.interrupting {
+                    "stopped"
+                } else {
+                    "failed"
+                };
+                out.push(json!({"kind": "compaction", "state": state}));
+            }
             out.push(finished(&mut st, v));
             if let Some(secs) = sh.cfg.idle_exit {
                 idle_closer(p, st.turns_done, secs);
@@ -1052,14 +1165,23 @@ fn on_line(
                 let Some(id) = str_of(block, "tool_use_id") else {
                     continue;
                 };
-                let Some(&bg) = st.subs.get(id) else { continue };
+                // what the tool gave back, for the loop detector and the tool-wait clock
                 let bad = block.get("is_error").is_some_and(|e| e == &json!(true));
+                let digest = health::fnv(&format!("{bad}|{}", result_text(block)));
+                out.push(json!({"kind": "tool_result", "id": id, "error": bad,
+                                "digest": format!("{digest:016x}")}));
+                let Some(&bg) = st.subs.get(id) else { continue };
                 if bg && !bad || (!bad && launched(block)) {
                     st.subs.insert(id.to_string(), true); // runs on; task_notification ends it
                     continue;
                 }
                 st.subs.remove(id);
-                out.push(subagent_end(id, if bad { "failed" } else { "done" }));
+                let mut ev = subagent_end(id, if bad { "failed" } else { "done" });
+                let text = result_text(block);
+                if !text.trim().is_empty() {
+                    ev["result"] = json!(cut(&text, 4000));
+                }
+                out.push(ev);
             }
         }
         _ => {} // stream events
@@ -1097,6 +1219,9 @@ fn subagent_start(id: &str, input: &Value) -> Value {
     if let Some(k) = kind {
         ev["type"] = json!(cut(&k, 60));
     }
+    if let Some(p) = str_of(input, "prompt").filter(|p| !p.trim().is_empty()) {
+        ev["prompt"] = json!(cut(p, 2000));
+    }
     ev
 }
 
@@ -1107,7 +1232,14 @@ fn subagent_end(id: &str, state: &str) -> Value {
 /// A tool_result that only says a background agent was launched (claude puts the real end in a
 /// later `system/task_notification`).
 fn launched(block: &Value) -> bool {
-    let text = match block.get("content") {
+    result_text(block)
+        .trim_start()
+        .starts_with("Async agent launched")
+}
+
+/// The text of a tool_result block (a string, or text parts).
+fn result_text(block: &Value) -> String {
+    match block.get("content") {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Array(a)) => a
             .iter()
@@ -1115,8 +1247,28 @@ fn launched(block: &Value) -> bool {
             .collect::<Vec<_>>()
             .join(" "),
         _ => String::new(),
-    };
-    text.trim_start().starts_with("Async agent launched")
+    }
+}
+
+/// Sidechain parents held before their subagent starts, and frames held per parent.
+pub const ORPHANS_MAX: usize = 64;
+pub const ORPHAN_FRAMES_MAX: usize = 256;
+
+/// A frame of subagent `parent`: out now when the subagent is known, else held until it starts
+/// (the caps from t3code's ClaudeAdapterV2 sidechain buffer, MIT: 64 subagents x 256 frames;
+/// past them a frame is dropped).
+fn sidechain(st: &mut ProcState, out: &mut Vec<Value>, parent: &str, ev: Value) {
+    if st.known.contains(parent) {
+        out.push(ev);
+        return;
+    }
+    if !st.orphans.contains_key(parent) && st.orphans.len() >= ORPHANS_MAX {
+        return;
+    }
+    let held = st.orphans.entry(parent.to_string()).or_default();
+    if held.len() < ORPHAN_FRAMES_MAX {
+        held.push(ev);
+    }
 }
 
 /// How long background work must stay gone before the engine hears `background_pending: false`.
@@ -1297,6 +1449,21 @@ fn finished(st: &mut ProcState, v: &Value) -> Value {
             .filter(|t| !t.is_empty())
             .or_else(|| (!errors.is_empty()).then(|| errors.join("; ")))
             .unwrap_or_else(|| format!("claude turn ended with {subtype}"));
+        let reason = str_of(v, "terminal_reason").filter(|r| *r != "api_error" && !r.is_empty());
+        let code = reason
+            .or(st.api_code.as_deref())
+            .or((subtype == "error_max_budget_usd").then_some(subtype));
+        let status = v
+            .get("api_error_status")
+            .and_then(Value::as_u64)
+            .or(st.api_status);
+        ev["errorInfo"] = health::error_info(&health::Failure {
+            status,
+            code,
+            message: &msg,
+            blocked: st.blocked,
+            exited: false,
+        });
         ev["ok"] = json!(false);
         ev["error"] = json!(msg);
         ev["stop_reason"] = json!(if st.blocked {
@@ -1319,7 +1486,102 @@ fn finished(st: &mut ProcState, v: &Value) -> Value {
     st.auto = false;
     st.interrupting = false;
     st.blocked = false;
+    st.api_code = None;
+    st.api_status = None;
     st.turns_done += 1;
+    ev
+}
+
+/// The `context` event for what `st` knows: the window claude reported (else assumed) and the
+/// auto-compact line `CLAUDE_AUTOCOMPACT_BUFFER` below it.
+fn context_event(st: &ProcState) -> Value {
+    let window = st.window.unwrap_or(health::WINDOW_ASSUMED);
+    let threshold = window.saturating_sub(health::CLAUDE_AUTOCOMPACT_BUFFER);
+    health::context_event(st.ctx_used, st.window, Some(threshold))
+}
+
+/// The context window from `result.modelUsage`: the entry of the model the child runs, else the
+/// largest one.
+fn context_window(v: &Value, model: Option<&str>) -> Option<u64> {
+    let usage = v.get("modelUsage")?.as_object()?;
+    let win = |u: &Value| u.get("contextWindow").and_then(Value::as_u64);
+    model
+        .and_then(|m| usage.get(m))
+        .and_then(win)
+        .or_else(|| usage.values().filter_map(win).max())
+}
+
+/// Compaction lines of `system` to `compaction` events (and a `context` event for the new size):
+/// `status: compacting` starts one, `compact_result: failed` fails it, `compact_boundary` ends it
+/// with `compact_metadata {pre_tokens, post_tokens?, trigger}`, and `conversation_reset` empties
+/// the context.
+fn compaction_events(st: &mut ProcState, v: &Value) -> Vec<Value> {
+    let mut out = vec![];
+    if str_of(v, "status") == Some("compacting") && !st.compacting {
+        st.compacting = true;
+        out.push(json!({"kind": "compaction", "state": "running"}));
+    }
+    if str_of(v, "compact_result") == Some("failed") && st.compacting {
+        st.compacting = false;
+        let state = if st.stopping || st.interrupting {
+            "stopped"
+        } else {
+            "failed"
+        };
+        out.push(json!({"kind": "compaction", "state": state}));
+    }
+    match str_of(v, "subtype") {
+        Some("compact_boundary") => {
+            st.compacting = false;
+            let m = v.get("compact_metadata").unwrap_or(&Value::Null);
+            let n = |k: &str| m.get(k).and_then(Value::as_u64);
+            let mut ev = json!({"kind": "compaction", "state": "done",
+                                "trigger": str_of(m, "trigger").unwrap_or("auto")});
+            if let Some(b) = n("pre_tokens") {
+                ev["before"] = json!(b);
+            }
+            if let Some(a) = n("post_tokens") {
+                ev["after"] = json!(a);
+            }
+            out.push(ev);
+            if let Some(a) = n("post_tokens") {
+                st.ctx_used = a;
+                out.push(context_event(st));
+            }
+        }
+        Some("conversation_reset") => {
+            st.ctx_used = 0;
+            out.push(context_event(st));
+        }
+        _ => {}
+    }
+    out
+}
+
+/// `system/api_retry` to a `retry` event: `{attempt, maxAttempts?, delayMs?, status?, errorInfo}`.
+/// Claude retries on its own; the thread is waiting on the API, not stuck.
+fn retry_event(st: &mut ProcState, v: &Value) -> Value {
+    let status = v.get("error_status").and_then(Value::as_u64);
+    if status.is_some() {
+        st.api_status = status;
+    }
+    let msg = str_of(v, "error").unwrap_or("API error, retrying");
+    let mut ev = json!({"kind": "retry",
+    "errorInfo": health::error_info(&health::Failure {
+        status,
+        code: str_of(v, "error"),
+        message: msg,
+        ..health::Failure::default()
+    })});
+    for (from, to) in [
+        ("attempt", "attempt"),
+        ("max_retries", "maxAttempts"),
+        ("retry_delay_ms", "delayMs"),
+    ] {
+        if let Some(n) = v.get(from).and_then(Value::as_u64) {
+            ev[to] = json!(n);
+        }
+    }
     ev
 }
 

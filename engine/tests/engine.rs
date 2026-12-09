@@ -10,8 +10,8 @@ use std::thread;
 use awaito_engine::engine::CRASH_NOTE;
 use awaito_engine::fake::{Call, FakeAdapter, FakeOptions};
 use awaito_engine::{
-    Engine, EngineError, ErrorCode, Filter, NewThread, Patch, Record, SendArgs, StartArgs, Status,
-    ThreadStore,
+    Engine, EngineConfig, EngineError, ErrorCode, Filter, NewThread, Patch, Record, SendArgs,
+    StartArgs, Status, ThreadStore,
 };
 use common::{Base, Patched, as_json, counts, dyn_a, fake, sleep};
 use serde_json::{Value, json};
@@ -789,4 +789,247 @@ fn test_records_are_plain_json() {
     let raw = fs::read(t.b.store_root().join(format!("{}.json", r.id))).unwrap();
     let v: Value = serde_json::from_slice(&raw).unwrap();
     assert_eq!(v["id"], json!(r.id));
+}
+
+#[test]
+fn test_failed_turn_keeps_a_structured_error_kind() {
+    let t = T::new();
+    let r = t.start("overloaded now", StartArgs::default());
+    assert_eq!(r.status, Status::Error);
+    let e = r.last_error.clone().unwrap();
+    assert_eq!(
+        (e["kind"].as_str(), e["status"].as_u64()),
+        (Some("overloaded"), Some(529))
+    );
+    assert!(e["at"].is_string());
+    assert!(r.retry.is_none(), "the end of the turn clears the retry");
+    assert!(t.kinds(&r.id).contains(&"retry".to_string()));
+    // no errorInfo from the agent: the kind comes from the error text
+    let r2 = t.start("fail please", StartArgs::default());
+    assert_eq!(r2.last_error.unwrap()["kind"], "unknown");
+    // a turn that ends well clears it
+    t.send(&r.id, "hello").unwrap();
+    assert!(t.eng.wait(&r.id, 5.0));
+    assert!(t.get(&r.id).last_error.is_none());
+}
+
+#[test]
+fn test_retry_shows_until_the_agent_answers() {
+    let t = T::new();
+    let r = t.start("hello", StartArgs::default());
+    t.eng.handle(
+        &r.id,
+        json!({"kind": "retry", "attempt": 2, "maxAttempts": 10,
+        "errorInfo": {"kind": "rate_limit", "message": "429"}}),
+    );
+    let rec = t.get(&r.id);
+    let retry = rec.retry.clone().unwrap();
+    assert_eq!(
+        (retry["attempt"].as_u64(), retry["kind"].as_str()),
+        (Some(2), Some("rate_limit"))
+    );
+    t.eng.handle(&r.id, json!({"kind": "text", "text": "back"}));
+    assert!(t.get(&r.id).retry.is_none());
+}
+
+#[test]
+fn test_new_health_fields_stay_off_old_records() {
+    let t = T::new();
+    let r = t.start("hello", StartArgs::default());
+    let v = as_json(&t.get(&r.id));
+    for k in ["lastError", "retry", "context", "compactions", "looping"] {
+        assert!(
+            v.get(k).is_none(),
+            "{k} written on a record that never needed it"
+        );
+    }
+}
+
+fn tool(t: &T, tid: &str, id: &str, sig: &str) {
+    t.eng.handle(
+        tid,
+        json!({"kind": "tool", "name": "Bash", "summary": "pnpm test", "id": id, "sig": sig}),
+    );
+}
+
+fn result(t: &T, tid: &str, id: &str, digest: &str, error: bool) {
+    t.eng.handle(
+        tid,
+        json!({"kind": "tool_result", "id": id, "digest": digest, "error": error}),
+    );
+}
+
+/// A thread busy in a long fake turn, so events can be fed by hand.
+fn busy(t: &T) -> String {
+    let r = t
+        .eng
+        .start("fake", &t.b.proj, "sleep:20 work", StartArgs::default())
+        .unwrap();
+    // the fake's own sleep tool lands after Running: wait for it, so it cannot reset progress
+    // after a test has moved the clock
+    assert!(common::until(
+        || {
+            let g = t.get(&r.id);
+            g.status == Status::Running && g.activity == "sleep 20"
+        },
+        5.0
+    ));
+    r.id
+}
+
+#[test]
+fn test_loop_suspected_on_three_identical_calls_and_results() {
+    let t = T::new();
+    let id = busy(&t);
+    for i in 0..3 {
+        tool(&t, &id, &format!("c{i}"), "Bash:1");
+        result(&t, &id, &format!("c{i}"), "same", false);
+    }
+    let l = t.get(&id).looping.unwrap();
+    assert_eq!(
+        (l["kind"].as_str(), l["rule"].as_str(), l["tool"].as_str()),
+        (Some("tool"), Some("repeat"), Some("Bash"))
+    );
+    assert!(t.kinds(&id).contains(&"loop_suspected".to_string()));
+    // the thread is not failed: the user decides
+    assert_eq!(t.get(&id).status, Status::Running);
+    t.eng.stop(&id, None).unwrap();
+    assert!(t.eng.wait(&id, 5.0));
+    // the next turn starts clean
+    t.send(&id, "hello").unwrap();
+    assert!(t.eng.wait(&id, 5.0));
+    assert!(t.get(&id).looping.is_none());
+}
+
+#[test]
+fn test_failing_build_with_changing_output_is_not_a_loop() {
+    let t = T::new();
+    let id = busy(&t);
+    for i in 0..5 {
+        tool(&t, &id, &format!("c{i}"), "Bash:build");
+        result(
+            &t,
+            &id,
+            &format!("c{i}"),
+            &format!("error at line {i}"),
+            true,
+        );
+    }
+    let r = t.get(&id);
+    assert!(r.looping.is_none());
+    assert!(
+        r.last_error.is_none(),
+        "a failed tool is never an agent failure"
+    );
+    assert_eq!(r.status, Status::Running);
+    t.eng.stop(&id, None).unwrap();
+}
+
+#[test]
+fn test_subagent_calls_do_not_count_toward_a_loop() {
+    let t = T::new();
+    let id = busy(&t);
+    for i in 0..4 {
+        let c = format!("s{i}");
+        t.eng.handle(
+            &id,
+            json!({"kind": "tool", "name": "Read", "id": c, "sig": "Read:1", "parent": "toolu_a"}),
+        );
+        result(&t, &id, &c, "same", false);
+    }
+    assert!(t.get(&id).looping.is_none());
+    t.eng.stop(&id, None).unwrap();
+}
+
+#[test]
+fn test_compaction_loop_when_the_context_refills_fast() {
+    let t = T::new();
+    let id = busy(&t);
+    t.eng.handle(
+        &id,
+        json!({"kind": "context", "used": 170000, "window": 200000}),
+    );
+    for _ in 0..2 {
+        t.eng
+            .handle(&id, json!({"kind": "compaction", "state": "running"}));
+        t.eng.handle(
+            &id,
+            json!({"kind": "compaction", "state": "done", "trigger": "auto",
+                                 "before": 170000, "after": 20000}),
+        );
+    }
+    let r = t.get(&id);
+    let l = r.looping.unwrap();
+    assert_eq!(
+        (l["kind"].as_str(), l["rule"].as_str()),
+        (Some("compact"), Some("refill"))
+    );
+    assert_eq!(r.compactions.unwrap().as_array().unwrap().len(), 2);
+    assert_eq!(r.context.unwrap()["used"], 20000);
+    t.eng.stop(&id, None).unwrap();
+}
+
+#[test]
+fn test_a_quiet_tool_gets_longer_than_a_quiet_model() {
+    let now = Arc::new(Mutex::new(1_800_000_000.0_f64));
+    let read = now.clone();
+    let b = Base::new();
+    let fake = fake("fake");
+    let config = EngineConfig {
+        clock: Some(Arc::new(move || *read.lock().unwrap())),
+        ..EngineConfig::default()
+    };
+    let eng = Engine::with_config(b.store.clone(), vec![dyn_a(&fake)], config).unwrap();
+    let t = T { b, fake, eng };
+    let id = busy(&t);
+    let bump = |s: f64| *now.lock().unwrap() += s;
+    let view = |t: &T| as_json(&t.eng.view(&id).unwrap());
+    tool(&t, &id, "c1", "Bash:watch");
+    bump(300.0);
+    let v = view(&t);
+    assert_eq!(
+        (v["stalled"].as_str(), v["stalledOn"].as_str()),
+        (Some("quiet"), Some("tool"))
+    );
+    bump(600.0);
+    assert_eq!(view(&t)["stalled"], "stalled");
+    result(&t, &id, "c1", "ok", false);
+    assert!(view(&t)["stalledOn"].is_null());
+    bump(300.0);
+    let v = view(&t);
+    assert_eq!(
+        (v["stalled"].as_str(), v["stalledOn"].as_str()),
+        (Some("stalled"), Some("model"))
+    );
+    t.eng.stop(&id, None).unwrap();
+}
+
+#[test]
+fn test_parallel_tools_keep_the_tool_wait_until_the_last_result() {
+    let now = Arc::new(Mutex::new(1_800_000_000.0_f64));
+    let read = now.clone();
+    let b = Base::new();
+    let fake = fake("fake");
+    let config = EngineConfig {
+        clock: Some(Arc::new(move || *read.lock().unwrap())),
+        ..EngineConfig::default()
+    };
+    let eng = Engine::with_config(b.store.clone(), vec![dyn_a(&fake)], config).unwrap();
+    let t = T { b, fake, eng };
+    let id = busy(&t);
+    let bump = |s: f64| *now.lock().unwrap() += s;
+    let view = |t: &T| as_json(&t.eng.view(&id).unwrap());
+    tool(&t, &id, "build", "Bash:cargo build");
+    tool(&t, &id, "read", "Read:a.rs");
+    result(&t, &id, "read", "ok", false); // the quick read ends; the build still runs
+    bump(300.0);
+    let v = view(&t);
+    assert_eq!(
+        (v["stalled"].as_str(), v["stalledOn"].as_str()),
+        (Some("quiet"), Some("tool"))
+    );
+    result(&t, &id, "build", "ok", false);
+    bump(300.0);
+    assert_eq!(view(&t)["stalledOn"], "model");
+    t.eng.stop(&id, None).unwrap();
 }

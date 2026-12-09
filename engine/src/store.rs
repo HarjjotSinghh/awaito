@@ -37,7 +37,7 @@ pub const LAST_AGENT_CHARS: usize = 600;
 pub const LAST_USER_CHARS: usize = 300;
 
 /// `threads.FIELDS`: the record keys `update` may change.
-pub const FIELDS: [&str; 36] = [
+pub const FIELDS: [&str; 41] = [
     "title",
     "status",
     "session",
@@ -74,6 +74,11 @@ pub const FIELDS: [&str; 36] = [
     "subagents",
     "movedTo",
     "movedFrom",
+    "lastError",
+    "retry",
+    "context",
+    "compactions",
+    "looping",
 ];
 
 // --- record types --------------------------------------------------------------------------------
@@ -273,6 +278,25 @@ pub struct Record {
     /// On the thread a move started: `{id, agent, at}` of the thread it came from.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub moved_from: Option<Value>,
+    /// Why the last turn failed, from `health::error_info`: `{kind, message, retryable, status?,
+    /// code?, at}`. Cleared when a turn ends well. Absent otherwise, so older records still write
+    /// back byte for byte (as are the four fields below).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<Value>,
+    /// The agent is retrying an API call now: `{attempt, maxAttempts?, delayMs?, kind, message,
+    /// at}`. Cleared by the next output or the end of the turn.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry: Option<Value>,
+    /// The context window in use: `{used, window, threshold?, source, at}`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<Value>,
+    /// Recent compactions, oldest first: `{state, trigger, before?, after?, at, endedAt?}`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compactions: Option<Value>,
+    /// A suspected loop in the current turn: `{kind: tool|compact, rule, tool?, signature?, count,
+    /// at}`. Cleared when the next turn starts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub looping: Option<Value>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -321,6 +345,11 @@ impl Default for Record {
             subagents: None,
             moved_to: None,
             moved_from: None,
+            last_error: None,
+            retry: None,
+            context: None,
+            compactions: None,
+            looping: None,
             extra: Map::new(),
         }
     }
@@ -382,6 +411,16 @@ pub struct Patch {
     pub moved_to: Option<Option<Value>>,
     #[serde(deserialize_with = "present")]
     pub moved_from: Option<Option<Value>>,
+    #[serde(deserialize_with = "present")]
+    pub last_error: Option<Option<Value>>,
+    #[serde(deserialize_with = "present")]
+    pub retry: Option<Option<Value>>,
+    #[serde(deserialize_with = "present")]
+    pub context: Option<Option<Value>>,
+    #[serde(deserialize_with = "present")]
+    pub compactions: Option<Option<Value>>,
+    #[serde(deserialize_with = "present")]
+    pub looping: Option<Option<Value>>,
 }
 
 impl Patch {
@@ -449,7 +488,12 @@ impl Patch {
             hidden,
             subagents,
             moved_to,
-            moved_from
+            moved_from,
+            last_error,
+            retry,
+            context,
+            compactions,
+            looping
         );
     }
 }
