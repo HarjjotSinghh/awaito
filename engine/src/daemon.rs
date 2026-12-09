@@ -501,6 +501,7 @@ impl Daemon {
                 "adapters": eng.agents().into_iter().map(|a| a.name).collect::<Vec<_>>(),
             })),
             "agents" => Ok(json!({"agents": eng.agents()})),
+            "usage" => Ok(json!({"agents": eng.usage()})),
             // the text appended to the system prompt of a thread this engine starts, so the app's
             // first-run check (core/blockcheck.py) asks for the report with the same words
             "prompts" => Ok(json!({"claude": appended_prompt()})),

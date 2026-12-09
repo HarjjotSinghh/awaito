@@ -39,7 +39,7 @@ use crate::adapter::{
 use crate::health;
 use crate::store::realpath;
 use crate::sync::{Flag, lock};
-use crate::time::iso;
+use crate::time::{iso, now};
 use crate::types::{Access, Decision, InterruptLevel, RequestType};
 
 /// How to run `claude`. The binary path is a field so tests can point it at a fake.
@@ -1047,7 +1047,7 @@ fn on_line(
         }
         "rate_limit_event" => {
             let info = v.get("rate_limit_info").cloned().unwrap_or(json!({}));
-            *lock(&sh.usage) = info.clone();
+            merge_usage(&mut lock(&sh.usage), &info);
             let status = str_of(&info, "status").unwrap_or("");
             if !status.is_empty() && status != "allowed" {
                 let reset = info.get("resetsAt").and_then(Value::as_f64);
@@ -1916,7 +1916,7 @@ impl Adapter for ClaudeAdapter {
                     .map(|(scope, w)| {
                         json!({"scope": scope, "used": w.get("utilization"),
                                "resetAt": w.get("resetsAt").and_then(Value::as_f64).map(iso),
-                               "status": w.get("status")})
+                               "status": w.get("status"), "at": w.get("at")})
                     })
                     .collect()
             })
@@ -2593,8 +2593,36 @@ fn strip_session_markers(cmd: &mut Command) {
     }
 }
 
+/// Keep every window claude has reported. One `rate_limit_event` names only the windows it is about
+/// (often just `seven_day`), so a later event must not erase the five-hour window an earlier one gave.
+fn merge_usage(store: &mut Value, info: &Value) {
+    let mut wins = store.get("unifiedWindows").cloned().unwrap_or(json!({}));
+    if let (Some(old), Some(new)) = (wins.as_object_mut(), info.get("unifiedWindows").and_then(Value::as_object)) {
+        for (k, w) in new {
+            let mut w = w.clone();
+            w["at"] = json!(iso(now()));
+            old.insert(k.clone(), w);
+        }
+    }
+    *store = info.clone();
+    store["unifiedWindows"] = wins;
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn usage_keeps_windows_across_events() {
+        let mut u = json!({});
+        merge_usage(&mut u, &json!({"status": "allowed", "unifiedWindows": {"five_hour": {"utilization": 0.4, "resetsAt": 1.0e9, "status": "allowed"}}}));
+        merge_usage(&mut u, &json!({"status": "allowed", "unifiedWindows": {"seven_day": {"utilization": 0.27, "resetsAt": 2.0e9, "status": "allowed"}}}));
+        let w = &u["unifiedWindows"];
+        assert_eq!(w["five_hour"]["utilization"], 0.4);
+        assert_eq!(w["seven_day"]["utilization"], 0.27);
+        assert!(w["seven_day"]["at"].is_string());
+        merge_usage(&mut u, &json!({"status": "allowed"}));
+        assert_eq!(u["unifiedWindows"]["five_hour"]["utilization"], 0.4);
+    }
+
     #[test]
     fn tool_summary_names_notebooks_and_skills() {
         assert_eq!(

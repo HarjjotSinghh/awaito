@@ -526,6 +526,16 @@ impl Engine {
         self.reg().adapters.get(name).cloned()
     }
 
+    /// Each adapter's account usage windows, as the agent last reported them (`{}` when none yet).
+    pub fn usage(&self) -> Value {
+        let list: Vec<(String, Arc<dyn Adapter>)> = self.reg().adapters.iter().map(|(n, a)| (n.clone(), a.clone())).collect();
+        let mut out = serde_json::Map::new();
+        for (name, a) in list {
+            out.insert(name, a.usage());
+        }
+        Value::Object(out)
+    }
+
     pub fn agents(&self) -> Vec<AgentInfo> {
         let list: Vec<(String, Arc<dyn Adapter>, Capabilities)> = {
             let reg = self.reg();
