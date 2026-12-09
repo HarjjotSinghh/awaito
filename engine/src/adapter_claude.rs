@@ -297,6 +297,12 @@ struct ProcState {
     /// the HTTP status of its last `api_retry`, for the turn's `errorInfo`.
     api_code: Option<String>,
     api_status: Option<u64>,
+    /// The context window claude last reported (`result.modelUsage.<model>.contextWindow`) and the
+    /// context in use the engine last heard.
+    window: Option<u64>,
+    ctx_used: u64,
+    /// A compaction started (`status: compacting`) and has not ended.
+    compacting: bool,
 }
 
 impl ProcState {
@@ -353,6 +359,9 @@ impl Default for ProcState {
             controls: HashMap::new(),
             api_code: None,
             api_status: None,
+            window: None,
+            ctx_used: 0,
+            compacting: false,
         }
     }
 }
@@ -955,6 +964,7 @@ fn on_line(
             if str_of(v, "subtype") == Some("api_retry") {
                 out.push(retry_event(&mut st, v));
             }
+            out.extend(compaction_events(&mut st, v));
             if str_of(v, "subtype") == Some("init") {
                 if !st.turn {
                     st.auto = true; // claude went on by itself (a background task reported back)
@@ -1012,6 +1022,13 @@ fn on_line(
             if main && let Some(code) = str_of(v, "error").filter(|e| !e.is_empty()) {
                 st.api_code = Some(code.to_string()); // rate_limit, authentication_failed, ...
             }
+            if main
+                && let Some(used) = v.get("message").and_then(health::claude_used)
+                && used != st.ctx_used
+            {
+                st.ctx_used = used;
+                out.push(context_event(&st));
+            }
             let content = v
                 .get("message")
                 .and_then(|m| m.get("content"))
@@ -1052,6 +1069,24 @@ fn on_line(
             }
         }
         "result" => {
+            if let Some(w) = context_window(v, st.seen_model.as_deref())
+                && st.window != Some(w)
+            {
+                st.window = Some(w);
+                if st.ctx_used > 0 {
+                    out.push(context_event(&st));
+                }
+            }
+            if st.compacting {
+                // an interrupt during a compaction: claude calls it failed, the user stopped it
+                st.compacting = false;
+                let state = if st.stopping || st.interrupting {
+                    "stopped"
+                } else {
+                    "failed"
+                };
+                out.push(json!({"kind": "compaction", "state": state}));
+            }
             out.push(finished(&mut st, v));
             if let Some(secs) = sh.cfg.idle_exit {
                 idle_closer(p, st.turns_done, secs);
@@ -1356,6 +1391,72 @@ fn finished(st: &mut ProcState, v: &Value) -> Value {
     st.api_status = None;
     st.turns_done += 1;
     ev
+}
+
+/// The `context` event for what `st` knows: the window claude reported (else assumed) and the
+/// auto-compact line `CLAUDE_AUTOCOMPACT_BUFFER` below it.
+fn context_event(st: &ProcState) -> Value {
+    let window = st.window.unwrap_or(health::WINDOW_ASSUMED);
+    let threshold = window.saturating_sub(health::CLAUDE_AUTOCOMPACT_BUFFER);
+    health::context_event(st.ctx_used, st.window, Some(threshold))
+}
+
+/// The context window from `result.modelUsage`: the entry of the model the child runs, else the
+/// largest one.
+fn context_window(v: &Value, model: Option<&str>) -> Option<u64> {
+    let usage = v.get("modelUsage")?.as_object()?;
+    let win = |u: &Value| u.get("contextWindow").and_then(Value::as_u64);
+    model
+        .and_then(|m| usage.get(m))
+        .and_then(win)
+        .or_else(|| usage.values().filter_map(win).max())
+}
+
+/// Compaction lines of `system` to `compaction` events (and a `context` event for the new size):
+/// `status: compacting` starts one, `compact_result: failed` fails it, `compact_boundary` ends it
+/// with `compact_metadata {pre_tokens, post_tokens?, trigger}`, and `conversation_reset` empties
+/// the context.
+fn compaction_events(st: &mut ProcState, v: &Value) -> Vec<Value> {
+    let mut out = vec![];
+    if str_of(v, "status") == Some("compacting") && !st.compacting {
+        st.compacting = true;
+        out.push(json!({"kind": "compaction", "state": "running"}));
+    }
+    if str_of(v, "compact_result") == Some("failed") && st.compacting {
+        st.compacting = false;
+        let state = if st.stopping || st.interrupting {
+            "stopped"
+        } else {
+            "failed"
+        };
+        out.push(json!({"kind": "compaction", "state": state}));
+    }
+    match str_of(v, "subtype") {
+        Some("compact_boundary") => {
+            st.compacting = false;
+            let m = v.get("compact_metadata").unwrap_or(&Value::Null);
+            let n = |k: &str| m.get(k).and_then(Value::as_u64);
+            let mut ev = json!({"kind": "compaction", "state": "done",
+                                "trigger": str_of(m, "trigger").unwrap_or("auto")});
+            if let Some(b) = n("pre_tokens") {
+                ev["before"] = json!(b);
+            }
+            if let Some(a) = n("post_tokens") {
+                ev["after"] = json!(a);
+            }
+            out.push(ev);
+            if let Some(a) = n("post_tokens") {
+                st.ctx_used = a;
+                out.push(context_event(st));
+            }
+        }
+        Some("conversation_reset") => {
+            st.ctx_used = 0;
+            out.push(context_event(st));
+        }
+        _ => {}
+    }
+    out
 }
 
 /// `system/api_retry` to a `retry` event: `{attempt, maxAttempts?, delayMs?, status?, errorInfo}`.

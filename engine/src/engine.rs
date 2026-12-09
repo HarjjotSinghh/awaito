@@ -2324,7 +2324,9 @@ impl Engine {
         let Ok(Some(rec)) = self.0.store.get(tid) else {
             return;
         };
-        self.touch(tid, PROGRESS.contains(&kind.as_str()));
+        // a context number or a compaction is the model at work too
+        let busy = matches!(kind.as_str(), "context" | "compaction");
+        self.touch(tid, busy || PROGRESS.contains(&kind.as_str()));
         let mut f = Patch::default();
         if rec.retry.is_some() && matches!(kind.as_str(), "text" | "tool" | "session") {
             f.retry = Some(None); // the API answered again
@@ -2342,6 +2344,27 @@ impl Engine {
                     r["message"] = info["message"].clone();
                 }
                 f.retry = Some(Some(r));
+            }
+            "context" => {
+                if let Some(c) = context(&ev, &iso(self.now())) {
+                    f.context = Some(Some(c));
+                }
+            }
+            "compaction" => {
+                let at = iso(self.now());
+                if let Some(list) = health::compactions(rec.compactions.as_ref(), &ev, &at) {
+                    f.compactions = Some(Some(list));
+                }
+                // the context drops to the size after at once, before the next model call
+                if let (Some(after), Some(cur)) = (
+                    ev.get("after").and_then(Value::as_u64),
+                    rec.context.as_ref(),
+                ) {
+                    let mut c = cur.clone();
+                    c["used"] = json!(after);
+                    c["at"] = json!(at);
+                    f.context = Some(Some(c));
+                }
             }
             "session" => {
                 if let Some(s) = text_of(ev.get("session")) {
@@ -2527,6 +2550,22 @@ impl Engine {
             self.wake(tid);
         }
     }
+}
+
+/// `record.context` from a `context` event: `{used, window, threshold?, source, at}`.
+fn context(ev: &Map<String, Value>, at: &str) -> Option<Value> {
+    let used = ev.get("used").and_then(Value::as_u64)?;
+    let window = ev
+        .get("window")
+        .and_then(Value::as_u64)
+        .filter(|w| *w > 0)
+        .unwrap_or(health::WINDOW_ASSUMED);
+    let mut c = json!({"used": used, "window": window,
+        "source": ev.get("source").and_then(Value::as_str).unwrap_or("wire"), "at": at});
+    if let Some(t) = ev.get("threshold").and_then(Value::as_u64) {
+        c["threshold"] = json!(t);
+    }
+    Some(c)
 }
 
 /// `record.lastError` after a turn ended with `fin`: the adapter's `errorInfo`, else a kind read

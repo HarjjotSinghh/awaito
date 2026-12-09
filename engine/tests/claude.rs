@@ -2013,3 +2013,60 @@ fn test_claude_exit_mid_turn_is_a_crash() {
     assert_eq!(r.status, Status::Error);
     assert_eq!(r.last_error.unwrap()["kind"], "crash");
 }
+
+#[test]
+fn test_context_and_compaction_from_the_stream() {
+    use serde_json::json;
+    let c = C::new(None, None);
+    let usage = |i: u64| {
+        json!({"input_tokens": 5, "cache_creation_input_tokens": 0,
+                               "cache_read_input_tokens": i, "output_tokens": 9})
+    };
+    let prompt = wired(&[
+        json!({"type": "assistant", "parent_tool_use_id": null, "message": {"role": "assistant",
+               "model": "claude-fake", "usage": usage(150_000),
+               "content": [{"type": "text", "text": "reading"}]}}),
+        // a subagent's usage is not the main context
+        json!({"type": "assistant", "parent_tool_use_id": "toolu_x", "message": {"role": "assistant",
+               "model": "claude-fake", "usage": usage(9),
+               "content": [{"type": "text", "text": "sub"}]}}),
+        json!({"type": "system", "subtype": "status", "status": "compacting"}),
+        json!({"type": "system", "subtype": "status", "status": null, "compact_result": "success"}),
+        json!({"type": "system", "subtype": "compact_boundary",
+               "compact_metadata": {"trigger": "auto", "pre_tokens": 150_005, "post_tokens": 21_000}}),
+        json!({"type": "result", "subtype": "success", "is_error": false, "result": "done",
+               "total_cost_usd": 0.0,
+               "modelUsage": {"claude-fake": {"contextWindow": 1_000_000}}}),
+    ]);
+    let r = c.wait(&c.start(&prompt).id);
+    assert_eq!(r.status, Status::Idle);
+    let ctx = r.context.unwrap();
+    assert_eq!(
+        ctx["used"], 21_000,
+        "the bar drops to the size after the compaction"
+    );
+    assert_eq!(
+        (ctx["window"].as_u64(), ctx["source"].as_str()),
+        (Some(1_000_000), Some("wire"))
+    );
+    assert_eq!(ctx["threshold"], 1_000_000 - 33_000);
+    let list = r.compactions.unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    let done = &list[0];
+    assert_eq!(
+        (
+            done["state"].as_str(),
+            done["trigger"].as_str(),
+            done["before"].as_u64(),
+            done["after"].as_u64()
+        ),
+        (Some("done"), Some("auto"), Some(150_005), Some(21_000))
+    );
+    let used: Vec<u64> = c
+        .events(&r.id)
+        .iter()
+        .filter(|e| e["kind"] == "context")
+        .filter_map(|e| e["used"].as_u64())
+        .collect();
+    assert_eq!(used, [150_005, 21_000, 21_000]);
+}

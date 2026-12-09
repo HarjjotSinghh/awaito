@@ -121,6 +121,20 @@ fn error_kind(err: &Value) -> Option<String> {
     }
 }
 
+/// Codex compacted the thread: a running compaction with the size before; the next `tokenUsage`
+/// ends it with the size after. Repeated notices for one compaction add nothing.
+fn codex_compacted(st: &mut ProcState) -> Option<Value> {
+    if st.compacting {
+        return None;
+    }
+    st.compacting = true;
+    let mut ev = json!({"kind": "compaction", "state": "running", "trigger": "auto"});
+    if st.ctx_used > 0 {
+        ev["before"] = json!(st.ctx_used);
+    }
+    Some(ev)
+}
+
 /// The HTTP status inside `codexErrorInfo` (`{"responseStreamDisconnected": {"httpStatusCode":
 /// 502}}`), when there is one.
 fn http_status(err: &Value) -> Option<u64> {
@@ -234,6 +248,10 @@ struct ProcState {
     /// The `codexErrorInfo` name and HTTP status of this turn's last final error.
     error_code: Option<String>,
     error_status: Option<u64>,
+    /// The context in use from the last `tokenUsage` (`last.totalTokens`), and a compaction whose
+    /// size after is the next `tokenUsage` (codex's notification has no counts).
+    ctx_used: u64,
+    compacting: bool,
     model: Option<String>,
     effort: Option<String>,
     access: Access,
@@ -976,8 +994,14 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                         out.push(ev);
                     }
                 }
+                "thread/compacted" | "contextCompacted" | "thread/contextCompacted" => {
+                    out.extend(codex_compacted(&mut st));
+                }
                 "item/completed" => {
                     let item = params.get("item").cloned().unwrap_or(json!({}));
+                    if str_of(&item, "type") == Some("contextCompaction") {
+                        out.extend(codex_compacted(&mut st));
+                    }
                     if str_of(&item, "type") == Some("agentMessage")
                         && let Some(t) = str_of(&item, "text").filter(|t| !t.is_empty())
                     {
@@ -989,6 +1013,23 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                     }
                 }
                 "thread/tokenUsage/updated" => {
+                    let usage = params.get("tokenUsage");
+                    if let Some(used) = usage
+                        .and_then(|u| u.get("last"))
+                        .and_then(|l| l.get("totalTokens"))
+                        .and_then(Value::as_u64)
+                    {
+                        let window = usage
+                            .and_then(|u| u.get("modelContextWindow"))
+                            .and_then(Value::as_u64);
+                        if std::mem::take(&mut st.compacting) {
+                            out.push(json!({"kind": "compaction", "state": "done", "after": used}));
+                        }
+                        if used != st.ctx_used {
+                            st.ctx_used = used;
+                            out.push(health::context_event(used, window, None));
+                        }
+                    }
                     if let Some(last) = params.get("tokenUsage").and_then(|u| u.get("last")) {
                         let n = |k: &str| last.get(k).and_then(Value::as_u64).unwrap_or(0);
                         st.usage = Some(json!({
@@ -1069,6 +1110,9 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                         for rid in closed {
                             out.push(json!({"kind": "request_closed", "id": rid,
                                             "state": "cancelled"}));
+                        }
+                        if std::mem::take(&mut st.compacting) {
+                            out.push(json!({"kind": "compaction", "state": "done"}));
                         }
                         let ev = st.finished(&status, err.as_ref());
                         out.push(ev);
@@ -1512,8 +1556,9 @@ mod tests {
     #[test]
     fn ok_turn_is_text_then_finished() {
         let (evs, sh) = replay("app_ok");
-        assert_eq!(kinds(&evs), ["text", "finished"]);
-        let f = &evs[1];
+        assert_eq!(kinds(&evs), ["text", "context", "finished"]);
+        assert_eq!(evs[1]["window"], 475000);
+        let f = &evs[2];
         assert_eq!(f["ok"], true);
         assert_eq!(f["stop_reason"], "end_turn");
         assert_eq!(f["text"], "OK");
@@ -1532,7 +1577,9 @@ mod tests {
                 "tool",
                 "request",
                 "request_closed",
+                "context",
                 "text",
+                "context",
                 "finished"
             ]
         );
@@ -1552,6 +1599,39 @@ mod tests {
         assert_eq!(f["kind"], "finished");
         assert_eq!(f["stop_reason"], "interrupted");
         assert_eq!(f["stopped"], true);
+    }
+
+    #[test]
+    fn token_usage_is_context_and_compaction_takes_the_next_one_as_after() {
+        let (p, sh) = bare();
+        let usage = |n: u64| {
+            json!({"method": "thread/tokenUsage/updated", "params": {"tokenUsage": {
+            "last": {"totalTokens": n, "inputTokens": n, "cachedInputTokens": 0, "outputTokens": 0},
+            "modelContextWindow": 272000}}})
+        };
+        let evs = on_line(&p, &sh, &usage(200_000)).1;
+        assert_eq!(kinds(&evs), ["context"]);
+        assert_eq!(
+            (evs[0]["used"].as_u64(), evs[0]["window"].as_u64()),
+            (Some(200_000), Some(272_000))
+        );
+        let note =
+            json!({"method": "thread/compacted", "params": {"threadId": "x", "turnId": "t"}});
+        let evs = on_line(&p, &sh, &note).1;
+        assert_eq!(
+            (evs[0]["state"].as_str(), evs[0]["before"].as_u64()),
+            (Some("running"), Some(200_000))
+        );
+        assert!(
+            on_line(&p, &sh, &note).1.is_empty(),
+            "one compaction, one event"
+        );
+        let evs = on_line(&p, &sh, &usage(30_000)).1;
+        assert_eq!(kinds(&evs), ["compaction", "context"]);
+        assert_eq!(
+            (evs[0]["state"].as_str(), evs[0]["after"].as_u64()),
+            (Some("done"), Some(30_000))
+        );
     }
 
     #[test]
