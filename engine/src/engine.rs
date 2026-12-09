@@ -1916,13 +1916,7 @@ impl Engine {
             Status::Starting | Status::Running if quiet >= quiet_after => Some(Stall::Quiet),
             _ => None,
         };
-        let stalled_on = stalled.map(|_| {
-            if !seen.open_tools.is_empty() {
-                "tool"
-            } else {
-                "model"
-            }
-        });
+        let stalled_on = stalled.map(|_| if !seen.open_tools.is_empty() { "tool" } else { "model" });
         View {
             record: rec,
             last_event_at: iso(last_event),
