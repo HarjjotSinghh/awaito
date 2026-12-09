@@ -697,10 +697,20 @@ fn test_ask_open_at_the_turn_end_stays_open() {
         until(|| c.kinds(&r.id).iter().any(|k| k == "finished"), 10.0),
         "turn did not end"
     );
-    let w = c.waiting(&r.id);
-    assert_eq!(w.turns, 1);
-    assert_eq!(w.requests.len(), 1);
-    assert!(w.background_pending);
+    c.waiting(&r.id);
+    // the record catches up with the `finished` event a moment later under load
+    assert!(
+        until(
+            || {
+                let g = c.get(&r.id);
+                g.turns == 1 && g.requests.len() == 1 && g.background_pending
+            },
+            10.0
+        ),
+        "{:?}",
+        c.kinds(&r.id)
+    );
+    let w = c.get(&r.id);
     assert!(!c.kinds(&r.id).iter().any(|k| k == "request_stale"));
     let fin = c
         .events(&r.id)
@@ -727,7 +737,15 @@ fn test_ask_open_at_the_turn_end_stays_open() {
         )
         .unwrap();
     assert!(
-        until(|| c.get(&r.id).last_agent == "background: allow", 10.0),
+        until(
+            || {
+                let g = c.get(&r.id);
+                g.last_agent == "background: allow"
+                    && g.status == Status::Idle
+                    && !g.background_pending
+            },
+            10.0
+        ),
         "{:?}",
         c.kinds(&r.id)
     );
