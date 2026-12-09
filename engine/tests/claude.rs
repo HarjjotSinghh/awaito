@@ -2210,3 +2210,48 @@ fn test_repeated_call_with_the_same_result_is_a_loop_and_breaker_is_a_compaction
     assert_eq!(r.last_error.unwrap()["kind"], "context_overflow");
     assert_eq!(r.looping.unwrap()["rule"], "breaker");
 }
+
+#[test]
+fn test_a_subagent_ask_names_its_subagent() {
+    use serde_json::json;
+    // claude 2.x frame order, checked live 9 Dec 2026: the subagent's tool_use frame, then
+    // can_use_tool with `agent_id` (the task id) and `tool_use_id`
+    let c = C::new(None, None);
+    let ask = |rid: &str, tool_use: &str, agent: Option<&str>| {
+        let mut req = json!({"subtype": "can_use_tool", "tool_name": "Bash",
+                             "input": {"command": "touch x"}, "tool_use_id": tool_use});
+        if let Some(a) = agent {
+            req["agent_id"] = json!(a);
+        }
+        json!({"type": "control_request", "request_id": rid, "request": req})
+    };
+    let prompt = wired(&[
+        json!({"type": "assistant", "parent_tool_use_id": null, "message": {"role": "assistant",
+               "model": "claude-fake", "content": [{"type": "tool_use", "id": "toolu_a",
+               "name": "Agent", "input": {"description": "Touch", "prompt": "touch x"}}]}}),
+        json!({"type": "system", "subtype": "task_started", "task_id": "a20426",
+               "tool_use_id": "toolu_a", "task_type": "local_agent"}),
+        json!({"type": "assistant", "parent_tool_use_id": "toolu_a", "message": {"role": "assistant",
+               "model": "claude-fake", "content": [{"type": "tool_use", "id": "toolu_x",
+               "name": "Bash", "input": {"command": "touch x"}}]}}),
+        ask("r1", "toolu_x", Some("a20426")),
+        // no agent_id: the tool call's frame still names the subagent
+        ask("r2", "toolu_x", None),
+        // the main thread's own ask names none
+        ask("r3", "toolu_main", None),
+    ]);
+    let r = c.start(&prompt);
+    c.waiting(&r.id);
+    assert!(until(|| c.get(&r.id).requests.len() == 3, 10.0), "three asks");
+    let w = c.get(&r.id);
+    let sub = |id: &str| {
+        w.requests
+            .iter()
+            .find(|q| q.id == id)
+            .map(|q| q.payload.get("subagent").cloned())
+    };
+    assert_eq!(sub("r1"), Some(Some(json!("toolu_a"))));
+    assert_eq!(sub("r2"), Some(Some(json!("toolu_a"))));
+    assert_eq!(sub("r3"), Some(None));
+    c.eng.stop(&r.id, None).unwrap();
+}

@@ -275,6 +275,9 @@ struct ProcState {
     blocked: bool,
     /// `result.total_cost_usd` is a running total for the process.
     last_total: f64,
+    /// A subagent's tool calls by tool_use id, to its subagent (the parent tool_use id), so an
+    /// ask for one of them names the subagent. Bounded; cleared when full.
+    tool_parent: HashMap<String, String>,
     /// `result.duration_api_ms` is a running total for the process too.
     last_api_ms: u64,
     turns_done: u64,
@@ -358,6 +361,7 @@ impl Default for ProcState {
             blocked: false,
             last_total: 0.0,
             last_api_ms: 0,
+            tool_parent: HashMap::new(),
             turns_done: 0,
             version: None,
             access: Access::Supervised,
@@ -932,7 +936,17 @@ fn on_line(
             let rid = str_of(v, "request_id").unwrap_or("").to_string();
             let req = v.get("request").unwrap_or(&Value::Null);
             if str_of(req, "subtype") == Some("can_use_tool") && !rid.is_empty() {
-                let (ask, ev) = request_event(&rid, req);
+                let (ask, mut ev) = request_event(&rid, req);
+                // a subagent's ask names its subagent: `agent_id` is the task id (claude 2.x,
+                // checked live 9 Dec 2026), else the subagent whose frame carried the tool call
+                let sub = str_of(req, "agent_id")
+                    .and_then(|a| st.task_sub.get(a).cloned())
+                    .or_else(|| {
+                        str_of(req, "tool_use_id").and_then(|t| st.tool_parent.get(t).cloned())
+                    });
+                if let Some(s) = sub {
+                    ev["payload"]["subagent"] = json!(s);
+                }
                 st.asks.insert(rid, ask);
                 out.push(ev);
             } else {
@@ -1099,6 +1113,12 @@ fn on_line(
                         }
                         match &parent {
                             Some(p) => {
+                                if let Some(id) = id {
+                                    if st.tool_parent.len() >= 512 {
+                                        st.tool_parent.clear();
+                                    }
+                                    st.tool_parent.insert(id.to_string(), p.clone());
+                                }
                                 ev["parent"] = json!(p);
                                 sidechain(&mut st, &mut out, p, ev);
                                 if let (true, Some(id)) = (SUBAGENT_TOOLS.contains(&name), id) {
