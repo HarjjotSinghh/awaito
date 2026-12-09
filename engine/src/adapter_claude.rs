@@ -275,6 +275,8 @@ struct ProcState {
     blocked: bool,
     /// `result.total_cost_usd` is a running total for the process.
     last_total: f64,
+    /// `result.duration_api_ms` is a running total for the process too.
+    last_api_ms: u64,
     turns_done: u64,
     version: Option<String>,
     /// The access ceiling of the current turn; accept-for-session rules never widen it.
@@ -355,6 +357,7 @@ impl Default for ProcState {
             stopping: false,
             blocked: false,
             last_total: 0.0,
+            last_api_ms: 0,
             turns_done: 0,
             version: None,
             access: Access::Supervised,
@@ -1422,6 +1425,15 @@ fn finished(st: &mut ProcState, v: &Value) -> Value {
     }
     if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
         ev["usage"] = u.clone();
+        // this turn's time in model calls, for output speed (tool time does not count)
+        // (a `/compact` result reports 0, so 0 is skipped; a smaller total is a reset)
+        if let Some(t) = v.get("duration_api_ms").and_then(Value::as_u64).filter(|t| *t > 0) {
+            let api = if t >= st.last_api_ms { t - st.last_api_ms } else { t };
+            st.last_api_ms = t;
+            if api > 0 {
+                ev["usage"]["api_ms"] = json!(api);
+            }
+        }
     }
     if subtype == "success" && !is_error {
         ev["ok"] = json!(true);
@@ -2779,6 +2791,17 @@ mod tests {
         );
         assert!((a["costUsd"].as_f64().unwrap() - 0.002).abs() < 1e-12);
         assert!((b["costUsd"].as_f64().unwrap() - 0.003).abs() < 1e-12);
+    }
+
+    #[test]
+    fn api_time_per_turn_from_the_running_total() {
+        // claude 2.x: duration_api_ms grows per process; a `/compact` result reports 0
+        let mut st = ProcState::default();
+        let r = |ms: u64| json!({"subtype": "success", "duration_api_ms": ms, "usage": {"output_tokens": 3}});
+        assert_eq!(finished(&mut st, &r(2047))["usage"]["api_ms"], 2047);
+        assert_eq!(finished(&mut st, &r(3596))["usage"]["api_ms"], 1549);
+        assert!(finished(&mut st, &r(0))["usage"].get("api_ms").is_none());
+        assert_eq!(finished(&mut st, &r(4000))["usage"]["api_ms"], 404);
     }
 
     #[test]

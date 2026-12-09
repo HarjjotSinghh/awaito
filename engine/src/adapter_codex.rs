@@ -144,7 +144,12 @@ fn codex_compacted(st: &mut ProcState) -> Option<Value> {
         return None;
     }
     st.compacting = true;
-    let mut ev = json!({"kind": "compaction", "state": "running", "trigger": "auto"});
+    let trigger = if std::mem::take(&mut st.manual_compact) {
+        "manual"
+    } else {
+        "auto"
+    };
+    let mut ev = json!({"kind": "compaction", "state": "running", "trigger": trigger});
     if st.ctx_used > 0 {
         ev["before"] = json!(st.ctx_used);
     }
@@ -270,6 +275,8 @@ struct ProcState {
     /// The `modelContextWindow` of that `tokenUsage`, so a window change alone still reports.
     ctx_window: Option<u64>,
     compacting: bool,
+    /// A `/compact` the user sent: the next compaction is manual.
+    manual_compact: bool,
     /// The `contextCompaction` item already reported: codex sends it as `item/started` and again
     /// as `item/completed`, with the `tokenUsage` for the size after in between.
     compact_item: Option<String>,
@@ -394,6 +401,13 @@ impl Proc {
             st.queued = Some((prompt.to_string(), model, effort));
             return Ok(());
         };
+        // `/compact` is the user's "compact now": codex runs it as a turn of its own
+        // (`turn/started`, the `contextCompaction` item, `turn/completed`; live on codex 0.173)
+        if prompt.trim() == "/compact" {
+            st.manual_compact = true;
+            let line = st.rpc("thread/compact/start", json!({"threadId": tid}), Call::Turn);
+            return self.send(st, line);
+        }
         let mut params = json!({"threadId": tid, "input": [{"type": "text", "text": prompt}]});
         if let Some(m) = &model {
             params["model"] = json!(m);
