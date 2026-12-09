@@ -2242,7 +2242,10 @@ fn test_a_subagent_ask_names_its_subagent() {
     ]);
     let r = c.start(&prompt);
     c.waiting(&r.id);
-    assert!(until(|| c.get(&r.id).requests.len() == 3, 10.0), "three asks");
+    assert!(
+        until(|| c.get(&r.id).requests.len() == 3, 10.0),
+        "three asks"
+    );
     let w = c.get(&r.id);
     let sub = |id: &str| {
         w.requests

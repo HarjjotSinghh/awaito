@@ -1447,8 +1447,16 @@ fn finished(st: &mut ProcState, v: &Value) -> Value {
         ev["usage"] = u.clone();
         // this turn's time in model calls, for output speed (tool time does not count)
         // (a `/compact` result reports 0, so 0 is skipped; a smaller total is a reset)
-        if let Some(t) = v.get("duration_api_ms").and_then(Value::as_u64).filter(|t| *t > 0) {
-            let api = if t >= st.last_api_ms { t - st.last_api_ms } else { t };
+        if let Some(t) = v
+            .get("duration_api_ms")
+            .and_then(Value::as_u64)
+            .filter(|t| *t > 0)
+        {
+            let api = if t >= st.last_api_ms {
+                t - st.last_api_ms
+            } else {
+                t
+            };
             st.last_api_ms = t;
             if api > 0 {
                 ev["usage"]["api_ms"] = json!(api);
