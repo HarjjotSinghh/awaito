@@ -790,3 +790,57 @@ fn test_records_are_plain_json() {
     let v: Value = serde_json::from_slice(&raw).unwrap();
     assert_eq!(v["id"], json!(r.id));
 }
+
+#[test]
+fn test_failed_turn_keeps_a_structured_error_kind() {
+    let t = T::new();
+    let r = t.start("overloaded now", StartArgs::default());
+    assert_eq!(r.status, Status::Error);
+    let e = r.last_error.clone().unwrap();
+    assert_eq!(
+        (e["kind"].as_str(), e["status"].as_u64()),
+        (Some("overloaded"), Some(529))
+    );
+    assert!(e["at"].is_string());
+    assert!(r.retry.is_none(), "the end of the turn clears the retry");
+    assert!(t.kinds(&r.id).contains(&"retry".to_string()));
+    // no errorInfo from the agent: the kind comes from the error text
+    let r2 = t.start("fail please", StartArgs::default());
+    assert_eq!(r2.last_error.unwrap()["kind"], "unknown");
+    // a turn that ends well clears it
+    t.send(&r.id, "hello").unwrap();
+    assert!(t.eng.wait(&r.id, 5.0));
+    assert!(t.get(&r.id).last_error.is_none());
+}
+
+#[test]
+fn test_retry_shows_until_the_agent_answers() {
+    let t = T::new();
+    let r = t.start("hello", StartArgs::default());
+    t.eng.handle(
+        &r.id,
+        json!({"kind": "retry", "attempt": 2, "maxAttempts": 10,
+        "errorInfo": {"kind": "rate_limit", "message": "429"}}),
+    );
+    let rec = t.get(&r.id);
+    let retry = rec.retry.clone().unwrap();
+    assert_eq!(
+        (retry["attempt"].as_u64(), retry["kind"].as_str()),
+        (Some(2), Some("rate_limit"))
+    );
+    t.eng.handle(&r.id, json!({"kind": "text", "text": "back"}));
+    assert!(t.get(&r.id).retry.is_none());
+}
+
+#[test]
+fn test_new_health_fields_stay_off_old_records() {
+    let t = T::new();
+    let r = t.start("hello", StartArgs::default());
+    let v = as_json(&t.get(&r.id));
+    for k in ["lastError", "retry", "context", "compactions", "looping"] {
+        assert!(
+            v.get(k).is_none(),
+            "{k} written on a record that never needed it"
+        );
+    }
+}

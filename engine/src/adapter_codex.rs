@@ -35,6 +35,7 @@ use crate::adapter::{
     Adapter, AdapterError, Answer, Availability, Emit, Interrupt, Respond, RunSpec, SessionInfo,
     Sessions, Steer,
 };
+use crate::health;
 use crate::store::realpath;
 use crate::sync::{Flag, lock};
 use crate::time::{iso, parse_iso};
@@ -118,6 +119,15 @@ fn error_kind(err: &Value) -> Option<String> {
         Value::Object(m) => m.keys().next().cloned(),
         _ => None,
     }
+}
+
+/// The HTTP status inside `codexErrorInfo` (`{"responseStreamDisconnected": {"httpStatusCode":
+/// 502}}`), when there is one.
+fn http_status(err: &Value) -> Option<u64> {
+    err.get("codexErrorInfo")?
+        .as_object()?
+        .values()
+        .find_map(|v| v.get("httpStatusCode").and_then(Value::as_u64))
 }
 
 /// A window's scope name from its length: `five_hour`, `seven_day`, else `<n>m`.
@@ -221,6 +231,9 @@ struct ProcState {
     text: Option<String>,
     usage: Option<Value>,
     error: Option<String>,
+    /// The `codexErrorInfo` name and HTTP status of this turn's last final error.
+    error_code: Option<String>,
+    error_status: Option<u64>,
     model: Option<String>,
     effort: Option<String>,
     access: Access,
@@ -263,6 +276,14 @@ impl ProcState {
                     .map(String::from)
                     .or_else(|| self.error.clone())
                     .unwrap_or_else(|| format!("codex turn ended {status}"));
+                let code = err.and_then(error_kind).or_else(|| self.error_code.clone());
+                ev["errorInfo"] = health::error_info(&health::Failure {
+                    code: code.as_deref(),
+                    status: err.and_then(http_status).or(self.error_status),
+                    message: &msg,
+                    blocked,
+                    exited: false,
+                });
                 ev["ok"] = json!(false);
                 ev["error"] = json!(msg);
                 ev["stop_reason"] = json!(if blocked { "limit" } else { "error" });
@@ -280,6 +301,8 @@ impl ProcState {
         self.text = None;
         self.usage = None;
         self.error = None;
+        self.error_code = None;
+        self.error_status = None;
         ev
     }
 }
@@ -639,7 +662,13 @@ fn read_stdout(p: Arc<Proc>, sh: Weak<Shared>, tid: String, stdout: std::process
                     msg.push_str(": ");
                     msg.push_str(&tail);
                 }
-                evs.push(json!({"kind": "error", "message": msg}));
+                let info = health::error_info(&health::Failure {
+                    code: st.error_code.as_deref(),
+                    message: &msg,
+                    exited: st.error.is_none(),
+                    ..health::Failure::default()
+                });
+                evs.push(json!({"kind": "error", "message": msg, "errorInfo": info}));
             }
         }
         st.turn = false;
@@ -981,6 +1010,20 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
                     let msg = str_of(&err, "message").unwrap_or("").to_string();
+                    if retry {
+                        // codex retries the request itself: the turn waits on the API
+                        let kind = error_kind(&err);
+                        out.push(json!({"kind": "retry",
+                        "errorInfo": health::error_info(&health::Failure {
+                            code: kind.as_deref(),
+                            status: http_status(&err),
+                            message: &msg,
+                            ..health::Failure::default()
+                        })}));
+                    } else {
+                        st.error_code = error_kind(&err);
+                        st.error_status = http_status(&err);
+                    }
                     if !retry {
                         if !msg.is_empty() {
                             st.error = Some(msg.clone());
@@ -1509,6 +1552,32 @@ mod tests {
         assert_eq!(f["kind"], "finished");
         assert_eq!(f["stop_reason"], "interrupted");
         assert_eq!(f["stopped"], true);
+    }
+
+    #[test]
+    fn usage_limit_finish_has_an_error_kind() {
+        let (evs, _) = replay("app_usage_limit");
+        assert_eq!(evs[1]["errorInfo"]["kind"], "usage_limit");
+    }
+
+    #[test]
+    fn retried_errors_are_retry_events_and_final_ones_have_a_kind() {
+        let (p, sh) = bare();
+        let retry = json!({"method": "error", "params": {"willRetry": true, "error": {
+            "message": "stream disconnected before completion",
+            "codexErrorInfo": {"responseStreamDisconnected": {"httpStatusCode": 502}}}}});
+        let evs = on_line(&p, &sh, &retry).1;
+        assert_eq!(kinds(&evs), ["retry"]);
+        assert_eq!(evs[0]["errorInfo"]["kind"], "network");
+        assert_eq!(evs[0]["errorInfo"]["status"], 502);
+        let fail = json!({"method": "error", "params": {"willRetry": false, "error": {
+            "message": "Context window exceeded", "codexErrorInfo": "contextWindowExceeded"}}});
+        assert!(on_line(&p, &sh, &fail).1.is_empty());
+        let done = json!({"method": "turn/completed", "params": {"turn": {"id": "t", "status": "failed"}}});
+        let evs = on_line(&p, &sh, &done).1;
+        let fin = evs.iter().find(|e| e["kind"] == "finished").unwrap();
+        assert_eq!(fin["errorInfo"]["kind"], "context_overflow");
+        assert_eq!(fin["error"], "Context window exceeded");
     }
 
     #[test]

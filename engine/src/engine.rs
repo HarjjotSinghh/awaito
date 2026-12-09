@@ -16,6 +16,7 @@ use crate::adapter::{
     Adapter, AdapterError, Answer, Availability, Emit, RunSpec, SessionInfo, Sessions,
 };
 use crate::caps::{Capabilities, CapsError, ENGINE_OPTIONS, check_caps, refine_caps};
+use crate::health;
 use crate::items;
 use crate::json::{py_list, py_tuple, pystr, truthy};
 use crate::store::{Limit, Patch, Record, Request, StoreError, ThreadStore, is_agent_name};
@@ -567,6 +568,9 @@ impl Engine {
                 status: Some(Status::Interrupted),
                 activity: Some(String::new()),
                 error: Some(note.into()),
+                last_error: Some(Some(json!({"kind": "session_ended", "message": note,
+                                            "retryable": false, "at": iso(now)}))),
+                retry: Some(None),
                 ..Patch::default()
             };
             if self
@@ -1061,6 +1065,9 @@ impl Engine {
                 requests: Some(kept),
                 // a new turn starts the now line's clock; a message queued into a busy turn does not
                 turn_started_at: (!cur.status.is_busy()).then(|| Some(iso(wall_now()))),
+                last_error: cur.last_error.is_some().then_some(None),
+                retry: cur.retry.is_some().then_some(None),
+                looping: cur.looping.is_some().then_some(None),
                 model: model.clone().map(Some),
                 effort: effort.clone().map(Some),
                 ..Patch::default()
@@ -2319,7 +2326,23 @@ impl Engine {
         };
         self.touch(tid, PROGRESS.contains(&kind.as_str()));
         let mut f = Patch::default();
+        if rec.retry.is_some() && matches!(kind.as_str(), "text" | "tool" | "session") {
+            f.retry = Some(None); // the API answered again
+        }
         match kind.as_str() {
+            "retry" => {
+                let mut r = json!({"at": iso(self.now())});
+                for k in ["attempt", "maxAttempts", "delayMs"] {
+                    if let Some(n) = ev.get(k).and_then(Value::as_u64) {
+                        r[k] = json!(n);
+                    }
+                }
+                if let Some(info) = ev.get("errorInfo").filter(|i| i.is_object()) {
+                    r["kind"] = info["kind"].clone();
+                    r["message"] = info["message"].clone();
+                }
+                f.retry = Some(Some(r));
+            }
             "session" => {
                 if let Some(s) = text_of(ev.get("session")) {
                     f.session = Some(Some(s));
@@ -2475,6 +2498,10 @@ impl Engine {
                 if let Some(t) = text_of(ev.get("text")) {
                     f.last_agent = Some(t);
                 }
+                f.last_error = last_error(&ev, fin, &f.error, &rec, &iso(self.now()));
+                if rec.retry.is_some() {
+                    f.retry = Some(None);
+                }
                 if is_true(ev.get("costUsd"))
                     && let Some(c) = ev.get("costUsd").and_then(Value::as_f64)
                 {
@@ -2499,6 +2526,40 @@ impl Engine {
         if kind == "finished" || kind == "error" {
             self.wake(tid);
         }
+    }
+}
+
+/// `record.lastError` after a turn ended with `fin`: the adapter's `errorInfo`, else a kind read
+/// from the error text; cleared by a turn that ended well; left alone after a stop.
+fn last_error(
+    ev: &Map<String, Value>,
+    fin: Status,
+    error: &Option<String>,
+    rec: &Record,
+    at: &str,
+) -> Option<Option<Value>> {
+    match fin {
+        Status::Error | Status::Paused => {
+            let mut info = ev
+                .get("errorInfo")
+                .filter(|i| i.is_object())
+                .cloned()
+                .unwrap_or_else(|| {
+                    let msg = error.clone().unwrap_or_default();
+                    health::error_info(&health::Failure {
+                        message: &msg,
+                        blocked: fin == Status::Paused,
+                        ..health::Failure::default()
+                    })
+                });
+            if fin == Status::Paused {
+                info["kind"] = json!("usage_limit"); // the engine paused it on a blocked window
+            }
+            info["at"] = json!(at);
+            Some(Some(info))
+        }
+        Status::Idle | Status::Waiting if rec.last_error.is_some() => Some(None),
+        _ => None,
     }
 }
 

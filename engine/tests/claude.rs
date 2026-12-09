@@ -1954,3 +1954,62 @@ fn test_live_sync_lists_only_sessions_a_person_has_open() {
     other.kill().ok();
     other.wait().ok();
 }
+
+/// A `wire:` prompt for the fake claude: the given stream-json lines in order.
+fn wired(lines: &[Value]) -> String {
+    let parts: Vec<String> = lines.iter().map(Value::to_string).collect();
+    format!("wire: {}", parts.join(" ||| "))
+}
+
+#[test]
+fn test_api_retry_then_overloaded_failure_has_a_kind() {
+    use serde_json::json;
+    let c = C::new(None, None);
+    let prompt = wired(&[
+        json!({"type": "system", "subtype": "api_retry", "attempt": 1, "max_retries": 10,
+               "retry_delay_ms": 600, "error_status": 529, "error": "overloaded_error"}),
+        json!({"type": "result", "subtype": "success", "is_error": true,
+               "result": "API Error: 529 Overloaded", "terminal_reason": "api_error",
+               "api_error_status": 529, "total_cost_usd": 0.0}),
+    ]);
+    let r = c.wait(&c.start(&prompt).id);
+    assert_eq!(r.status, Status::Error);
+    let e = r.last_error.unwrap();
+    assert_eq!(
+        (e["kind"].as_str(), e["status"].as_u64()),
+        (Some("overloaded"), Some(529))
+    );
+    let retry = c
+        .events(&r.id)
+        .into_iter()
+        .find(|e| e["kind"] == "retry")
+        .unwrap();
+    assert_eq!(
+        (retry["attempt"].as_u64(), retry["maxAttempts"].as_u64()),
+        (Some(1), Some(10))
+    );
+    assert_eq!(retry["errorInfo"]["kind"], "overloaded");
+}
+
+#[test]
+fn test_auth_error_from_the_assistant_line() {
+    use serde_json::json;
+    let c = C::new(None, None);
+    let prompt = wired(&[
+        json!({"type": "assistant", "parent_tool_use_id": null, "error": "authentication_failed",
+               "message": {"role": "assistant", "model": "<synthetic>",
+                           "content": [{"type": "text", "text": "Invalid API key. Please run /login"}]}}),
+        json!({"type": "result", "subtype": "success", "is_error": true,
+               "result": "Invalid API key. Please run /login", "total_cost_usd": 0.0}),
+    ]);
+    let r = c.wait(&c.start(&prompt).id);
+    assert_eq!(r.last_error.unwrap()["kind"], "auth");
+}
+
+#[test]
+fn test_claude_exit_mid_turn_is_a_crash() {
+    let c = C::new(None, None);
+    let r = c.wait(&c.start("crash now").id);
+    assert_eq!(r.status, Status::Error);
+    assert_eq!(r.last_error.unwrap()["kind"], "crash");
+}

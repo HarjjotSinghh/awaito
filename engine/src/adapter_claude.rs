@@ -36,6 +36,7 @@ use crate::adapter::{
     Adapter, AdapterError, Answer, Availability, Emit, Fork, Interrupt, Respond, RunSpec,
     SessionInfo, Sessions, Steer, Waiting,
 };
+use crate::health;
 use crate::store::realpath;
 use crate::sync::{Flag, lock};
 use crate::time::iso;
@@ -292,6 +293,10 @@ struct ProcState {
     /// Our own control requests (`set_model`, `apply_flag_settings`) waiting on claude's
     /// `control_response`, by request id. Dropped when the child ends, which wakes the waiter.
     controls: HashMap<String, Sender<Result<Value, String>>>,
+    /// The API error of this turn's last failed assistant message (`error`, e.g. `rate_limit`) and
+    /// the HTTP status of its last `api_retry`, for the turn's `errorInfo`.
+    api_code: Option<String>,
+    api_status: Option<u64>,
 }
 
 impl ProcState {
@@ -346,6 +351,8 @@ impl Default for ProcState {
             seen_model: None,
             switching: false,
             controls: HashMap::new(),
+            api_code: None,
+            api_status: None,
         }
     }
 }
@@ -812,7 +819,12 @@ fn read_stdout(
                     msg.push_str(": ");
                     msg.push_str(&tail);
                 }
-                Some(json!({"kind": "error", "message": msg}))
+                let info = health::error_info(&health::Failure {
+                    message: &msg,
+                    exited: true,
+                    ..health::Failure::default()
+                });
+                Some(json!({"kind": "error", "message": msg, "errorInfo": info}))
             }
         } else {
             None
@@ -940,6 +952,9 @@ fn on_line(
                 };
                 out.push(subagent_end(id, state));
             }
+            if str_of(v, "subtype") == Some("api_retry") {
+                out.push(retry_event(&mut st, v));
+            }
             if str_of(v, "subtype") == Some("init") {
                 if !st.turn {
                     st.auto = true; // claude went on by itself (a background task reported back)
@@ -994,6 +1009,9 @@ fn on_line(
         }
         "assistant" => {
             let main = v.get("parent_tool_use_id").is_none_or(Value::is_null);
+            if main && let Some(code) = str_of(v, "error").filter(|e| !e.is_empty()) {
+                st.api_code = Some(code.to_string()); // rate_limit, authentication_failed, ...
+            }
             let content = v
                 .get("message")
                 .and_then(|m| m.get("content"))
@@ -1297,6 +1315,21 @@ fn finished(st: &mut ProcState, v: &Value) -> Value {
             .filter(|t| !t.is_empty())
             .or_else(|| (!errors.is_empty()).then(|| errors.join("; ")))
             .unwrap_or_else(|| format!("claude turn ended with {subtype}"));
+        let reason = str_of(v, "terminal_reason").filter(|r| *r != "api_error" && !r.is_empty());
+        let code = reason
+            .or(st.api_code.as_deref())
+            .or((subtype == "error_max_budget_usd").then_some(subtype));
+        let status = v
+            .get("api_error_status")
+            .and_then(Value::as_u64)
+            .or(st.api_status);
+        ev["errorInfo"] = health::error_info(&health::Failure {
+            status,
+            code,
+            message: &msg,
+            blocked: st.blocked,
+            exited: false,
+        });
         ev["ok"] = json!(false);
         ev["error"] = json!(msg);
         ev["stop_reason"] = json!(if st.blocked {
@@ -1319,7 +1352,36 @@ fn finished(st: &mut ProcState, v: &Value) -> Value {
     st.auto = false;
     st.interrupting = false;
     st.blocked = false;
+    st.api_code = None;
+    st.api_status = None;
     st.turns_done += 1;
+    ev
+}
+
+/// `system/api_retry` to a `retry` event: `{attempt, maxAttempts?, delayMs?, status?, errorInfo}`.
+/// Claude retries on its own; the thread is waiting on the API, not stuck.
+fn retry_event(st: &mut ProcState, v: &Value) -> Value {
+    let status = v.get("error_status").and_then(Value::as_u64);
+    if status.is_some() {
+        st.api_status = status;
+    }
+    let msg = str_of(v, "error").unwrap_or("API error, retrying");
+    let mut ev = json!({"kind": "retry",
+    "errorInfo": health::error_info(&health::Failure {
+        status,
+        code: str_of(v, "error"),
+        message: msg,
+        ..health::Failure::default()
+    })});
+    for (from, to) in [
+        ("attempt", "attempt"),
+        ("max_retries", "maxAttempts"),
+        ("retry_delay_ms", "delayMs"),
+    ] {
+        if let Some(n) = v.get(from).and_then(Value::as_u64) {
+            ev[to] = json!(n);
+        }
+    }
     ev
 }
 
