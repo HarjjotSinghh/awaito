@@ -2325,7 +2325,7 @@ impl Engine {
             return;
         };
         // a context number or a compaction is the model at work too
-        let busy = matches!(kind.as_str(), "context" | "compaction");
+        let busy = matches!(kind.as_str(), "context" | "compaction" | "step");
         self.touch(tid, busy || PROGRESS.contains(&kind.as_str()));
         let mut f = Patch::default();
         if rec.retry.is_some() && matches!(kind.as_str(), "text" | "tool" | "session") {
@@ -2396,6 +2396,16 @@ impl Engine {
                     .or_else(|| text_of(ev.get("name")))
                     .unwrap_or_default();
                 f.activity = Some(chars(&s, 160));
+                // a subagent's own tool call (adapter_claude marks sidechain frames with `parent`)
+                if let Some(p) = ev.get("parent").and_then(Value::as_str) {
+                    let up = json!({"id": p, "state": "running", "action": s});
+                    let at = iso(self.now());
+                    if let Some(list) =
+                        subagents(rec.subagents.as_ref(), up.as_object().unwrap(), &at)
+                    {
+                        f.subagents = Some(Some(list));
+                    }
+                }
             }
             "subagent" => {
                 // a Task or Agent call of the main thread started or ended (adapter_claude)
@@ -2606,8 +2616,10 @@ fn last_error(
 pub const SUBAGENTS_MAX: usize = 24;
 
 /// `record.subagents` after one `subagent` event, or None when nothing changes. A start adds
-/// `{id, name, type?, state: running, startedAt}`; an end sets `state` (done, failed or stopped) and
-/// `endedAt` on the matching entry. An end for an unknown id or a repeated start changes nothing.
+/// `{id, name, type?, prompt?, action?, state: running, startedAt}`; an end sets `state` (done,
+/// failed or stopped) and `endedAt` on the matching entry. `prompt`, `action` and `result` on any
+/// event for a known id merge in. An ended state is sticky; an end for an unknown id or a repeated
+/// bare start changes nothing.
 pub fn subagents(cur: Option<&Value>, ev: &Map<String, Value>, at: &str) -> Option<Value> {
     let id = ev
         .get("id")
@@ -2622,13 +2634,23 @@ pub fn subagents(cur: Option<&Value>, ev: &Map<String, Value>, at: &str) -> Opti
         .iter()
         .position(|s| s.get("id").and_then(Value::as_str) == Some(id));
     match (pos, state) {
-        (Some(_), "running") | (None, "done" | "failed" | "stopped") => return None,
+        (None, "done" | "failed" | "stopped") => return None,
         (Some(i), _) => {
-            if list[i].get("state").and_then(Value::as_str) != Some("running") {
+            // details (prompt, current action, result) merge in; an ended state never changes
+            let before = list[i].clone();
+            for (k, n) in [("prompt", 2000), ("action", 160), ("result", 4000)] {
+                if let Some(v) = ev.get(k).and_then(Value::as_str).filter(|v| !v.is_empty()) {
+                    list[i][k] = json!(chars(v, n));
+                }
+            }
+            if state != "running" && before.get("state").and_then(Value::as_str) == Some("running")
+            {
+                list[i]["state"] = json!(state);
+                list[i]["endedAt"] = json!(at);
+            }
+            if list[i] == before {
                 return None;
             }
-            list[i]["state"] = json!(state);
-            list[i]["endedAt"] = json!(at);
         }
         (None, _) => {
             let name = ev
@@ -2644,6 +2666,11 @@ pub fn subagents(cur: Option<&Value>, ev: &Map<String, Value>, at: &str) -> Opti
                 .filter(|t| !t.is_empty())
             {
                 s["type"] = json!(chars(t, 60));
+            }
+            for (k, n) in [("prompt", 2000), ("action", 160)] {
+                if let Some(v) = ev.get(k).and_then(Value::as_str).filter(|v| !v.is_empty()) {
+                    s[k] = json!(chars(v, n));
+                }
             }
             list.push(s);
             while list.len() > SUBAGENTS_MAX {
@@ -2698,6 +2725,46 @@ mod subagent_tests {
         assert!(subagents(Some(&b), &ev(json!({"id": "t9", "state": "done"})), "T2").is_none());
         assert!(subagents(Some(&a), &ev(json!({"id": "t1", "state": "running"})), "T2").is_none());
         assert!(subagents(Some(&a), &ev(json!({"id": "t1", "state": "maybe"})), "T2").is_none());
+    }
+
+    #[test]
+    fn details_merge_and_an_ended_state_is_sticky() {
+        let a = subagents(
+            None,
+            &ev(json!({"id": "t1", "name": "x", "state": "running", "prompt": "Do it."})),
+            "T0",
+        )
+        .unwrap();
+        assert_eq!(a[0]["prompt"], "Do it.");
+        let b = subagents(
+            Some(&a),
+            &ev(json!({"id": "t1", "state": "running", "action": "Read a.ts"})),
+            "T1",
+        )
+        .unwrap();
+        assert_eq!(
+            (b[0]["action"].as_str(), b[0]["state"].as_str()),
+            (Some("Read a.ts"), Some("running"))
+        );
+        let c = subagents(
+            Some(&b),
+            &ev(json!({"id": "t1", "state": "done", "result": "ok"})),
+            "T2",
+        )
+        .unwrap();
+        assert_eq!(
+            (c[0]["state"].as_str(), c[0]["result"].as_str()),
+            (Some("done"), Some("ok"))
+        );
+        // a later running or failed frame never reopens it
+        assert!(subagents(Some(&c), &ev(json!({"id": "t1", "state": "failed"})), "T3").is_none());
+        let d = subagents(
+            Some(&c),
+            &ev(json!({"id": "t1", "state": "running", "action": "late"})),
+            "T3",
+        )
+        .unwrap();
+        assert_eq!(d[0]["state"], "done");
     }
 
     #[test]

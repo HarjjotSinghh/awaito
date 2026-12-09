@@ -301,6 +301,12 @@ struct ProcState {
     /// context in use the engine last heard.
     window: Option<u64>,
     ctx_used: u64,
+    /// Every subagent tool_use id this child started (`subs` forgets ended ones), the subagent of
+    /// each task id (`task_started.tool_use_id`), and sidechain frames that came before their
+    /// subagent started, held until it does (at most `ORPHANS_MAX` parents x `ORPHAN_FRAMES_MAX`).
+    known: HashSet<String>,
+    task_sub: HashMap<String, String>,
+    orphans: HashMap<String, Vec<Value>>,
     /// A compaction started (`status: compacting`) and has not ended.
     compacting: bool,
 }
@@ -361,6 +367,9 @@ impl Default for ProcState {
             api_status: None,
             window: None,
             ctx_used: 0,
+            known: HashSet::new(),
+            task_sub: HashMap::new(),
+            orphans: HashMap::new(),
             compacting: false,
         }
     }
@@ -944,6 +953,21 @@ fn on_line(
             match (str_of(v, "subtype"), task) {
                 (Some("task_started"), Some(t)) => {
                     st.tasks.insert(t.to_string());
+                    // a background Bash (task_type local_bash) is a task, never a subagent
+                    if str_of(v, "task_type") != Some("local_bash")
+                        && let Some(id) = str_of(v, "tool_use_id")
+                    {
+                        st.task_sub.insert(t.to_string(), id.to_string());
+                    }
+                }
+                (Some("task_progress"), Some(t)) => {
+                    let action = str_of(v, "description").or_else(|| str_of(v, "last_tool_name"));
+                    if let (Some(id), Some(a)) = (st.task_sub.get(t).cloned(), action)
+                        && st.subs.contains_key(&id)
+                    {
+                        out.push(json!({"kind": "subagent", "id": id, "state": "running",
+                                        "action": cut(a, 160)}));
+                    }
                 }
                 (Some("task_notification"), Some(t)) => {
                     st.tasks.remove(t);
@@ -954,12 +978,18 @@ fn on_line(
                 && let Some(id) = str_of(v, "tool_use_id")
                 && st.subs.remove(id).is_some()
             {
+                // status names as Paseo maps them (packages/server, Apache-2.0): completed is
+                // done, failed is failed, killed and stopped are stopped
                 let state = match str_of(v, "status") {
                     Some("completed") | None => "done",
                     Some("failed") => "failed",
                     Some(_) => "stopped",
                 };
-                out.push(subagent_end(id, state));
+                let mut ev = subagent_end(id, state);
+                if let Some(sum) = str_of(v, "summary").filter(|x| !x.is_empty()) {
+                    ev["result"] = json!(cut(sum, 4000));
+                }
+                out.push(ev);
             }
             if str_of(v, "subtype") == Some("api_retry") {
                 out.push(retry_event(&mut st, v));
@@ -1019,6 +1049,7 @@ fn on_line(
         }
         "assistant" => {
             let main = v.get("parent_tool_use_id").is_none_or(Value::is_null);
+            let parent = str_of(v, "parent_tool_use_id").map(String::from);
             if main && let Some(code) = str_of(v, "error").filter(|e| !e.is_empty()) {
                 st.api_code = Some(code.to_string()); // rate_limit, authentication_failed, ...
             }
@@ -1041,6 +1072,16 @@ fn on_line(
                             texts.push(t.to_string());
                         }
                     }
+                    Some("text") => {
+                        // a subagent's own words: a step of its transcript, not the thread's
+                        if let (Some(p), Some(t)) = (
+                            &parent,
+                            str_of(block, "text").filter(|t| !t.trim().is_empty()),
+                        ) {
+                            let ev = json!({"kind": "step", "parent": p, "text": cut(t, 4000)});
+                            sidechain(&mut st, &mut out, p, ev);
+                        }
+                    }
                     Some("tool_use") => {
                         let name = str_of(block, "name").unwrap_or("tool");
                         let input = block.get("input").unwrap_or(&Value::Null);
@@ -1050,7 +1091,19 @@ fn on_line(
                         if let Some(id) = id {
                             ev["id"] = json!(id);
                         }
-                        out.push(ev);
+                        if main {
+                            ev["sig"] = json!(health::signature(name, input));
+                        }
+                        match &parent {
+                            Some(p) => {
+                                ev["parent"] = json!(p);
+                                sidechain(&mut st, &mut out, p, ev);
+                                if let (true, Some(id)) = (SUBAGENT_TOOLS.contains(&name), id) {
+                                    st.known.insert(id.to_string()); // a subagent's own subagent
+                                }
+                            }
+                            None => out.push(ev),
+                        }
                         if let (true, true, Some(id)) = (main, SUBAGENT_TOOLS.contains(&name), id)
                             && !st.subs.contains_key(id)
                         {
@@ -1058,7 +1111,10 @@ fn on_line(
                                 .get("run_in_background")
                                 .is_some_and(|b| b == &json!(true));
                             st.subs.insert(id.to_string(), bg);
+                            st.known.insert(id.to_string());
                             out.push(subagent_start(id, input));
+                            // frames that came before the start
+                            out.extend(st.orphans.remove(id).unwrap_or_default());
                         }
                     }
                     _ => {}
@@ -1077,6 +1133,10 @@ fn on_line(
                     out.push(context_event(&st));
                 }
             }
+            // frames whose subagent never started go out with the turn, marked with their parent
+            let mut held: Vec<(String, Vec<Value>)> = st.orphans.drain().collect();
+            held.sort_by(|a, b| a.0.cmp(&b.0));
+            out.extend(held.into_iter().flat_map(|(_, f)| f));
             if st.compacting {
                 // an interrupt during a compaction: claude calls it failed, the user stopped it
                 st.compacting = false;
@@ -1112,7 +1172,12 @@ fn on_line(
                     continue;
                 }
                 st.subs.remove(id);
-                out.push(subagent_end(id, if bad { "failed" } else { "done" }));
+                let mut ev = subagent_end(id, if bad { "failed" } else { "done" });
+                let text = result_text(block);
+                if !text.trim().is_empty() {
+                    ev["result"] = json!(cut(&text, 4000));
+                }
+                out.push(ev);
             }
         }
         _ => {} // stream events
@@ -1150,6 +1215,9 @@ fn subagent_start(id: &str, input: &Value) -> Value {
     if let Some(k) = kind {
         ev["type"] = json!(cut(&k, 60));
     }
+    if let Some(p) = str_of(input, "prompt").filter(|p| !p.trim().is_empty()) {
+        ev["prompt"] = json!(cut(p, 2000));
+    }
     ev
 }
 
@@ -1160,7 +1228,14 @@ fn subagent_end(id: &str, state: &str) -> Value {
 /// A tool_result that only says a background agent was launched (claude puts the real end in a
 /// later `system/task_notification`).
 fn launched(block: &Value) -> bool {
-    let text = match block.get("content") {
+    result_text(block)
+        .trim_start()
+        .starts_with("Async agent launched")
+}
+
+/// The text of a tool_result block (a string, or text parts).
+fn result_text(block: &Value) -> String {
+    match block.get("content") {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Array(a)) => a
             .iter()
@@ -1168,8 +1243,28 @@ fn launched(block: &Value) -> bool {
             .collect::<Vec<_>>()
             .join(" "),
         _ => String::new(),
-    };
-    text.trim_start().starts_with("Async agent launched")
+    }
+}
+
+/// Sidechain parents held before their subagent starts, and frames held per parent.
+pub const ORPHANS_MAX: usize = 64;
+pub const ORPHAN_FRAMES_MAX: usize = 256;
+
+/// A frame of subagent `parent`: out now when the subagent is known, else held until it starts
+/// (the caps from t3code's ClaudeAdapterV2 sidechain buffer, MIT: 64 subagents x 256 frames;
+/// past them a frame is dropped).
+fn sidechain(st: &mut ProcState, out: &mut Vec<Value>, parent: &str, ev: Value) {
+    if st.known.contains(parent) {
+        out.push(ev);
+        return;
+    }
+    if !st.orphans.contains_key(parent) && st.orphans.len() >= ORPHANS_MAX {
+        return;
+    }
+    let held = st.orphans.entry(parent.to_string()).or_default();
+    if held.len() < ORPHAN_FRAMES_MAX {
+        held.push(ev);
+    }
 }
 
 /// How long background work must stay gone before the engine hears `background_pending: false`.

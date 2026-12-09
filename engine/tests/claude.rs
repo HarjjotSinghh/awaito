@@ -2070,3 +2070,102 @@ fn test_context_and_compaction_from_the_stream() {
         .collect();
     assert_eq!(used, [150_005, 21_000, 21_000]);
 }
+
+#[test]
+fn test_subagent_steps_prompt_and_result() {
+    use serde_json::json;
+    let c = C::new(None, None);
+    let main = |content: Value| {
+        json!({"type": "assistant", "parent_tool_use_id": null,
+        "message": {"role": "assistant", "model": "claude-fake", "content": content}})
+    };
+    let side = |parent: &str, content: Value| {
+        json!({"type": "assistant",
+        "parent_tool_use_id": parent,
+        "message": {"role": "assistant", "model": "claude-fake", "content": content}})
+    };
+    let prompt = wired(&[
+        main(
+            json!([{"type": "tool_use", "id": "toolu_a", "name": "Agent", "input": {
+            "description": "Audit the auth tests", "subagent_type": "Explore",
+            "prompt": "Find why the auth tests fail."}}]),
+        ),
+        json!({"type": "system", "subtype": "task_started", "task_id": "t1", "tool_use_id": "toolu_a",
+               "task_type": "local_agent", "description": "Audit the auth tests"}),
+        // a background Bash is a task, never a subagent
+        json!({"type": "system", "subtype": "task_started", "task_id": "t2",
+               "tool_use_id": "toolu_bash", "task_type": "local_bash", "description": "pnpm dev"}),
+        side(
+            "toolu_a",
+            json!([{"type": "tool_use", "id": "toolu_r", "name": "Read",
+                                "input": {"file_path": "/w/auth.ts"}}]),
+        ),
+        json!({"type": "system", "subtype": "task_progress", "task_id": "t1",
+               "description": "Reading auth.ts"}),
+        side(
+            "toolu_a",
+            json!([{"type": "text", "text": "Three tests fail on the token check."}]),
+        ),
+        // a frame before its subagent started is held, then follows the start
+        side("toolu_b", json!([{"type": "text", "text": "early frame"}])),
+        main(json!([{"type": "tool_use", "id": "toolu_b", "name": "Task",
+                     "input": {"description": "Scan routes", "prompt": "List the routes."}}])),
+        json!({"type": "user", "parent_tool_use_id": null, "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_a",
+             "content": [{"type": "text", "text": "Found 3 failing tests in auth.ts"}]},
+            {"type": "tool_result", "tool_use_id": "toolu_b", "content": "No routes."}]}}),
+        // a late failure for an ended subagent changes nothing
+        json!({"type": "system", "subtype": "task_notification", "task_id": "t1",
+               "tool_use_id": "toolu_a", "status": "failed"}),
+    ]);
+    let r = c.wait(&c.start(&prompt).id);
+    let subs = r.subagents.unwrap();
+    let subs = subs.as_array().unwrap();
+    assert_eq!(
+        subs.len(),
+        2,
+        "the local_bash task is not a subagent: {subs:?}"
+    );
+    let a = &subs[0];
+    assert_eq!(
+        (
+            a["state"].as_str(),
+            a["type"].as_str(),
+            a["prompt"].as_str()
+        ),
+        (
+            Some("done"),
+            Some("Explore"),
+            Some("Find why the auth tests fail.")
+        )
+    );
+    assert_eq!(a["result"], "Found 3 failing tests in auth.ts");
+    assert_eq!(a["action"], "Reading auth.ts");
+    assert_eq!(subs[1]["result"], "No routes.");
+    let evs = c.events(&r.id);
+    let tool = evs
+        .iter()
+        .find(|e| e["kind"] == "tool" && e["name"] == "Read")
+        .unwrap();
+    assert_eq!(tool["parent"], "toolu_a");
+    let steps: Vec<(&str, &str)> = evs
+        .iter()
+        .filter(|e| e["kind"] == "step")
+        .map(|e| (e["parent"].as_str().unwrap(), e["text"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            ("toolu_a", "Three tests fail on the token check."),
+            ("toolu_b", "early frame")
+        ]
+    );
+    let start_b = evs
+        .iter()
+        .position(|e| e["kind"] == "subagent" && e["id"] == "toolu_b")
+        .unwrap();
+    let early = evs.iter().position(|e| e["text"] == "early frame").unwrap();
+    assert!(early > start_b, "a held frame follows its subagent's start");
+    // the main thread's last words are not the subagent's
+    assert_ne!(r.last_agent, "Three tests fail on the token check.");
+}
