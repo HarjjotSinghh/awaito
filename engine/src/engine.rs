@@ -298,6 +298,10 @@ pub struct View {
     pub quiet_for: f64,
     /// Busy threads only, never while waiting.
     pub stalled: Option<Stall>,
+    /// What a quiet or stalled thread waits on: `tool` (its last tool call has no result yet; the
+    /// tool thresholds apply) or `model`. Absent when not quiet.
+    #[serde(rename = "stalledOn", skip_serializing_if = "Option::is_none")]
+    pub stalled_on: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -310,6 +314,8 @@ struct Registry {
 struct Seen {
     event: Option<f64>,
     progress: Option<f64>,
+    /// The main thread's last tool call has no result yet: a quiet thread waits on its tool.
+    open_tool: bool,
 }
 
 #[derive(Default)]
@@ -323,6 +329,8 @@ struct Turns {
     stopping: HashSet<String>,
     /// Thread id to last event and last progress time, in memory only.
     seen: HashMap<String, Seen>,
+    /// Loop detection over each thread's main tool calls in the current turn, in memory only.
+    loops: HashMap<String, health::Loops>,
 }
 
 struct Inner {
@@ -793,6 +801,59 @@ impl Engine {
         {
             f.set();
         }
+    }
+
+    /// Loop and tool-wait bookkeeping for one event of `tid`: main-thread tool calls open the
+    /// tool clock and feed the loop detector, results close it; a turn's end resets both. Returns
+    /// a loop the event completes.
+    fn watch(&self, tid: &str, kind: &str, ev: &Map<String, Value>) -> Option<Value> {
+        let main = ev.get("parent").is_none_or(Value::is_null);
+        // Only adapters that report tool results (an `id` to close) open the tool clock, so a
+        // tool event with no result to wait for keeps the model thresholds.
+        let closable = ev.get("id").is_some_and(Value::is_string);
+        let mut turns = lock(&self.0.mu);
+        let s = turns.seen.entry(tid.into()).or_default();
+        match kind {
+            "tool" if main && closable => s.open_tool = true,
+            "tool_result" | "text" | "finished" | "error" => s.open_tool = false,
+            _ => {}
+        }
+        let id = ev.get("id").and_then(Value::as_str);
+        match kind {
+            "tool" if main => {
+                let sig = ev.get("sig").and_then(Value::as_str)?;
+                let name = ev.get("name").and_then(Value::as_str).unwrap_or("tool");
+                turns
+                    .loops
+                    .entry(tid.into())
+                    .or_default()
+                    .call(id?, name, sig);
+                None
+            }
+            "tool_result" => {
+                let digest = ev.get("digest").and_then(Value::as_str)?;
+                turns.loops.get_mut(tid)?.result(id?, digest)
+            }
+            "finished" | "error" => {
+                turns.loops.remove(tid);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// A suspected loop: logged as a `loop_suspected` event and returned with its time for
+    /// `record.looping`. Never stops the agent; the user decides.
+    fn suspect(&self, tid: &str, mut hit: Value) -> Value {
+        hit["at"] = json!(iso(self.now()));
+        let mut ev = hit.clone();
+        ev["kind"] = json!("loop_suspected");
+        if let Value::Object(m) = &mut ev {
+            m.remove("at");
+        }
+        ev["loop"] = hit["kind"].clone();
+        let _ = self.0.store.append(tid, ev);
+        hit
     }
 
     fn touch(&self, tid: &str, progress: bool) {
@@ -1833,17 +1894,25 @@ impl Engine {
         let last_event = seen.event.unwrap_or(upd);
         let last_progress = seen.progress.unwrap_or(last_event);
         let quiet = (now - last_progress).max(0.0);
+        // a long build or test is not a stuck model: a tool gets three times as long
+        let (quiet_after, stalled_after) = if seen.open_tool {
+            (health::TOOL_QUIET_AFTER, health::TOOL_STALLED_AFTER)
+        } else {
+            (QUIET_AFTER, STALLED_AFTER)
+        };
         let stalled = match rec.status {
-            Status::Starting | Status::Running if quiet >= STALLED_AFTER => Some(Stall::Stalled),
-            Status::Starting | Status::Running if quiet >= QUIET_AFTER => Some(Stall::Quiet),
+            Status::Starting | Status::Running if quiet >= stalled_after => Some(Stall::Stalled),
+            Status::Starting | Status::Running if quiet >= quiet_after => Some(Stall::Quiet),
             _ => None,
         };
+        let stalled_on = stalled.map(|_| if seen.open_tool { "tool" } else { "model" });
         View {
             record: rec,
             last_event_at: iso(last_event),
             last_progress_at: iso(last_progress),
             quiet_for: round_to(quiet, 1),
             stalled,
+            stalled_on,
         }
     }
 
@@ -2325,9 +2394,17 @@ impl Engine {
             return;
         };
         // a context number or a compaction is the model at work too
-        let busy = matches!(kind.as_str(), "context" | "compaction" | "step");
+        let busy = matches!(
+            kind.as_str(),
+            "context" | "compaction" | "step" | "tool_result"
+        );
         self.touch(tid, busy || PROGRESS.contains(&kind.as_str()));
         let mut f = Patch::default();
+        if let Some(hit) = self.watch(tid, &kind, &ev)
+            && rec.looping.is_none()
+        {
+            f.looping = Some(Some(self.suspect(tid, hit)));
+        }
         if rec.retry.is_some() && matches!(kind.as_str(), "text" | "tool" | "session") {
             f.retry = Some(None); // the API answered again
         }
@@ -2353,6 +2430,18 @@ impl Engine {
             "compaction" => {
                 let at = iso(self.now());
                 if let Some(list) = health::compactions(rec.compactions.as_ref(), &ev, &at) {
+                    let window = rec
+                        .context
+                        .as_ref()
+                        .and_then(|c| c.get("window"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(health::WINDOW_ASSUMED);
+                    let start = rec.turn_started_at.as_deref().and_then(parse_iso);
+                    if rec.looping.is_none()
+                        && let Some(hit) = health::compact_loop(&list, window, start, parse_iso)
+                    {
+                        f.looping = Some(Some(self.suspect(tid, hit)));
+                    }
                     f.compactions = Some(Some(list));
                 }
                 // the context drops to the size after at once, before the next model call
@@ -2532,6 +2621,16 @@ impl Engine {
                     f.last_agent = Some(t);
                 }
                 f.last_error = last_error(&ev, fin, &f.error, &rec, &iso(self.now()));
+                // claude's own breaker: the context refilled right after compacting, again and again
+                let breaker = ev
+                    .get("errorInfo")
+                    .and_then(|i| i.get("code"))
+                    .and_then(Value::as_str)
+                    == Some("rapid_refill_breaker");
+                if breaker && rec.looping.is_none() {
+                    let hit = json!({"kind": "compact", "rule": "breaker", "count": 0});
+                    f.looping = Some(Some(self.suspect(tid, hit)));
+                }
                 if rec.retry.is_some() {
                     f.retry = Some(None);
                 }

@@ -1165,8 +1165,12 @@ fn on_line(
                 let Some(id) = str_of(block, "tool_use_id") else {
                     continue;
                 };
-                let Some(&bg) = st.subs.get(id) else { continue };
+                // what the tool gave back, for the loop detector and the tool-wait clock
                 let bad = block.get("is_error").is_some_and(|e| e == &json!(true));
+                let digest = health::fnv(&format!("{bad}|{}", result_text(block)));
+                out.push(json!({"kind": "tool_result", "id": id, "error": bad,
+                                "digest": format!("{digest:016x}")}));
+                let Some(&bg) = st.subs.get(id) else { continue };
                 if bg && !bad || (!bad && launched(block)) {
                     st.subs.insert(id.to_string(), true); // runs on; task_notification ends it
                     continue;

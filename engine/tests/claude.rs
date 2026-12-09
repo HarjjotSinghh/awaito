@@ -2169,3 +2169,44 @@ fn test_subagent_steps_prompt_and_result() {
     // the main thread's last words are not the subagent's
     assert_ne!(r.last_agent, "Three tests fail on the token check.");
 }
+
+#[test]
+fn test_repeated_call_with_the_same_result_is_a_loop_and_breaker_is_a_compaction_loop() {
+    use serde_json::json;
+    let c = C::new(None, None);
+    let mut lines = vec![];
+    for i in 0..3 {
+        let id = format!("toolu_{i}");
+        lines.push(
+            json!({"type": "assistant", "parent_tool_use_id": null, "message": {
+            "role": "assistant", "model": "claude-fake", "content": [{"type": "tool_use", "id": id,
+            "name": "Bash", "input": {"command": "cat missing.txt"}}]}}),
+        );
+        lines.push(
+            json!({"type": "user", "parent_tool_use_id": null, "message": {"role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": id, "is_error": true,
+                         "content": "cat: missing.txt: No such file"}]}}),
+        );
+    }
+    let r = c.wait(&c.start(&wired(&lines)).id);
+    let l = r.looping.unwrap();
+    assert_eq!(
+        (l["rule"].as_str(), l["tool"].as_str()),
+        (Some("repeat"), Some("Bash"))
+    );
+    assert_eq!(
+        r.status,
+        Status::Idle,
+        "a failing tool is not an agent failure"
+    );
+    // claude's own compaction breaker
+    let c = C::new(None, None);
+    let prompt = wired(&[
+        json!({"type": "result", "subtype": "error_during_execution",
+        "is_error": true, "terminal_reason": "rapid_refill_breaker",
+        "errors": ["Context refilled right after compacting"], "total_cost_usd": 0.0}),
+    ]);
+    let r = c.wait(&c.start(&prompt).id);
+    assert_eq!(r.last_error.unwrap()["kind"], "context_overflow");
+    assert_eq!(r.looping.unwrap()["rule"], "breaker");
+}

@@ -990,7 +990,18 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                     }
                 }
                 "item/started" => {
-                    if let Some(ev) = params.get("item").and_then(tool_event) {
+                    if let Some(item) = params.get("item")
+                        && let Some(mut ev) = tool_event(item)
+                    {
+                        if let Some(id) = str_of(item, "id") {
+                            ev["id"] = json!(id);
+                        }
+                        let input = ["command", "changes", "arguments", "query"]
+                            .iter()
+                            .find_map(|k| item.get(*k))
+                            .unwrap_or(&Value::Null);
+                        let name = str_of(&ev, "name").unwrap_or("tool").to_string();
+                        ev["sig"] = json!(health::signature(&name, input));
                         out.push(ev);
                     }
                 }
@@ -999,6 +1010,24 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                 }
                 "item/completed" => {
                     let item = params.get("item").cloned().unwrap_or(json!({}));
+                    if tool_event(&item).is_some()
+                        && let Some(id) = str_of(&item, "id")
+                    {
+                        // what the tool gave back, for the loop detector: output and exit code
+                        let failed = str_of(&item, "status") == Some("failed")
+                            || item
+                                .get("exitCode")
+                                .and_then(Value::as_i64)
+                                .is_some_and(|c| c != 0);
+                        let body = format!(
+                            "{}|{}|{}",
+                            str_of(&item, "aggregatedOutput").unwrap_or(""),
+                            item.get("exitCode").unwrap_or(&Value::Null),
+                            str_of(&item, "status").unwrap_or("")
+                        );
+                        out.push(json!({"kind": "tool_result", "id": id, "error": failed,
+                                        "digest": format!("{:016x}", health::fnv(&body))}));
+                    }
                     if str_of(&item, "type") == Some("contextCompaction") {
                         out.extend(codex_compacted(&mut st));
                     }
@@ -1577,6 +1606,7 @@ mod tests {
                 "tool",
                 "request",
                 "request_closed",
+                "tool_result",
                 "context",
                 "text",
                 "context",
@@ -1589,7 +1619,8 @@ mod tests {
         assert_eq!(r["summary"], "Run: touch spike.txt");
         assert_eq!(r["payload"]["cwd"], "/tmp/awaito-codex-proj");
         assert_eq!(evs[1]["name"], "Bash");
-        assert_eq!(evs[5]["text"], "DONE");
+        assert_eq!(evs[4]["id"], evs[1]["id"]);
+        assert_eq!(evs[6]["text"], "DONE");
     }
 
     #[test]
