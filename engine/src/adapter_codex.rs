@@ -60,8 +60,9 @@ pub struct CodexConfig {
     /// `env` or the process, then falls back to `~/.codex`.
     pub codex_home: Option<PathBuf>,
     /// `turn/start` `summary`: the reasoning summary codex writes into `reasoning` items, which
-    /// become `thinking` events. Codex sends them empty unless a summary is asked for (0.173).
-    /// None leaves codex's own setting.
+    /// become `thinking` events. Codex sends them empty unless a summary is asked for (0.173), and
+    /// with "auto" gpt-6.2-sol still sends `summary: []` for short reasoning, so the default is
+    /// "detailed". None leaves codex's own setting.
     pub reasoning_summary: Option<String>,
 }
 
@@ -73,7 +74,7 @@ impl Default for CodexConfig {
             extra_args: vec![],
             stop_grace: 5.0,
             codex_home: None,
-            reasoning_summary: Some("auto".into()),
+            reasoning_summary: Some("detailed".into()),
         }
     }
 }
@@ -667,18 +668,93 @@ type SessionRead = Option<SessionInfo>;
 type SeenKey = (Option<std::time::SystemTime>, u64);
 const SEEN_MAX: usize = 512;
 
+/// Stored rate limits older than this are read again (`account/rateLimits/read`).
+const LIMITS_FRESH: f64 = 60.0;
+/// After a failed read, wait this long before the next one.
+const LIMITS_RETRY: f64 = 60.0;
+
+/// When the stored rate limits were last updated, and the background read.
+#[derive(Debug, Default, Clone)]
+struct LimitsState {
+    /// Unix seconds of the last update (notification or read).
+    at: Option<f64>,
+    /// A background read is running.
+    reading: bool,
+    /// Unix seconds of the last failed read.
+    failed_at: Option<f64>,
+}
+
+impl LimitsState {
+    /// Whether a background read should start at `now`: none is running, the stored limits are
+    /// missing or stale, and the last failure is old enough.
+    fn wants_read(&self, now: f64) -> bool {
+        !self.reading
+            && self.at.is_none_or(|t| now - t >= LIMITS_FRESH)
+            && self.failed_at.is_none_or(|t| now - t >= LIMITS_RETRY)
+    }
+}
+
+/// Start `read` on a background thread when the stored limits want it (see
+/// `LimitsState::wants_read`). Never blocks; true when a read was started.
+fn refresh_limits(
+    sh: &Arc<Shared>,
+    now: f64,
+    read: impl FnOnce() -> Option<Value> + Send + 'static,
+) -> bool {
+    {
+        let mut st = lock(&sh.limits_st);
+        if !st.wants_read(now) {
+            return false;
+        }
+        st.reading = true;
+    }
+    let sh = Arc::clone(sh);
+    std::thread::spawn(move || {
+        let got = read();
+        sh.finish_read(got, now, crate::time::now());
+    });
+    true
+}
+
 struct Shared {
     cfg: CodexConfig,
     procs: Mutex<HashMap<String, Arc<Proc>>>,
     avail: Mutex<Option<(Instant, Availability)>>,
     /// The last `rateLimits` Codex reported.
     limits: Mutex<Value>,
+    /// When `limits` was last updated, and the on-demand `account/rateLimits/read` state.
+    limits_st: Mutex<LimitsState>,
     seen: Mutex<HashMap<PathBuf, (SeenKey, SessionRead)>>,
     /// The model list `model/list` reported.
     models: Arc<ModelCache>,
 }
 
 impl Shared {
+    /// Store rate limits read or reported at `at` (Unix seconds), unless newer ones are stored.
+    fn set_limits(&self, rl: Value, at: f64) -> bool {
+        let mut st = lock(&self.limits_st);
+        if st.at.is_some_and(|t| t > at) {
+            return false;
+        }
+        st.at = Some(at);
+        *lock(&self.limits) = rl;
+        true
+    }
+
+    /// End a background read that was sent at `sent`: store what it got (unless a notification
+    /// newer than `sent` already did), or mark the failure so the next try waits.
+    fn finish_read(&self, got: Option<Value>, sent: f64, now: f64) {
+        let newer = lock(&self.limits_st).at.is_some_and(|t| t > sent);
+        match got {
+            Some(rl) if !newer => {
+                self.set_limits(rl, now);
+            }
+            Some(_) => {}
+            None => lock(&self.limits_st).failed_at = Some(now),
+        }
+        lock(&self.limits_st).reading = false;
+    }
+
     fn codex_home(&self) -> PathBuf {
         if let Some(d) = &self.cfg.codex_home {
             return d.clone();
@@ -739,6 +815,7 @@ impl CodexAdapter {
                 procs: Mutex::new(HashMap::new()),
                 avail: Mutex::new(None),
                 limits: Mutex::new(json!({})),
+                limits_st: Mutex::default(),
                 seen: Mutex::new(HashMap::new()),
                 models: Arc::default(),
             }),
@@ -1365,7 +1442,7 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                 }
                 "account/rateLimits/updated" => {
                     if let Some(rl) = params.get("rateLimits").filter(|r| r.is_object()) {
-                        *lock(&sh.limits) = rl.clone();
+                        sh.set_limits(rl.clone(), crate::time::now());
                     }
                 }
                 "error" => {
@@ -1580,14 +1657,22 @@ impl Adapter for CodexAdapter {
         self.inner.models.get(move || codex_models(&cfg))
     }
 
-    /// The last rate-limit windows Codex reported.
+    /// The last rate-limit windows Codex reported or `account/rateLimits/read` returned. Never
+    /// waits: when they are missing or older than a minute, a background read refreshes them
+    /// for the next call.
     fn usage(&self) -> Value {
+        let cfg = self.inner.cfg.clone();
+        refresh_limits(&self.inner, crate::time::now(), move || {
+            codex_rate_limits(&cfg)
+        });
         let limits = lock(&self.inner.limits).clone();
+        let at = lock(&self.inner.limits_st).at.map(iso);
         let ws: Vec<Value> = windows(&limits)
             .into_iter()
             .map(|(scope, used, reset)| {
                 json!({"scope": scope, "used": used / 100.0, "resetAt": reset.map(iso),
-                       "status": if used >= 100.0 { "rejected" } else { "allowed" }})
+                       "status": if used >= 100.0 { "rejected" } else { "allowed" },
+                       "at": at})
             })
             .collect();
         if ws.is_empty() {
@@ -1864,6 +1949,44 @@ fn codex_models(cfg: &CodexConfig) -> Vec<Value> {
     )
 }
 
+/// Ask a short-lived `codex app-server` for `account/rateLimits/read` (no model call, no
+/// thread). None when it fails or times out.
+fn codex_rate_limits(cfg: &CodexConfig) -> Option<Value> {
+    let mut cmd = Command::new(&cfg.bin);
+    cmd.arg("app-server")
+        .args(&cfg.extra_args)
+        .envs(cfg.env.iter().map(|(k, v)| (k, v)))
+        .current_dir(std::env::temp_dir());
+    let lines = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+               "params": {"clientInfo": {"name": "awaito", "title": "Awaito",
+                                         "version": env!("CARGO_PKG_VERSION")}}}),
+        json!({"jsonrpc": "2.0", "method": "initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read",
+               "params": {"excludeResetCreditDetails": true}}),
+    ];
+    let got = probe_json(cmd, &lines, Duration::from_secs(20), |v| {
+        // an error answer ends the wait too (as null)
+        (v["id"] == 2).then(|| v.get("result").cloned().unwrap_or(Value::Null))
+    })?;
+    limits_from_read(&got)
+}
+
+/// The `rateLimits` of an `account/rateLimits/read` result (same shape as the
+/// `account/rateLimits/updated` notification), else its `codex` bucket.
+fn limits_from_read(result: &Value) -> Option<Value> {
+    result
+        .get("rateLimits")
+        .filter(|r| r.is_object())
+        .or_else(|| {
+            result
+                .get("rateLimitsByLimitId")
+                .and_then(|m| m.get("codex"))
+                .filter(|r| r.is_object())
+        })
+        .cloned()
+}
+
 /// `model/list` data in the engine's shape (see `Adapter::models`).
 fn codex_model_list(raw: &[Value]) -> Vec<Value> {
     raw.iter()
@@ -1926,13 +2049,14 @@ mod tests {
             }),
             stderr: M::new(VecDeque::new()),
             exited: Flag::default(),
-            summary: Some("auto".into()),
+            summary: CodexConfig::default().reasoning_summary,
         };
         let sh = Shared {
             cfg: CodexConfig::default(),
             procs: M::new(HashMap::new()),
             avail: M::new(None),
             limits: M::new(json!({})),
+            limits_st: M::default(),
             seen: M::new(HashMap::new()),
             models: Arc::default(),
         };
@@ -2023,11 +2147,128 @@ mod tests {
         p.start_turn(&mut st, "hi", None, None, None).unwrap();
         let line: Value = serde_json::from_str(st.outbox.last().unwrap()).unwrap();
         assert_eq!(line["method"], "turn/start");
-        assert_eq!(line["params"]["summary"], "auto");
+        assert_eq!(line["params"]["summary"], "detailed");
         assert_eq!(
             CodexConfig::default().reasoning_summary.as_deref(),
-            Some("auto")
+            Some("detailed")
         );
+    }
+
+    /// An `account/rateLimits/read` result as codex 0.173.0 answers it.
+    fn read_result() -> Value {
+        let rl = json!({"limitId": "codex", "planType": "pro",
+            "primary": {"usedPercent": 12, "windowDurationMins": 300, "resetsAt": 1796107831},
+            "secondary": {"usedPercent": 40, "windowDurationMins": 10080, "resetsAt": 1796500000}});
+        json!({"rateLimits": rl, "rateLimitsByLimitId": {"codex": rl}, "accountId": null})
+    }
+
+    #[test]
+    fn rate_limits_read_is_parsed_like_the_notification() {
+        let rl = limits_from_read(&read_result()).unwrap();
+        let ws = windows(&rl);
+        assert_eq!(ws.len(), 2);
+        assert_eq!(ws[0], ("five_hour".into(), 12.0, Some(1796107831.0)));
+        assert_eq!(ws[1].0, "seven_day");
+        let only_bucket = json!({"rateLimitsByLimitId": {"codex": rl.clone()}});
+        assert_eq!(limits_from_read(&only_bucket), Some(rl));
+        assert_eq!(limits_from_read(&Value::Null), None);
+        assert_eq!(limits_from_read(&json!({"rateLimits": null})), None);
+    }
+
+    #[test]
+    fn limits_are_read_when_missing_or_stale_and_not_after_a_recent_failure() {
+        let mut st = LimitsState::default();
+        assert!(st.wants_read(1000.0), "nothing stored yet");
+        st.reading = true;
+        assert!(!st.wants_read(1000.0), "one read at a time");
+        st.reading = false;
+        st.at = Some(1000.0);
+        assert!(!st.wants_read(1059.0));
+        assert!(st.wants_read(1060.0), "older than a minute");
+        st.failed_at = Some(1050.0);
+        assert!(!st.wants_read(1100.0), "failed 50 s ago");
+        assert!(st.wants_read(1110.0));
+    }
+
+    #[test]
+    fn a_notification_newer_than_the_read_wins() {
+        let (_, sh) = bare();
+        let rl = limits_from_read(&read_result()).unwrap();
+        // a notification lands while a read sent at 100 is out
+        lock(&sh.limits_st).reading = true;
+        sh.set_limits(json!({"primary": {"usedPercent": 99}}), 105.0);
+        sh.finish_read(Some(rl.clone()), 100.0, 110.0);
+        assert_eq!(lock(&sh.limits)["primary"]["usedPercent"], 99);
+        assert!(!lock(&sh.limits_st).reading);
+        // a read sent after the notification replaces it, stamped when it came back
+        sh.finish_read(Some(rl.clone()), 106.0, 108.0);
+        assert_eq!(*lock(&sh.limits), rl);
+        assert_eq!(lock(&sh.limits_st).at, Some(108.0));
+        // a failure keeps the limits and holds off the next read
+        sh.finish_read(None, 200.0, 201.0);
+        assert_eq!(*lock(&sh.limits), rl);
+        assert_eq!(lock(&sh.limits_st).failed_at, Some(201.0));
+    }
+
+    #[test]
+    fn refresh_runs_in_the_background_one_at_a_time() {
+        let (_, sh) = bare();
+        let sh = Arc::new(sh);
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let t0 = crate::time::now();
+        assert!(refresh_limits(&sh, t0, move || {
+            go_rx.recv().unwrap();
+            limits_from_read(&read_result())
+        }));
+        // the caller was not blocked, and a second call does not start another read
+        assert!(lock(&sh.limits_st).reading);
+        assert!(!refresh_limits(&sh, t0, || panic!("second read")));
+        go_tx.send(()).unwrap();
+        let wait = Instant::now();
+        while lock(&sh.limits_st).reading && wait.elapsed() < Duration::from_secs(5) {
+            std::thread::yield_now();
+        }
+        let a = CodexAdapter {
+            name: "codex".into(),
+            inner: sh,
+        };
+        let u = a.usage(); // fresh now: no read (the default bin is never spawned)
+        assert_eq!(u["windows"][0]["scope"], "five_hour");
+        assert_eq!(u["windows"][0]["used"], 0.12);
+        assert_eq!(u["windows"][1]["scope"], "seven_day");
+        assert!(u["windows"][0]["at"].is_string());
+        assert!(!lock(&a.inner.limits_st).reading);
+        // a failed read waits a minute
+        let sh = &a.inner;
+        assert!(refresh_limits(sh, t0 + 120.0, move || {
+            done_tx.send(()).unwrap();
+            None
+        }));
+        done_rx.recv().unwrap();
+        let wait = Instant::now();
+        while lock(&sh.limits_st).reading && wait.elapsed() < Duration::from_secs(5) {
+            std::thread::yield_now();
+        }
+        assert!(!refresh_limits(sh, crate::time::now() + 30.0, || panic!(
+            "too soon"
+        )));
+    }
+
+    /// Live: reads the real Codex rate limits without a turn. Run with
+    /// `cargo test --lib live_usage_without_a_turn -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn live_usage_without_a_turn() {
+        let a = CodexAdapter::new(CodexConfig::default());
+        println!("first:  {}", a.usage());
+        let end = Instant::now() + Duration::from_secs(20);
+        while lock(&a.inner.limits_st).reading && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let u = a.usage();
+        println!("second: {u:#}");
+        assert!(u["windows"].is_array());
     }
 
     #[test]
