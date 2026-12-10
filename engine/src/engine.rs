@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -54,6 +54,10 @@ pub const PROGRESS: [&str; 6] = [
 /// Options reserved for a later milestone, in Python's order.
 pub const RESERVED_OPTIONS: [(&str, &str); 3] =
     [("delegation", "M2"), ("worktree", "M2"), ("handoff", "M2")];
+
+/// At most one change notification per thread for each such window while the agent streams a
+/// block (`partial` events). The block's final event and its clearing are never delayed.
+pub const PARTIAL_EVERY: Duration = Duration::from_millis(100);
 
 /// Seconds an open request waits before it is declined (per thread).
 pub const REQUEST_TIMEOUT: i64 = 3600;
@@ -308,6 +312,10 @@ pub struct View {
     /// tool thresholds apply) or `model`. Absent when not quiet.
     #[serde(rename = "stalledOn", skip_serializing_if = "Option::is_none")]
     pub stalled_on: Option<&'static str>,
+    /// The block the agent is writing right now, `{kind: "text" | "thinking", text}` with the text
+    /// so far. Main thread only, never logged or stored; absent between blocks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partial: Option<Value>,
 }
 
 #[derive(Default)]
@@ -338,6 +346,19 @@ struct Turns {
     seen: HashMap<String, Seen>,
     /// Loop detection over each thread's main tool calls in the current turn, in memory only.
     loops: HashMap<String, health::Loops>,
+    /// The block each thread's agent is writing now (`View.partial`), in memory only.
+    partial: HashMap<String, Partial>,
+}
+
+/// A main-thread block in progress (`partial` events), and the throttle of its notifications.
+#[derive(Default)]
+struct Partial {
+    /// `(kind, text so far)`, kind `text` or `thinking`; None between blocks.
+    block: Option<(String, String)>,
+    /// When the last change notification for it went out.
+    sent: Option<Instant>,
+    /// Changed since `sent`; a timer sends the notification when the window ends.
+    dirty: bool,
 }
 
 struct Inner {
@@ -1477,6 +1498,7 @@ impl Engine {
                 }
                 t.pending.insert(tid.into(), 0);
                 t.stopping.remove(tid);
+                t.partial.remove(tid); // the block in progress never gets its final event
             }
             let Ok(Some(rec)) = self.0.store.get(tid) else {
                 return;
@@ -1970,11 +1992,16 @@ impl Engine {
         if rec.background_pending && !self.agent_alive(&rec) {
             rec.background_pending = false; // the process is gone; the ticker fixes the record
         }
-        let seen = lock(&self.0.mu)
-            .seen
-            .get(&rec.id)
-            .cloned()
-            .unwrap_or_default();
+        let (seen, partial) = {
+            let t = lock(&self.0.mu);
+            let partial = t
+                .partial
+                .get(&rec.id)
+                .and_then(|p| p.block.as_ref())
+                .filter(|(_, text)| !text.trim().is_empty())
+                .map(|(kind, text)| json!({"kind": kind, "text": text}));
+            (t.seen.get(&rec.id).cloned().unwrap_or_default(), partial)
+        };
         let upd = parse_iso(&rec.updated_at).unwrap_or(now);
         let last_event = seen.event.unwrap_or(upd);
         let last_progress = seen.progress.unwrap_or(last_event);
@@ -2004,6 +2031,7 @@ impl Engine {
             quiet_for: round_to(quiet, 1),
             stalled,
             stalled_on,
+            partial,
         }
     }
 
@@ -2313,6 +2341,102 @@ impl Engine {
         self.handle_locked(tid, event);
     }
 
+    /// A `partial` event: the main thread's block in progress (`block`: text or thinking, `text`:
+    /// all of it so far) becomes `View.partial`. Kept in memory only. Change notifications are
+    /// coalesced to one per `PARTIAL_EVERY`, the last one sent when the window ends.
+    fn partial(&self, tid: &str, ev: &Map<String, Value>) {
+        if ev.get("parent").is_some_and(|p| !p.is_null()) {
+            return; // a subagent's words stay in its own steps
+        }
+        let Some(block @ ("text" | "thinking")) = ev.get("block").and_then(Value::as_str) else {
+            return;
+        };
+        let text = ev.get("text").and_then(Value::as_str).unwrap_or("");
+        if !lock(&self.0.mu).partial.contains_key(tid) {
+            // the turn's first block: the thread must exist, and the API answered again
+            let Ok(Some(rec)) = self.0.store.get(tid) else {
+                return;
+            };
+            if rec.retry.is_some() {
+                let patch = Patch {
+                    retry: Some(None),
+                    ..Patch::default()
+                };
+                let _ = self.0.store.update(tid, patch);
+            }
+        }
+        self.touch(tid, true);
+        let now = Instant::now();
+        let later = {
+            let mut t = lock(&self.0.mu);
+            let p = t.partial.entry(tid.to_string()).or_default();
+            p.block = Some((block.to_string(), text.to_string()));
+            match p.sent {
+                Some(at) if now.duration_since(at) < PARTIAL_EVERY => {
+                    if p.dirty {
+                        return; // a timer already waits for this window
+                    }
+                    p.dirty = true;
+                    Some(at + PARTIAL_EVERY - now)
+                }
+                _ => {
+                    p.sent = Some(now);
+                    p.dirty = false;
+                    None
+                }
+            }
+        };
+        match later {
+            None => self.0.store.notify(tid),
+            Some(wait) => {
+                let weak: Weak<Inner> = Arc::downgrade(&self.0);
+                let id = tid.to_string();
+                let spawned =
+                    thread::Builder::new()
+                        .name("awaito-partial".into())
+                        .spawn(move || {
+                            thread::sleep(wait);
+                            if let Some(inner) = weak.upgrade() {
+                                Engine(inner).flush_partial(&id);
+                            }
+                        });
+                if spawned.is_err() {
+                    self.flush_partial(tid); // no timer: notify now rather than never
+                }
+            }
+        }
+    }
+
+    /// The window of a coalesced `partial` change ended: notify once if the block changed since.
+    fn flush_partial(&self, tid: &str) {
+        let due = {
+            let mut t = lock(&self.0.mu);
+            match t.partial.get_mut(tid) {
+                Some(p) if p.dirty => {
+                    p.dirty = false;
+                    p.sent = Some(Instant::now());
+                    p.block.is_some()
+                }
+                _ => false,
+            }
+        };
+        if due {
+            self.0.store.notify(tid);
+        }
+    }
+
+    /// The block in progress ended (its final event came); `gone`: the turn ended too, so the
+    /// throttle state goes as well.
+    fn end_partial(&self, tid: &str, gone: bool) {
+        let mut t = lock(&self.0.mu);
+        if gone {
+            t.partial.remove(tid);
+        } else if let Some(p) = t.partial.get_mut(tid) {
+            p.block = None;
+            p.dirty = false;
+        }
+    }
+
     /// Live requests are settled when their turn ends: logged as stale, removed from the record. A
     /// "message" request stays open: the next user message answers it. Some(kept) when any closed.
     fn close_requests(&self, tid: &str, rec: &Record, reason: &str) -> Option<Vec<Request>> {
@@ -2478,6 +2602,19 @@ impl Engine {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        if kind == "partial" {
+            self.partial(tid, &ev); // ephemeral: never logged
+            return;
+        }
+        // a main-thread block's final event (or the turn's end) clears the block in progress,
+        // before the event is logged, so a reader never sees both
+        if ev.get("parent").is_none_or(Value::is_null) {
+            match kind.as_str() {
+                "text" | "thinking" | "tool" => self.end_partial(tid, false),
+                "finished" | "error" => self.end_partial(tid, true),
+                _ => {}
+            }
+        }
         if self.0.store.append(tid, Value::Object(ev.clone())).is_err() {
             return; // no such thread: nothing to log against
         }

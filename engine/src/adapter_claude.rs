@@ -12,7 +12,8 @@
 //!   `can_use_tool` to `request`, `control_cancel_request` to `request_closed`, `result` to
 //!   `finished`. A `thinking` content block with text becomes a `thinking` event (in stream
 //!   order, `parent` set for a subagent's); hook and `thinking_tokens` lines are skipped; task
-//!   lines only track running tasks.
+//!   lines only track running tasks. With `--include-partial-messages`, the main thread's
+//!   `stream_event` text and thinking deltas become `partial` events (the block so far).
 //! - Asks outlive the turn's `result`: background tasks (subagents with `run_in_background`) keep
 //!   asking after it, so `finished` lists them in `open_requests` and they stay answerable. Idle
 //!   exit never closes stdin while an ask is open or a task runs.
@@ -324,6 +325,9 @@ struct ProcState {
     orphans: HashMap<String, Vec<Value>>,
     /// A compaction started (`status: compacting`) and has not ended.
     compacting: bool,
+    /// The main thread's text or thinking block being streamed (`stream_event` lines, from
+    /// `--include-partial-messages`): its index, kind and text so far.
+    partial: Option<(u64, &'static str, String)>,
 }
 
 impl ProcState {
@@ -396,6 +400,7 @@ impl Default for ProcState {
             task_sub: HashMap::new(),
             orphans: HashMap::new(),
             compacting: false,
+            partial: None,
         }
     }
 }
@@ -581,6 +586,8 @@ impl ClaudeAdapter {
             "--output-format",
             "stream-json",
             "--verbose",
+            // the block being written as `stream_event` lines, for `partial` events
+            "--include-partial-messages",
             "--permission-prompt-tool",
             "stdio",
             "--permission-mode",
@@ -1100,9 +1107,23 @@ fn on_line(
                 }));
             }
         }
+        "stream_event" => {
+            // only the main thread's blocks stream; a subagent's words stay in its steps
+            if v.get("parent_tool_use_id").is_none_or(Value::is_null) {
+                out.extend(stream_event(
+                    &mut st,
+                    v.get("event").unwrap_or(&Value::Null),
+                ));
+            }
+        }
         "assistant" => {
             let main = v.get("parent_tool_use_id").is_none_or(Value::is_null);
             let parent = str_of(v, "parent_tool_use_id").map(String::from);
+            if main {
+                // claude sends the whole block before its `content_block_stop`: the final event
+                // below takes over from the streamed one
+                st.partial = None;
+            }
             if main && let Some(code) = str_of(v, "error").filter(|e| !e.is_empty()) {
                 st.api_code = Some(code.to_string()); // rate_limit, authentication_failed, ...
             }
@@ -1205,6 +1226,7 @@ fn on_line(
             }
         }
         "result" => {
+            st.partial = None;
             if let Some(w) = context_window(v, st.seen_model.as_deref())
                 && st.window != Some(w)
             {
@@ -1282,6 +1304,48 @@ fn on_line(
         }
     }
     (st.emit.clone(), out)
+}
+
+/// One main-thread `stream_event` (`--include-partial-messages`, an Anthropic API stream event): a
+/// text or thinking block's start and deltas become a `partial` event with the block's text so
+/// far. Tool input, signature and message events give none; an empty block gives none until it
+/// has text.
+fn stream_event(st: &mut ProcState, e: &Value) -> Option<Value> {
+    let index = e.get("index").and_then(Value::as_u64).unwrap_or(0);
+    match str_of(e, "type")? {
+        "content_block_start" => {
+            let block = e.get("content_block").unwrap_or(&Value::Null);
+            let kind = match str_of(block, "type") {
+                Some("text") => "text",
+                Some("thinking") => "thinking",
+                _ => {
+                    st.partial = None;
+                    return None;
+                }
+            };
+            let text = str_of(block, kind).unwrap_or("").to_string();
+            st.partial = Some((index, kind, text));
+        }
+        "content_block_delta" => {
+            let d = e.get("delta").unwrap_or(&Value::Null);
+            let (kind, piece) = match str_of(d, "type") {
+                Some("text_delta") => ("text", str_of(d, "text")),
+                Some("thinking_delta") => ("thinking", str_of(d, "thinking")),
+                _ => return None,
+            };
+            match &mut st.partial {
+                Some((i, k, text)) if *i == index && *k == kind => text.push_str(piece?),
+                _ => return None,
+            }
+        }
+        "content_block_stop" | "message_stop" => {
+            st.partial = None;
+            return None;
+        }
+        _ => return None,
+    }
+    let (_, kind, text) = st.partial.as_ref()?;
+    (!text.trim().is_empty()).then(|| json!({"kind": "partial", "block": kind, "text": text}))
 }
 
 /// The tools that start a subagent.
@@ -1830,6 +1894,7 @@ impl Adapter for ClaudeAdapter {
             "sessions": true,
             "preset_session": true,
             "thinking": true,
+            "partial": true,
             "models": ["haiku", "sonnet", "opus"],
             "efforts": ["low", "medium", "high", "xhigh", "max"],
             "options": OPTIONS,

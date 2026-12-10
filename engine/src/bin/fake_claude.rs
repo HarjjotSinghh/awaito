@@ -8,7 +8,9 @@
 //!   A mismatch is logged and the process exits 3.
 //! - After the fixture (or without one) it runs a tiny script per user line, like the fake adapter:
 //!   `tool:<Name>` (a thinking block, then the tool), `sleep:<s>`, `ask:permission` (Write), `ask:bash <command>`, `ask:question`,
-//!   `ask:questions` (two, the second multiSelect), `recall`, `limitblock`, `crash`, or echo.
+//!   `ask:questions` (two, the second multiSelect), `recall`, `limitblock`, `crash`, `stream:<ms>`
+//!   (three sentences, `<ms>` apart), or echo. With `--include-partial-messages` the echo, the
+//!   thinking and `stream:` blocks are streamed as `stream_event` lines first, like claude 2.1.339.
 //! - `bg:<secs>` starts a background task (a subagent run with `run_in_background`) and ends the
 //!   turn. The task asks for Bash `<secs>` after the `result` (0: before it, so the ask is open when
 //!   the turn ends), waits for the answer, reports back with `task_notification` and runs a turn
@@ -148,6 +150,8 @@ struct Fake {
     file: Option<std::path::PathBuf>,
     /// The model `system/init` reports.
     model: String,
+    /// `--include-partial-messages`: script blocks stream as `stream_event` lines first.
+    partial: bool,
 }
 
 /// `$CLAUDE_CONFIG_DIR/projects/<slug of the cwd>/<id>.jsonl`, like claude.
@@ -297,6 +301,44 @@ impl Fake {
                     "model": self.model, "cwd": "/WORK", "permissionMode": "default",
                     "claude_code_version": "0.0.0-fake"}),
         );
+    }
+
+    /// One text or thinking block the way claude 2.1.339 streams it with
+    /// `--include-partial-messages`: `content_block_start`, a delta per piece (`gap_ms` apart), the
+    /// whole block as an assistant line, then `content_block_stop`. Without the flag, only the
+    /// assistant line.
+    fn block(&self, kind: &str, pieces: &[&str], gap_ms: u64) {
+        let text: String = pieces.concat();
+        let mut whole = json!({"type": kind});
+        whole[kind] = json!(text);
+        if kind == "thinking" {
+            whole["signature"] = json!("fake");
+        }
+        if !self.partial {
+            return self.assistant(json!([whole]));
+        }
+        let ev = |e: Value| {
+            out(
+                &json!({"type": "stream_event", "event": e, "parent_tool_use_id": null,
+                        "session_id": self.session}),
+            );
+        };
+        ev(json!({"type": "message_start", "message": {"role": "assistant", "content": []}}));
+        let mut start = json!({"type": kind});
+        start[kind] = json!("");
+        ev(json!({"type": "content_block_start", "index": 0, "content_block": start}));
+        for (i, piece) in pieces.iter().enumerate() {
+            if i > 0 && gap_ms > 0 {
+                std::thread::sleep(Duration::from_millis(gap_ms));
+            }
+            let mut d = json!({"type": format!("{kind}_delta")});
+            d[kind] = json!(piece);
+            ev(json!({"type": "content_block_delta", "index": 0, "delta": d}));
+        }
+        self.assistant(json!([whole]));
+        ev(json!({"type": "content_block_stop", "index": 0}));
+        ev(json!({"type": "message_delta", "delta": {"stop_reason": null}}));
+        ev(json!({"type": "message_stop"}));
     }
 
     fn assistant(&self, content: Value) {
@@ -454,8 +496,8 @@ impl Fake {
         }
         if let Some(name) = word.strip_prefix("tool:") {
             // a thinking block first, the way claude sends one with showThinkingSummaries on
-            self.assistant(json!([{"type": "thinking", "signature": "fake",
-                                   "thinking": format!("I'll use {name} on x.")}]));
+            let n = format!("{name} on x.");
+            self.block("thinking", &["I'll use ", &n], 0);
             self.assistant(
                 json!([{"type": "tool_use", "id": "toolu_fake", "name": name,
                                    "input": {"file_path": "/WORK/x"}}]),
@@ -518,9 +560,20 @@ impl Fake {
             }
             self.tool_result("done");
         }
+        if let Some(ms) = word
+            .strip_prefix("stream:")
+            .and_then(|x| x.parse::<u64>().ok())
+        {
+            // `stream:<ms>`: three sentences streamed `<ms>` apart, for the live block
+            let pieces = ["First sentence here.", " Second one.", " Third bit."];
+            self.block("text", &pieces, ms);
+            return self.result("success", false, &pieces.concat());
+        }
         let text = format!("echo: {prompt}");
         self.record("assistant", &text);
-        self.assistant(json!([{"type": "text", "text": text}]));
+        // the echo streams in two pieces (one when it is a single character)
+        let cut = text.char_indices().nth(6).map_or(text.len(), |(i, _)| i);
+        self.block("text", &[&text[..cut], &text[cut..]], 0);
         self.result("success", false, &text);
     }
 
@@ -824,6 +877,7 @@ fn main() {
         mode: "default".into(),
         file,
         model: "claude-fake".into(),
+        partial: args.iter().any(|a| a == "--include-partial-messages"),
     };
     if let Ok(path) = std::env::var("FAKE_CLAUDE_FIXTURE") {
         f.replay(&path);

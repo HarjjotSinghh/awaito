@@ -39,6 +39,8 @@ pub struct Capabilities {
     pub preset_session: bool,
     /// Reports the agent's thinking as `thinking` events.
     pub thinking: bool,
+    /// Streams the block being written as `partial` events (`View.partial`).
+    pub partial: bool,
     pub models: Vec<String>,
     pub efforts: Vec<String>,
     /// Adapter option keys allowed in `RunSpec.options`.
@@ -65,6 +67,7 @@ impl Default for Capabilities {
             sessions: false,
             preset_session: false,
             thinking: false,
+            partial: false,
             models: vec![],
             efforts: vec![],
             options: vec![],
@@ -85,11 +88,12 @@ impl fmt::Display for CapsError {
 
 impl std::error::Error for CapsError {}
 
-const BOOLS: [&str; 4] = [
+const BOOLS: [&str; 5] = [
     "deterministic_turn_end",
     "sessions",
     "preset_session",
     "thinking",
+    "partial",
 ];
 const LISTS: [&str; 6] = [
     "send_modes",

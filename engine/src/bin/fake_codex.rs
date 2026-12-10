@@ -5,7 +5,9 @@
 //! `app_interrupt`, "limit" replays `app_usage_limit`, "think" replays the 0.173.0
 //! `app_reasoning` (reasoning summaries before a command), anything else `app_ok`. A server request in
 //! the fixture waits for the client's answer; `{"fake":"wait_interrupt"}` waits for
-//! `turn/interrupt`. Every call and answer goes to `$FAKE_CODEX_LOG` as one JSON line.
+//! `turn/interrupt`. Before each completed `agentMessage` or `reasoning` item it streams the item's
+//! text as deltas, the way codex 0.173 does. Every call and answer goes to `$FAKE_CODEX_LOG` as one
+//! JSON line.
 //! `--version` prints `codex-cli 0.172.0`.
 
 use std::fs::{self, OpenOptions};
@@ -42,6 +44,8 @@ struct Replay {
     lines: Vec<Value>,
     at: usize,
     wait: Wait,
+    /// The thread id this client was given; deltas carry it.
+    thread: String,
 }
 
 impl Replay {
@@ -54,6 +58,7 @@ impl Replay {
                 self.wait = Wait::Interrupt;
                 return;
             }
+            deltas(&v, &self.thread);
             out(&v);
             if v.get("method").is_some()
                 && let Some(id) = v.get("id")
@@ -64,6 +69,58 @@ impl Replay {
         }
         self.wait = Wait::Nothing;
         log("replay_ok", json!(null));
+    }
+}
+
+/// The deltas codex streams before a completed `agentMessage` or `reasoning` item (the recorded
+/// fixtures dropped them): its text in two pieces, as `item/agentMessage/delta`, or each summary
+/// part as `item/reasoning/summaryPartAdded` and two `item/reasoning/summaryTextDelta`.
+fn deltas(v: &Value, thread: &str) {
+    if v.get("method").and_then(Value::as_str) != Some("item/completed") {
+        return;
+    }
+    let p = &v["params"];
+    let item = &p["item"];
+    let id = item["id"].as_str().unwrap_or("");
+    let base = json!({"threadId": thread, "turnId": p["turnId"], "itemId": id});
+    let halves = |t: &str| {
+        let cut = t
+            .char_indices()
+            .nth(t.chars().count() / 2)
+            .map_or(t.len(), |(i, _)| i);
+        (t[..cut].to_string(), t[cut..].to_string())
+    };
+    let send = |method: &str, extra: Value| {
+        let mut params = base.clone();
+        for (k, x) in extra.as_object().into_iter().flatten() {
+            params[k] = x.clone();
+        }
+        out(&json!({"method": method, "params": params}));
+    };
+    match item["type"].as_str() {
+        Some("agentMessage") => {
+            let (a, b) = halves(item["text"].as_str().unwrap_or(""));
+            send("item/agentMessage/delta", json!({"delta": a}));
+            send("item/agentMessage/delta", json!({"delta": b}));
+        }
+        Some("reasoning") => {
+            for (i, part) in item["summary"].as_array().into_iter().flatten().enumerate() {
+                send(
+                    "item/reasoning/summaryPartAdded",
+                    json!({"summaryIndex": i}),
+                );
+                let (a, b) = halves(part.as_str().unwrap_or(""));
+                send(
+                    "item/reasoning/summaryTextDelta",
+                    json!({"summaryIndex": i, "delta": a}),
+                );
+                send(
+                    "item/reasoning/summaryTextDelta",
+                    json!({"summaryIndex": i, "delta": b}),
+                );
+            }
+        }
+        _ => {}
     }
 }
 
@@ -92,6 +149,7 @@ fn main() {
     let home = std::env::var("CODEX_HOME").unwrap_or_else(|_| "/tmp/fake-codex".into());
     let mut replay: Option<Replay> = None;
     let mut model = "gpt-6.2-sol".to_string();
+    let mut thread = THREAD.to_string();
     for line in BufReader::new(std::io::stdin())
         .lines()
         .map_while(Result::ok)
@@ -115,6 +173,7 @@ fn main() {
                             .get("threadId")
                             .and_then(Value::as_str)
                             .unwrap_or(THREAD);
+                        thread = tid.to_string();
                         let path = format!("{home}/sessions/2026/12/01/rollout-{tid}.jsonl");
                         json!({"thread": {"id": tid, "path": path, "cliVersion": "0.172.0",
                                           "cwd": params.get("cwd")},
@@ -141,6 +200,7 @@ fn main() {
                             lines,
                             at: 0,
                             wait: Wait::Nothing,
+                            thread: thread.clone(),
                         };
                         r.run();
                         replay = Some(r);

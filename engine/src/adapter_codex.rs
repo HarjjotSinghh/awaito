@@ -13,6 +13,9 @@
 //!   `summary`), `item/started` `commandExecution` / `fileChange` to `tool`,
 //!   approval and `requestUserInput` server requests to `request`, `serverRequest/resolved` to
 //!   `request_closed`, `turn/completed` to `finished`. Other server requests get a JSON-RPC error.
+//!   `item/agentMessage/delta` and the reasoning deltas (`item/reasoning/summaryTextDelta`,
+//!   `item/reasoning/textDelta`) of the thread's own items become `partial` events (the item's
+//!   text so far, shaped like its final event); `item/completed` still makes the final event.
 //! - Usage limit: `error {codexErrorInfo: usageLimitExceeded}` (or a `turn/completed` that failed
 //!   with it) becomes a blocked `limit` event with `info.reason: "usage_limit"`, and the turn ends
 //!   `finished {stop_reason: "limit"}`, so the thread pauses until the window resets.
@@ -330,6 +333,81 @@ struct ProcState {
     /// `total.totalTokens` of the last `tokenUsage` counted: codex can repeat a notification
     /// (a rate-limit update resends it), and a repeat has the same total.
     seen_total: Option<u64>,
+    /// The agent message or reasoning item being streamed, for `partial` events.
+    partial: Option<Streamed>,
+}
+
+/// An item streamed by deltas: an `agentMessage` (its text in `content[0]`) or a `reasoning` item
+/// (summary parts by `summaryIndex`, raw content parts by `contentIndex`).
+struct Streamed {
+    item: String,
+    kind: &'static str,
+    summary: Vec<String>,
+    content: Vec<String>,
+}
+
+impl Streamed {
+    /// The text so far, as the final event will have it: a message as is; reasoning as its
+    /// summary parts joined with blank lines, else its content parts.
+    fn text(&self) -> String {
+        if self.kind == "text" {
+            return self.content.concat();
+        }
+        let join = |parts: &[String]| {
+            parts
+                .iter()
+                .map(|p| p.trim())
+                .filter(|p| !p.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        };
+        let s = join(&self.summary);
+        if s.is_empty() { join(&self.content) } else { s }
+    }
+}
+
+/// A delta notification of the thread's own item: append it to the streamed item (a new item id
+/// starts over) and return the `partial` event for the text so far. `summary`: a summary part
+/// (else a content part); `idx`: the part index.
+fn stream_delta(
+    st: &mut ProcState,
+    params: &Value,
+    kind: &'static str,
+    summary: bool,
+    idx: usize,
+) -> Option<Value> {
+    let item = str_of(params, "itemId")?;
+    // another codex thread's item (a subagent's): never the main thread's block
+    if let (Some(t), Some(mine)) = (str_of(params, "threadId"), st.thread.as_deref())
+        && t != mine
+    {
+        return None;
+    }
+    let fresh = st
+        .partial
+        .as_ref()
+        .is_none_or(|p| p.item != item || p.kind != kind);
+    if fresh {
+        st.partial = Some(Streamed {
+            item: item.to_string(),
+            kind,
+            summary: vec![],
+            content: vec![],
+        });
+    }
+    let p = st.partial.as_mut()?;
+    let parts = if summary {
+        &mut p.summary
+    } else {
+        &mut p.content
+    };
+    let idx = idx.min(64); // a sane bound on the part list
+    if parts.len() <= idx {
+        parts.resize(idx + 1, String::new());
+    }
+    parts[idx].push_str(str_of(params, "delta").unwrap_or(""));
+    let text = p.text();
+    (!text.trim().is_empty()).then(|| json!({"kind": "partial", "block": kind, "text": text}))
 }
 
 /// Codex item types that run a tool: the model waits while one is open.
@@ -1169,10 +1247,26 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                 "thread/compacted" | "contextCompacted" | "thread/contextCompacted" => {
                     out.extend(codex_compacted(&mut st));
                 }
+                "item/agentMessage/delta" => {
+                    out.extend(stream_delta(&mut st, &params, "text", false, 0));
+                }
+                "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+                    let summary = m == "item/reasoning/summaryTextDelta";
+                    let key = if summary {
+                        "summaryIndex"
+                    } else {
+                        "contentIndex"
+                    };
+                    let idx = params.get(key).and_then(Value::as_u64).unwrap_or(0) as usize;
+                    out.extend(stream_delta(&mut st, &params, "thinking", summary, idx));
+                }
                 "item/completed" => {
                     let item = params.get("item").cloned().unwrap_or(json!({}));
                     if let Some(id) = str_of(&item, "id") {
                         st.clock.resume(id);
+                        if st.partial.as_ref().is_some_and(|p| p.item == id) {
+                            st.partial = None; // the final event below takes over
+                        }
                     }
                     if tool_event(&item).is_some()
                         && let Some(id) = str_of(&item, "id")
@@ -1322,6 +1416,7 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                     }
                 }
                 "turn/completed" => {
+                    st.partial = None;
                     let turn = params.get("turn").cloned().unwrap_or(json!({}));
                     let status = str_of(&turn, "status").unwrap_or("completed").to_string();
                     let err = turn.get("error").filter(|e| !e.is_null()).cloned();
@@ -1377,6 +1472,7 @@ impl Adapter for CodexAdapter {
             "sessions": true,
             "preset_session": false,
             "thinking": true,
+            "partial": true,
             "models": MODELS,
             "efforts": EFFORTS,
             "options": [],
@@ -2251,5 +2347,78 @@ mod tests {
         let l = codex_models(&CodexConfig::default());
         eprintln!("{}", serde_json::to_string_pretty(&l).unwrap());
         assert!(l.len() > 2);
+    }
+
+    #[test]
+    fn deltas_stream_as_partial_and_clear_on_item_completed() {
+        let (p, sh) = bare();
+        let me = "01a22f66-0bc7-75e0-b180-7482547e584d";
+        let note = |method: &str, params: Value| json!({"method": method, "params": params});
+        let lines = [
+            note(
+                "item/reasoning/summaryPartAdded",
+                json!({"threadId": me, "itemId": "rs_1", "summaryIndex": 0}),
+            ),
+            note(
+                "item/reasoning/summaryTextDelta",
+                json!({"threadId": me, "itemId": "rs_1", "summaryIndex": 0, "delta": "**Plan**"}),
+            ),
+            note(
+                "item/reasoning/summaryTextDelta",
+                json!({"threadId": me, "itemId": "rs_1", "summaryIndex": 1, "delta": "Check it."}),
+            ),
+            // another thread's delta is not ours
+            note(
+                "item/agentMessage/delta",
+                json!({"threadId": "other", "itemId": "msg_x", "delta": "nope"}),
+            ),
+            note(
+                "item/completed",
+                json!({"threadId": me, "item": {
+                "type": "reasoning", "id": "rs_1", "summary": ["**Plan**", "Check it."]}}),
+            ),
+            note(
+                "item/agentMessage/delta",
+                json!({"threadId": me, "itemId": "msg_1", "delta": "Hello"}),
+            ),
+            note(
+                "item/agentMessage/delta",
+                json!({"threadId": me, "itemId": "msg_1", "delta": " there."}),
+            ),
+            note(
+                "item/completed",
+                json!({"threadId": me, "item": {
+                "type": "agentMessage", "id": "msg_1", "text": "Hello there."}}),
+            ),
+        ];
+        let mut evs = vec![];
+        for v in &lines {
+            evs.extend(on_line(&p, &sh, v).1);
+        }
+        let seen: Vec<String> = evs
+            .iter()
+            .filter(|e| ["partial", "thinking", "text"].contains(&e["kind"].as_str().unwrap()))
+            .map(|e| {
+                let k = if e["kind"] == "partial" {
+                    format!("partial {}", e["block"].as_str().unwrap())
+                } else {
+                    e["kind"].as_str().unwrap().to_string()
+                };
+                format!("{k}:{}", e["text"].as_str().unwrap())
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                "partial thinking:**Plan**",
+                "partial thinking:**Plan**\n\nCheck it.",
+                "thinking:**Plan**\n\nCheck it.",
+                "partial text:Hello",
+                "partial text:Hello there.",
+                "text:Hello there.",
+            ],
+            "{evs:?}"
+        );
+        assert!(lock(&p.st).partial.is_none(), "cleared on item/completed");
     }
 }

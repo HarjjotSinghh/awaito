@@ -1033,3 +1033,118 @@ fn test_parallel_tools_keep_the_tool_wait_until_the_last_result() {
     assert_eq!(view(&t)["stalledOn"], "model");
     t.eng.stop(&id, None).unwrap();
 }
+
+fn partial_text(t: &T, tid: &str) -> Option<(String, String)> {
+    let v = serde_json::to_value(t.eng.view(tid).unwrap()).unwrap();
+    v.get("partial").map(|p| {
+        (
+            p["kind"].as_str().unwrap().to_string(),
+            p["text"].as_str().unwrap().to_string(),
+        )
+    })
+}
+
+fn partial(t: &T, tid: &str, block: &str, text: &str) {
+    t.eng.handle(
+        tid,
+        json!({"kind": "partial", "block": block, "text": text}),
+    );
+}
+
+#[test]
+fn test_partial_grows_then_clears_when_the_final_event_lands() {
+    let t = T::new();
+    let r = t.start("hello", StartArgs::default());
+    assert_eq!(partial_text(&t, &r.id), None);
+    partial(&t, &r.id, "thinking", "Let me");
+    assert_eq!(
+        partial_text(&t, &r.id),
+        Some(("thinking".into(), "Let me".into()))
+    );
+    partial(&t, &r.id, "thinking", "Let me look.");
+    assert_eq!(partial_text(&t, &r.id).unwrap().1, "Let me look.");
+    t.eng
+        .handle(&r.id, json!({"kind": "thinking", "text": "Let me look."}));
+    assert_eq!(
+        partial_text(&t, &r.id),
+        None,
+        "cleared with the final event"
+    );
+    partial(&t, &r.id, "text", "First sentence.");
+    assert_eq!(
+        partial_text(&t, &r.id),
+        Some(("text".into(), "First sentence.".into()))
+    );
+    t.eng.handle(
+        &r.id,
+        json!({"kind": "text", "text": "First sentence. Second."}),
+    );
+    assert_eq!(partial_text(&t, &r.id), None);
+    // whitespace alone is not shown
+    partial(&t, &r.id, "text", "  \n");
+    assert_eq!(partial_text(&t, &r.id), None);
+    // the end of a turn drops a block that never got its final event
+    partial(&t, &r.id, "text", "cut off");
+    assert!(partial_text(&t, &r.id).is_some());
+    t.eng.handle(&r.id, json!({"kind": "finished"}));
+    assert_eq!(partial_text(&t, &r.id), None);
+}
+
+#[test]
+fn test_partial_is_not_in_the_event_log_or_on_disk() {
+    let t = T::new();
+    let r = t.start("hello", StartArgs::default());
+    let before = t.kinds(&r.id);
+    partial(&t, &r.id, "text", "streaming words");
+    assert_eq!(t.kinds(&r.id), before, "partial is never logged");
+    let raw = fs::read_to_string(t.b.store_root().join(format!("{}.json", r.id))).unwrap();
+    assert!(!raw.contains("partial") && !raw.contains("streaming words"));
+    let log = t.store().events(&r.id, None, None).unwrap();
+    assert!(log.iter().all(|e| e["kind"] != "partial"));
+    // subagent output never reaches the partial
+    t.eng.handle(
+        &r.id,
+        json!({"kind": "partial", "block": "text", "text": "sub", "parent": "toolu_1"}),
+    );
+    assert_eq!(partial_text(&t, &r.id).unwrap().1, "streaming words");
+    // a subagent's final text does not clear the main block either
+    t.eng.handle(
+        &r.id,
+        json!({"kind": "text", "text": "sub done", "parent": "toolu_1"}),
+    );
+    assert_eq!(partial_text(&t, &r.id).unwrap().1, "streaming words");
+}
+
+#[test]
+fn test_partial_notifications_are_throttled() {
+    let t = T::new();
+    let r = t.start("hello", StartArgs::default());
+    let seen = Arc::new(Mutex::new(0usize));
+    let s = seen.clone();
+    let id = r.id.clone();
+    t.store().set_on_change(Some(Arc::new(move |tid: &str| {
+        if tid == id {
+            *s.lock().unwrap() += 1;
+        }
+    })));
+    let mut text = String::new();
+    for i in 0..50 {
+        text.push_str(&format!("w{i} "));
+        partial(&t, &r.id, "text", &text);
+    }
+    let burst = *seen.lock().unwrap();
+    assert!(burst <= 2, "50 quick deltas sent {burst} notifications");
+    sleep(0.25);
+    let after = *seen.lock().unwrap();
+    assert!(
+        after > burst && after <= 3,
+        "the trailing edge flushes once: {burst} then {after}"
+    );
+    assert_eq!(partial_text(&t, &r.id).unwrap().1, text);
+    // the final event is never held back
+    t.eng
+        .handle(&r.id, json!({"kind": "text", "text": text.trim()}));
+    assert!(*seen.lock().unwrap() > after);
+    assert_eq!(partial_text(&t, &r.id), None);
+    t.store().set_on_change(None);
+}

@@ -2480,3 +2480,168 @@ fn test_live_thinking() {
 }
 
 const LIVE_THINK: &str = "Think step by step about which of 391, 437 and 493 are prime, then reply with just the primes.";
+
+/// Start a turn on the adapter directly and collect every event it emits, `partial` included.
+fn direct_start(a: &ClaudeAdapter, proj: &str, prompt: &str) -> Vec<Value> {
+    let (tx, rx) = std::sync::mpsc::channel::<Value>();
+    let tx = std::sync::Mutex::new(tx);
+    let emit: awaito_engine::Emit = Arc::new(move |v| {
+        let _ = tx.lock().unwrap().send(v);
+    });
+    let spec = awaito_engine::RunSpec {
+        session: None,
+        ..fork_spec(proj, "unused", prompt, None)
+    };
+    a.start(spec, emit).unwrap();
+    let mut evs = vec![];
+    while let Ok(v) = rx.recv_timeout(std::time::Duration::from_secs(30)) {
+        let end = v["kind"] == "finished" || v["kind"] == "error";
+        evs.push(v);
+        if end {
+            break;
+        }
+    }
+    evs
+}
+
+fn delta(index: u64, kind: &str, text: &str, parent: Option<&str>) -> Value {
+    let (dt, key) = if kind == "text" {
+        ("text_delta", "text")
+    } else {
+        ("thinking_delta", "thinking")
+    };
+    serde_json::json!({"type": "stream_event", "parent_tool_use_id": parent, "event": {
+        "type": "content_block_delta", "index": index, "delta": {"type": dt, key: text}}})
+}
+
+fn block_edge(index: u64, kind: Option<&str>, parent: Option<&str>) -> Value {
+    let event = match kind {
+        Some(k) => {
+            serde_json::json!({"type": "content_block_start", "index": index,
+                               "content_block": {"type": k, k: ""}})
+        }
+        None => serde_json::json!({"type": "content_block_stop", "index": index}),
+    };
+    serde_json::json!({"type": "stream_event", "parent_tool_use_id": parent, "event": event})
+}
+
+#[test]
+fn test_stream_events_become_partials_before_the_final_event() {
+    use serde_json::json;
+    let c = C::new(None, None);
+    let prompt = wired(&[
+        block_edge(0, Some("thinking"), None),
+        delta(0, "thinking", "Check ", None),
+        delta(0, "thinking", "391.", None),
+        json!({"type": "assistant", "parent_tool_use_id": null, "message": {"role": "assistant",
+               "model": "claude-fake", "content": [
+                   {"type": "thinking", "thinking": "Check 391.", "signature": "S"}]}}),
+        block_edge(0, None, None),
+        // a subagent's stream never reaches the partial
+        block_edge(0, Some("text"), Some("toolu_a")),
+        delta(0, "text", "sub words", Some("toolu_a")),
+        block_edge(1, Some("text"), None),
+        delta(1, "text", "17 x 23", None),
+        delta(1, "text", " = 391.", None),
+        json!({"type": "assistant", "parent_tool_use_id": null, "message": {"role": "assistant",
+               "model": "claude-fake", "content": [{"type": "text", "text": "17 x 23 = 391."}]}}),
+        block_edge(1, None, None),
+        json!({"type": "result", "subtype": "success", "is_error": false,
+               "result": "17 x 23 = 391.", "total_cost_usd": 0.0}),
+    ]);
+    let evs = direct_start(&c.a, &c.b.proj, &prompt);
+    let seen: Vec<String> = evs
+        .iter()
+        .filter(|e| ["partial", "thinking", "text"].contains(&e["kind"].as_str().unwrap()))
+        .map(|e| {
+            format!(
+                "{}:{}",
+                e["kind"].as_str().unwrap(),
+                e["text"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            "partial:Check ",
+            "partial:Check 391.",
+            "thinking:Check 391.",
+            "partial:17 x 23",
+            "partial:17 x 23 = 391.",
+            "text:17 x 23 = 391.",
+        ],
+        "{evs:?}"
+    );
+    let blocks: Vec<&str> = evs
+        .iter()
+        .filter(|e| e["kind"] == "partial")
+        .map(|e| e["block"].as_str().unwrap())
+        .collect();
+    assert_eq!(blocks, ["thinking", "thinking", "text", "text"]);
+}
+
+#[test]
+fn test_fake_stream_shows_partial_in_the_view_mid_turn() {
+    let c = C::new(None, None);
+    let r = c.start("stream:150");
+    let mut texts: Vec<String> = vec![];
+    while !c.eng.wait(&r.id, 0.02) {
+        let v = serde_json::to_value(c.eng.view(&r.id).unwrap()).unwrap();
+        if let Some(t) = v["partial"]["text"].as_str()
+            && texts.last().map(String::as_str) != Some(t)
+        {
+            assert_eq!(v["partial"]["kind"], "text");
+            texts.push(t.to_string());
+        }
+    }
+    let argv = &c.argvs()[0];
+    assert!(
+        argv.iter().any(|a| a == "--include-partial-messages"),
+        "{argv:?}"
+    );
+    assert!(texts.len() >= 2, "partial grew: {texts:?}");
+    assert!(
+        texts.windows(2).all(|w| w[1].starts_with(&w[0])),
+        "{texts:?}"
+    );
+    let v = serde_json::to_value(c.eng.view(&r.id).unwrap()).unwrap();
+    assert!(v.get("partial").is_none(), "cleared at the end: {v}");
+    let evs = c.events(&r.id);
+    assert!(evs.iter().all(|e| e["kind"] != "partial"));
+    let text = evs.iter().rfind(|e| e["kind"] == "text").unwrap();
+    assert_eq!(text["text"], "First sentence here. Second one. Third bit.");
+}
+
+/// One real turn through `claude` with partial messages on: `View.partial` shows the reply before
+/// its `text` event lands. Run with `AWAITO_LIVE_CLAUDE=1 cargo test --test claude live_partial -- --ignored`.
+#[test]
+#[ignore]
+fn test_live_partial() {
+    if !live_on() {
+        return;
+    }
+    let (b, a, eng) = live_engine(Arc::default());
+    let r = live_start(
+        &b,
+        &eng,
+        "Write four short sentences about rivers. No tools.",
+    );
+    let mut first: Option<(String, usize)> = None;
+    while !eng.wait(&r.id, 0.02) {
+        let v = serde_json::to_value(eng.view(&r.id).unwrap()).unwrap();
+        if first.is_none()
+            && let Some(t) = v["partial"]["text"].as_str()
+        {
+            first = Some((t.to_string(), count(&b, &r.id, "text")));
+        }
+    }
+    let rec = live_end(&b, &eng, &r.id);
+    eprintln!("first partial: {first:?}");
+    assert_eq!(rec.status, Status::Idle);
+    let (_, texts_then) = first.expect("a partial showed mid-turn");
+    assert_eq!(texts_then, 0, "the partial came before the text event");
+    assert!(count(&b, &r.id, "text") >= 1);
+    eng.shutdown();
+    a.shutdown();
+}

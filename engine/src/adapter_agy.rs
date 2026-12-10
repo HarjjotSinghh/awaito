@@ -12,8 +12,9 @@
 //!   event.
 //! - `session/update` notifications become engine events: `agent_message_chunk` text is gathered
 //!   per `messageId` and sent as one `text` event when the message ends, consecutive
-//!   `agent_thought_chunk` text becomes one `thinking` event, `tool_call` becomes `tool`,
-//!   a finished `tool_call_update` becomes `tool_result`, `usage_update` becomes `context`.
+//!   `agent_thought_chunk` text becomes one `thinking` event (every chunk of either also sends a
+//!   `partial` event with the text so far), `tool_call` becomes `tool`, a finished
+//!   `tool_call_update` becomes `tool_result`, `usage_update` becomes `context`.
 //!   `session/request_permission` becomes a permission `request`. The `session/prompt` reply ends
 //!   the turn (`stopReason` and `usage`). Other server requests get a JSON-RPC error.
 //! - Model and effort: agy lists folded models (`gemini-4-neon`) and a separate thinking level
@@ -923,6 +924,11 @@ fn answer_result(ask: &Ask, d: &Answer) -> Value {
 
 /// Map one stdout line to engine events. Returns the emitter to use and the events, so they are
 /// sent after the state lock is released.
+/// The thought or message streamed so far as a `partial` event; none while it is only whitespace.
+fn partial(block: &str, text: &str) -> Option<Value> {
+    (!text.trim().is_empty()).then(|| json!({"kind": "partial", "block": block, "text": text}))
+}
+
 fn on_line(p: &Proc, v: &Value) -> (Option<Emit>, Vec<Value>) {
     let mut st = lock(&p.st);
     let mut out = vec![];
@@ -1105,6 +1111,7 @@ fn on_line(p: &Proc, v: &Value) -> (Option<Emit>, Vec<Value>) {
                     out.extend(st.flush_message());
                     if let Some(t) = u.get("content").and_then(|c| str_of(c, "text")) {
                         st.thought.push_str(t);
+                        out.extend(partial("thinking", &st.thought));
                     }
                 }
                 "agent_message_chunk" => {
@@ -1117,6 +1124,7 @@ fn on_line(p: &Proc, v: &Value) -> (Option<Emit>, Vec<Value>) {
                     }
                     if let Some(t) = u.get("content").and_then(|c| str_of(c, "text")) {
                         st.buf.push_str(t);
+                        out.extend(partial("text", &st.buf));
                     }
                 }
                 "tool_call" | "tool_call_update" => {
@@ -1186,6 +1194,7 @@ impl Adapter for AgyAdapter {
             "sessions": false,
             "preset_session": false,
             "thinking": true,
+            "partial": true,
             "models": MODELS,
             "efforts": EFFORTS,
             "options": [],
@@ -1523,13 +1532,68 @@ mod tests {
             } else if v.get("fake").is_some() {
                 continue;
             }
-            evs.extend(on_line(&p, &v).1);
+            evs.extend(logged(on_line(&p, &v).1));
         }
         (evs, p)
     }
 
     fn kinds(evs: &[Value]) -> Vec<&str> {
         evs.iter().filter_map(|e| str_of(e, "kind")).collect()
+    }
+
+    /// The events the engine logs: `partial` ones only move the thread's live block.
+    fn logged(evs: Vec<Value>) -> Vec<Value> {
+        evs.into_iter().filter(|e| e["kind"] != "partial").collect()
+    }
+
+    /// Every chunk sends the thought or message so far as a `partial` event, growing, before the
+    /// final event of that stretch; no `partial` comes after its final event.
+    #[test]
+    fn chunks_stream_as_partial_before_the_final_event() {
+        let p = bare();
+        let mut evs = vec![];
+        for mut v in lines("acp_thinking") {
+            if v.get("fake").and_then(Value::as_str) == Some("result") {
+                v["id"] = json!(1);
+                v.as_object_mut().unwrap().remove("fake");
+            }
+            evs.extend(on_line(&p, &v).1);
+        }
+        let k: Vec<&str> = kinds(&evs)
+            .into_iter()
+            .filter(|k| *k != "context")
+            .collect();
+        assert_eq!(
+            k,
+            [
+                "partial",
+                "partial",
+                "partial",
+                "partial",
+                "thinking",
+                "tool",
+                "tool_result",
+                "partial",
+                "thinking",
+                "partial",
+                "text",
+                "finished"
+            ]
+        );
+        let parts: Vec<&Value> = evs.iter().filter(|e| e["kind"] == "partial").collect();
+        for w in parts[..4].windows(2) {
+            let (a, b) = (
+                w[0]["text"].as_str().unwrap(),
+                w[1]["text"].as_str().unwrap(),
+            );
+            assert!(b.starts_with(a) && b.len() > a.len(), "grows: {a:?} {b:?}");
+        }
+        assert!(parts[..5].iter().all(|e| e["block"] == "thinking"));
+        assert_eq!(parts[5]["block"], "text");
+        assert_eq!(parts[5]["text"], "None.");
+        // the stretch's final event holds what the last partial showed, trimmed
+        let th = evs.iter().find(|e| e["kind"] == "thinking").unwrap();
+        assert_eq!(th["text"], parts[3]["text"].as_str().unwrap().trim());
     }
 
     #[test]
@@ -1604,7 +1668,7 @@ mod tests {
                        "content": {"type": "text", "text": " "}})),
             json!({"jsonrpc": "2.0", "id": 1, "result": {"stopReason": "end_turn"}}),
         ] {
-            evs.extend(on_line(&p, &v).1);
+            evs.extend(logged(on_line(&p, &v).1));
         }
         assert_eq!(kinds(&evs), ["text", "thinking", "finished"]);
         assert_eq!(evs[1]["text"], "hmm");
@@ -1700,7 +1764,7 @@ mod tests {
         };
         let mut evs = vec![];
         for v in [chunk("m1", "Hel"), chunk("m1", "lo"), chunk("m2", "Bye")] {
-            evs.extend(on_line(&p, &v).1);
+            evs.extend(logged(on_line(&p, &v).1));
         }
         assert_eq!(kinds(&evs), ["text"]);
         assert_eq!(evs[0]["text"], "Hello");

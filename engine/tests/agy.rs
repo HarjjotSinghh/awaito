@@ -356,3 +356,56 @@ fn test_live_thinking() {
     assert!(kinds.contains(&"thinking"), "{evs:?}");
     a.shutdown();
 }
+
+/// One real agy turn: `View.partial` shows the chunks before their final event lands. Run with
+/// `AWAITO_LIVE_AGY=1 cargo test --test agy live_partial -- --ignored`.
+#[test]
+#[ignore]
+fn test_live_partial() {
+    if std::env::var("AWAITO_LIVE_AGY").as_deref() != Ok("1") {
+        eprintln!("set AWAITO_LIVE_AGY=1 to run");
+        return;
+    }
+    let b = Base::new();
+    let bin = std::env::var("AWAITO_AGY").unwrap_or_else(|_| "agy".into());
+    let a = Arc::new(AgyAdapter::new(AgyConfig {
+        bin: bin.into(),
+        stop_grace: 3.0,
+        ..AgyConfig::default()
+    }));
+    let dyn_a: Arc<dyn Adapter> = a.clone();
+    let eng = Engine::with_config(b.store.clone(), vec![dyn_a], EngineConfig::default()).unwrap();
+    let r = eng
+        .start(
+            "agy",
+            &b.proj,
+            "Write four short sentences about rivers. Do not run any commands.",
+            StartArgs::default().access(Access::Full),
+        )
+        .unwrap();
+    let count = |k: &str| {
+        b.store
+            .events(&r.id, None, None)
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == k)
+            .count()
+    };
+    let mut first: Option<(String, String, usize)> = None;
+    let start = std::time::Instant::now();
+    while !eng.wait(&r.id, 0.02) {
+        assert!(start.elapsed().as_secs() < 240, "turn did not end");
+        let v = serde_json::to_value(eng.view(&r.id).unwrap()).unwrap();
+        if first.is_none()
+            && let Some(t) = v["partial"]["text"].as_str()
+        {
+            let kind = v["partial"]["kind"].as_str().unwrap_or("").to_string();
+            first = Some((kind.clone(), t.to_string(), count(&kind)));
+        }
+    }
+    eprintln!("first partial: {first:?}");
+    let (_, _, finals_then) = first.expect("a partial showed mid-turn");
+    assert_eq!(finals_then, 0, "the partial came before its final event");
+    assert!(count("text") >= 1);
+    a.shutdown();
+}

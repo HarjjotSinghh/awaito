@@ -721,6 +721,12 @@ impl ThreadStore {
         }
     }
 
+    /// Tell the change hook `tid` changed without writing anything: the engine's in-memory thread
+    /// state (the block an agent is writing, `View.partial`) moved on.
+    pub fn notify(&self, tid: &str) {
+        self.changed(tid);
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }

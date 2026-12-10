@@ -172,6 +172,7 @@ impl FakeAdapter {
             "approvals": channel, "questions": channel,
             "usage_events": "structured", "status_authority": "protocol", "deterministic_turn_end": true,
             "resume": "cold", "sessions": true, "preset_session": o.preset_session, "thinking": true,
+            "partial": true,
             "models": ["fake-small", "fake-large"], "efforts": ["low", "high"],
             "options": o.options, "access": o.access,
         });

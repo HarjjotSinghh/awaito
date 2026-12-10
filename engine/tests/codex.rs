@@ -313,3 +313,109 @@ fn test_live_thinking() {
     eng.shutdown();
     a.shutdown();
 }
+
+#[test]
+fn fake_deltas_arrive_as_partials_before_each_final_event() {
+    let c = C::new();
+    let (tx, rx) = std::sync::mpsc::channel::<Value>();
+    let tx = std::sync::Mutex::new(tx);
+    let emit: awaito_engine::Emit = Arc::new(move |v| {
+        let _ = tx.lock().unwrap().send(v);
+    });
+    let spec = awaito_engine::RunSpec {
+        thread_id: "thr-partial".into(),
+        project_path: c.b.proj.clone(),
+        prompt: "Think about it, then run echo ok.".into(),
+        session: None,
+        model: None,
+        effort: None,
+        options: Default::default(),
+        access: Access::Supervised,
+        parent_thread_id: None,
+    };
+    c.a.start(spec, emit).unwrap();
+    let mut evs = vec![];
+    while let Ok(v) = rx.recv_timeout(std::time::Duration::from_secs(30)) {
+        let end = v["kind"] == "finished" || v["kind"] == "error";
+        evs.push(v);
+        if end {
+            break;
+        }
+    }
+    let mut last: Option<(String, String)> = None;
+    let mut finals = 0;
+    for e in &evs {
+        match e["kind"].as_str().unwrap() {
+            "partial" => {
+                let block = e["block"].as_str().unwrap().to_string();
+                let text = e["text"].as_str().unwrap().to_string();
+                if let Some((b, t)) = &last
+                    && *b == block
+                {
+                    assert!(text.starts_with(t.as_str()), "grows: {t:?} then {text:?}");
+                }
+                last = Some((block, text));
+            }
+            k @ ("thinking" | "text") => {
+                let (b, t) = last.take().expect("a partial came first");
+                assert_eq!(b, k);
+                assert_eq!(t.trim(), e["text"].as_str().unwrap().trim());
+                finals += 1;
+            }
+            _ => {}
+        }
+    }
+    assert!(finals >= 2, "{evs:?}");
+    c.a.shutdown();
+}
+
+/// One real turn through `codex app-server`: `View.partial` shows text before its final event.
+/// Run with `AWAITO_LIVE_CODEX=1 cargo test --test codex live_partial -- --ignored`.
+#[test]
+#[ignore]
+fn test_live_partial() {
+    if std::env::var("AWAITO_LIVE_CODEX").as_deref() != Ok("1") {
+        eprintln!("set AWAITO_LIVE_CODEX=1 to run");
+        return;
+    }
+    let b = Base::new();
+    let bin = std::env::var("AWAITO_CODEX").unwrap_or_else(|_| "codex".into());
+    let a = Arc::new(CodexAdapter::new(CodexConfig {
+        bin: bin.into(),
+        ..CodexConfig::default()
+    }));
+    let dyn_a: Arc<dyn Adapter> = a.clone();
+    let eng = Engine::with_config(b.store.clone(), vec![dyn_a], EngineConfig::default()).unwrap();
+    let r = eng
+        .start(
+            "codex",
+            &b.proj,
+            "Write four short sentences about rivers. Do not run any commands.",
+            StartArgs::default().access(Access::Full).effort("low"),
+        )
+        .unwrap();
+    let count = |k: &str| {
+        b.store
+            .events(&r.id, None, None)
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == k)
+            .count()
+    };
+    let mut first: Option<(String, String, usize)> = None;
+    while !eng.wait(&r.id, 0.02) {
+        let v = serde_json::to_value(eng.view(&r.id).unwrap()).unwrap();
+        if first.is_none()
+            && let Some(t) = v["partial"]["text"].as_str()
+        {
+            let kind = v["partial"]["kind"].as_str().unwrap_or("").to_string();
+            first = Some((kind.clone(), t.to_string(), count(&kind)));
+        }
+    }
+    eprintln!("first partial: {first:?}");
+    let (_, _, finals_then) = first.expect("a partial showed mid-turn");
+    assert_eq!(finals_then, 0, "the partial came before its final event");
+    assert!(count("text") >= 1);
+    eng.shutdown();
+    a.shutdown();
+}
