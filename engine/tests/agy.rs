@@ -83,6 +83,9 @@ fn capabilities_pass_check_caps() {
     let caps = check_caps(&c.a.capabilities(), Some(dyn_a)).unwrap();
     assert!(!caps.preset_session);
     assert!(caps.thinking);
+    // no native fork: a transcript fork needs no forker
+    assert!(c.a.forker().is_none());
+    assert_eq!(caps.fork, awaito_engine::ForkMode::Transcript);
     assert!(c.eng.agents().iter().any(|a| a.name == "agy"));
     let av = c.a.available().unwrap();
     assert!(av.ok);

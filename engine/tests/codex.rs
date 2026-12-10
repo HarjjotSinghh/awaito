@@ -443,7 +443,7 @@ fn fork_at_an_earlier_message_opens_thread_fork_with_its_last_turn() {
     );
     assert_eq!(
         f.forked_from,
-        Some(serde_json::json!({"threadId": r.id, "at": at}))
+        Some(serde_json::json!({"threadId": r.id, "at": at, "mode": "native"}))
     );
     assert_eq!(c.calls("thread/read")[0]["threadId"], THREAD);
     c.eng.send(&f.id, "third", SendArgs::default()).unwrap();

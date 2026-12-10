@@ -2102,6 +2102,38 @@ impl Adapter for ClaudeAdapter {
         Some(self)
     }
 
+    /// A session file under `<config>/projects/<slug of dir>/` whose first prompt holds
+    /// `first_prompt` (T3 Code may wrap it), newest first.
+    fn find_session(&self, dirs: &[String], first_prompt: &str) -> Option<String> {
+        let root = self.inner.config_dir().join("projects");
+        let mut hits: Vec<(std::time::SystemTime, String)> = vec![];
+        for d in dirs {
+            let Ok(rd) = fs::read_dir(root.join(slug(d))) else {
+                continue;
+            };
+            for e in rd.filter_map(Result::ok) {
+                let path = e.path();
+                if path.extension().and_then(|x| x.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                let Ok(f) = fs::File::open(&path) else {
+                    continue;
+                };
+                if first_session_prompt(BufReader::new(f))
+                    .is_some_and(|p| prompt_matches(&p, first_prompt))
+                    && let Some(id) = path.file_stem().and_then(|x| x.to_str())
+                {
+                    let t = e
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::UNIX_EPOCH);
+                    hits.push((t, id.to_string()));
+                }
+            }
+        }
+        hits.into_iter().max().map(|(_, id)| id)
+    }
+
     fn lister(&self) -> Option<&dyn Sessions> {
         Some(self)
     }
@@ -2263,6 +2295,22 @@ pub fn fork_args(from: &str, at: Option<&str>, new: &str) -> Vec<String> {
 
 /// A person's prompt in a claude session file line: a main-thread `user` line that is not a tool
 /// result, a meta line or a compaction summary.
+/// The first user prompt of a session file (read only up to it).
+pub fn first_session_prompt(r: impl BufRead) -> Option<String> {
+    r.lines()
+        .map_while(Result::ok)
+        .take(2000)
+        .filter_map(|l| serde_json::from_str::<Value>(&l).ok())
+        .find_map(|v| session_prompt(&v))
+}
+
+/// A session's first prompt matches the one Awaito sent: the same text, or that text inside it
+/// (a program in between may add its own lines around it).
+pub fn prompt_matches(found: &str, want: &str) -> bool {
+    let (f, w) = (found.trim(), want.trim());
+    !w.is_empty() && (f == w || f.contains(w))
+}
+
 fn session_prompt(v: &Value) -> Option<String> {
     let flag = |k: &str| v.get(k).and_then(Value::as_bool) == Some(true);
     if str_of(v, "type") != Some("user")

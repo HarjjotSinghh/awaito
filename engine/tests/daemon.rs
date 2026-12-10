@@ -713,7 +713,10 @@ fn fork_answers_over_the_socket() {
     let new = res["threadId"].as_str().unwrap().to_string();
     assert_ne!(new, tid);
     let v = c.status_until(&new, "idle");
-    assert_eq!(v["forkedFrom"], json!({"threadId": tid, "at": at}));
+    assert_eq!(
+        v["forkedFrom"],
+        json!({"threadId": tid, "at": at, "mode": "native"})
+    );
     assert_eq!(v["lastAgent"], json!("echo: one"));
     let tip = c.ok("fork", json!({"threadId": tid}));
     assert!(tip["threadId"].is_string());

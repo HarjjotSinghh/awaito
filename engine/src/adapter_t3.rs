@@ -17,6 +17,9 @@
 //! - No stop and no interrupt: the CLI has no verb for them, so `stop` is refused and the turn goes on.
 //!   T3 Code stops it.
 //! - No session list: T3's own threads stay on the watcher's sweep (`core/t3_adapter.py`).
+//! - Fork (`fork: transcript`): `branch` reads the thread's `providerInstanceId` from `thread show`.
+//!   A thread on Claude Code or Codex forks that agent's session (the engine finds it by the first
+//!   prompt); any other provider forks from the transcript, on the same provider.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -29,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::adapter::{Adapter, AdapterError, Answer, Availability, Emit, Respond, RunSpec};
+use crate::adapter::{Adapter, AdapterError, Answer, Availability, Branch, Emit, Respond, RunSpec};
 use crate::sync::lock;
 use crate::time::{now, parse_iso};
 
@@ -569,9 +572,56 @@ impl Inner {
     }
 }
 
+/// The agent whose session backs a T3 thread on provider instance `pid`. T3 names instances after
+/// their provider (`claudeAgent`, `claudeAgent_work`, `codex`, ...).
+pub fn t3_backing_agent(pid: &str) -> Option<&'static str> {
+    let p = pid.to_ascii_lowercase();
+    if p.starts_with("claude") {
+        Some("claude")
+    } else if p.starts_with("codex") {
+        Some("codex")
+    } else {
+        None
+    }
+}
+
+/// How to fork a T3 thread, from its `thread show --json`: natively on the backing agent (in the
+/// project folder or the thread's worktree), else from the transcript on the same provider.
+pub fn t3_branch(show: &Value, project_path: &str) -> Branch {
+    let th = show.get("thread").cloned().unwrap_or(Value::Null);
+    let pid = str_of(&th, "providerInstanceId").unwrap_or("");
+    if let Some(agent) = t3_backing_agent(pid) {
+        let mut dirs = vec![project_path.to_string()];
+        if let Some(w) = str_of(&th, "worktreePath").filter(|w| !w.is_empty() && *w != project_path)
+        {
+            dirs.push(w.to_string());
+        }
+        return Branch::Native {
+            agent: agent.into(),
+            dirs,
+        };
+    }
+    let mut options = serde_json::Map::new();
+    if !pid.is_empty() {
+        options.insert("provider".into(), json!(pid));
+    }
+    Branch::Transcript { options }
+}
+
 impl Adapter for T3Adapter {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn branch(&self, _thread_id: &str, session: &str, project_path: &str) -> Option<Branch> {
+        let v = self
+            .inner
+            .call(
+                &["thread", "show", session, "--messages", "1", "--json"],
+                None,
+            )
+            .ok()?;
+        Some(t3_branch(&v, project_path))
     }
 
     fn capabilities(&self) -> Value {
@@ -579,7 +629,8 @@ impl Adapter for T3Adapter {
             "version": 1,
             "send_modes": ["queue"],
             "interrupt": [],
-            "fork": "none",
+            // a thread on Claude Code or Codex forks their session; others fork from the transcript
+            "fork": "transcript",
             "resume": "warm",
             // T3's own approvals and questions show as not_resumable requests: answered in T3 Code
             "approvals": "hook",
@@ -736,5 +787,58 @@ mod tests {
             Some(json!({"threadId": "t"}))
         );
         assert_eq!(parse_json("nothing"), None);
+    }
+}
+
+#[cfg(test)]
+mod fork_tests {
+    use super::*;
+
+    #[test]
+    fn t3_providers_map_to_the_agent_that_backs_them() {
+        assert_eq!(t3_backing_agent("claudeAgent"), Some("claude"));
+        assert_eq!(t3_backing_agent("claudeAgent_work"), Some("claude"));
+        assert_eq!(t3_backing_agent("Codex"), Some("codex"));
+        assert_eq!(t3_backing_agent("gemini"), None);
+        assert_eq!(t3_backing_agent(""), None);
+    }
+
+    #[test]
+    fn a_t3_thread_branches_natively_or_from_its_transcript() {
+        let show = |pid: Value, wt: Value| json!({"thread": {"providerInstanceId": pid, "worktreePath": wt}, "messages": []});
+        assert_eq!(
+            t3_branch(&show(json!("claudeAgent"), json!(null)), "/p"),
+            Branch::Native {
+                agent: "claude".into(),
+                dirs: vec!["/p".into()]
+            }
+        );
+        assert_eq!(
+            t3_branch(&show(json!("codex"), json!("/wt/a")), "/p"),
+            Branch::Native {
+                agent: "codex".into(),
+                dirs: vec!["/p".into(), "/wt/a".into()]
+            }
+        );
+        // a worktree that is the project folder is listed once
+        assert_eq!(
+            t3_branch(&show(json!("codex"), json!("/p")), "/p"),
+            Branch::Native {
+                agent: "codex".into(),
+                dirs: vec!["/p".into()]
+            }
+        );
+        let mut provider = serde_json::Map::new();
+        provider.insert("provider".into(), json!("gemini"));
+        assert_eq!(
+            t3_branch(&show(json!("gemini"), json!(null)), "/p"),
+            Branch::Transcript { options: provider }
+        );
+        assert_eq!(
+            t3_branch(&json!({}), "/p"),
+            Branch::Transcript {
+                options: serde_json::Map::new()
+            }
+        );
     }
 }

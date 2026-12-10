@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use awaito_engine::fake::{Call, FakeAdapter};
 use awaito_engine::{
-    Access, Engine, EngineError, ErrorCode, ForkPoint, Patch, Record, SendArgs, StartArgs, Status,
+    Access, Adapter, AdapterError, Availability, Branch, Emit, Engine, EngineError, ErrorCode,
+    ForkPoint, Patch, Record, RunSpec, SendArgs, StartArgs, Status,
 };
 use common::{Base, dyn_a, fake};
 use serde_json::{Value, json};
@@ -110,7 +111,10 @@ fn a_fork_mid_thread_copies_the_turns_up_to_that_message() {
     assert_eq!(f.access, Access::Full);
     assert_eq!(f.turns, 2);
     assert_eq!(f.last_agent, "echo: two");
-    assert_eq!(f.forked_from, Some(json!({"threadId": r.id, "at": at})));
+    assert_eq!(
+        f.forked_from,
+        Some(json!({"threadId": r.id, "at": at, "mode": "native"}))
+    );
     assert!(f.session.as_deref().unwrap().starts_with("fake-fork-"));
     let view = serde_json::to_value(&f).unwrap();
     assert_eq!(view["forkedFrom"]["threadId"], r.id.as_str());
@@ -150,7 +154,10 @@ fn a_fork_at_the_tip_or_in_the_last_turn_keeps_everything() {
     let r = t.thread(&["one", "two"], StartArgs::default());
     let f = t.eng.fork(&r.id, None, None).unwrap();
     assert_eq!(t.user_texts(&f.id), ["one", "two"]);
-    assert_eq!(f.forked_from, Some(json!({"threadId": r.id, "at": null})));
+    assert_eq!(
+        f.forked_from,
+        Some(json!({"threadId": r.id, "at": null, "mode": "native"}))
+    );
     let at = t.text_seq(&r.id, "echo: two");
     let g = t.eng.fork(&r.id, Some(at), None).unwrap();
     assert_eq!(t.user_texts(&g.id), ["one", "two"]);
@@ -259,4 +266,323 @@ fn agents_without_fork_or_with_tip_only_refuse() {
     );
     let f = tip.eng.fork(&r.id, None, None).unwrap();
     assert_eq!(tip.user_texts(&f.id), ["one", "two"]);
+}
+
+#[test]
+fn a_transcript_fork_starts_fresh_with_the_conversation_once() {
+    let t = T::with_fork("transcript");
+    let args = StartArgs::default()
+        .model("fake-large")
+        .access(Access::Full);
+    let r = t.thread(&["one", "tool:Grep two", "three"], args);
+    let at = t.text_seq(&r.id, "echo: tool:Grep two");
+    let f = t.eng.fork(&r.id, Some(at), None).unwrap();
+    assert_eq!(
+        f.forked_from,
+        Some(json!({"threadId": r.id, "at": at, "mode": "transcript"}))
+    );
+    assert_eq!(f.session, None);
+    assert_eq!(f.agent, r.agent);
+    assert_eq!(f.model.as_deref(), Some("fake-large"));
+    assert_eq!(f.access, Access::Full);
+    assert!(t.fork_calls().is_empty(), "no native fork for a transcript");
+    assert_eq!(t.events(&f.id).last().unwrap()["mode"], "transcript");
+
+    t.eng.send(&f.id, "after", SendArgs::default()).unwrap();
+    let f2 = t.wait(&f.id);
+    assert!(f2.session.as_deref().is_some_and(|s| !s.is_empty()));
+    let starts: Vec<Call> = t
+        .fake
+        .calls()
+        .into_iter()
+        .filter(|c| matches!(c, Call::Start { thread, .. } if *thread == f.id))
+        .collect();
+    let [Call::Start { prompt, model, .. }] = &starts[..] else {
+        panic!("one fresh start, got {starts:?}");
+    };
+    assert_eq!(model.as_deref(), Some("fake-large"));
+    assert!(prompt.starts_with("This thread is a fork"), "{prompt}");
+    assert!(prompt.contains("User: one\nAgent: echo: one"), "{prompt}");
+    assert!(prompt.contains("[tool Grep: Running Grep]"), "{prompt}");
+    assert!(!prompt.contains("three"), "the cut drops turn 3: {prompt}");
+    assert!(prompt.ends_with("New message:\nafter"), "{prompt}");
+    // the log keeps only what the person wrote
+    assert_eq!(t.user_texts(&f.id), ["one", "tool:Grep two", "after"]);
+
+    // later turns resume the new session with the plain message
+    t.eng.send(&f.id, "again", SendArgs::default()).unwrap();
+    t.wait(&f.id);
+    let send = t
+        .fake
+        .calls()
+        .into_iter()
+        .rfind(|c| c.kind() == "send")
+        .unwrap();
+    assert_eq!(
+        send,
+        Call::Send {
+            thread: f.id.clone(),
+            prompt: "again".into(),
+            session: f2.session.clone(),
+        }
+    );
+}
+
+#[test]
+fn an_old_record_with_fork_none_uses_the_agents_transcript_fork() {
+    let t = T::with_fork("transcript");
+    let r = t.thread(&["one"], StartArgs::default());
+    // the record kept the capabilities of an older adapter
+    let mut caps = r.capabilities.clone().unwrap_or_else(|| json!({}));
+    caps["fork"] = json!("none");
+    t.b.store
+        .update(
+            &r.id,
+            Patch {
+                capabilities: Some(Some(caps)),
+                ..Patch::default()
+            },
+        )
+        .unwrap();
+    let f = t.eng.fork(&r.id, None, None).unwrap();
+    assert_eq!(f.forked_from.unwrap()["mode"], "transcript");
+}
+
+#[test]
+fn the_preamble_keeps_the_newest_turns_within_the_cap() {
+    use awaito_engine::engine::fork_preamble;
+    let ev = |kind: &str, text: &str| json!({"kind": kind, "text": text});
+    let mut events = vec![];
+    for i in 0..5 {
+        events.push(ev("user", &format!("question {i}")));
+        events.push(json!({"kind": "tool", "name": "Bash", "summary": "ls\n  -la"}));
+        events.push(json!({"kind": "text", "text": "sub", "parent": "task-1"}));
+        events.push(ev("text", &format!("answer {i} {}", "x".repeat(50))));
+        events.push(json!({"kind": "finished"}));
+    }
+    let all = fork_preamble(&events, 60_000);
+    assert!(all.contains("User: question 0\n[tool Bash: ls -la]\nAgent: answer 0"));
+    assert!(!all.contains("sub"), "subagent text stays out");
+    assert!(!all.contains("cut"), "{all}");
+    assert!(all.ends_with("</conversation>\n\nNew message:\n"));
+
+    let turn = all.find("User: question 4").map(|i| &all[i..]).unwrap();
+    let one_turn = turn.find("</conversation>").unwrap();
+    let small = fork_preamble(&events, one_turn * 2 + 4);
+    assert!(small.contains("[3 older turns were cut"), "{small}");
+    assert!(small.contains("question 3") && small.contains("question 4"));
+    assert!(!small.contains("question 2"));
+
+    let tiny = fork_preamble(&events, 20);
+    assert!(tiny.contains("[4 older turns were cut"), "{tiny}");
+    assert!(tiny.contains("[...] "), "{tiny}");
+    assert!(
+        !tiny.contains("question 4"),
+        "only the newest turn's end: {tiny}"
+    );
+
+    assert_eq!(fork_preamble(&[json!({"kind": "finished"})], 100), "");
+}
+
+/// A stand-in for T3 Code: a fake whose threads run on another agent's session.
+struct Wrapper {
+    inner: Arc<FakeAdapter>,
+    branch: Option<Branch>,
+    /// the session `find_session` hands back when the first prompt is "one"
+    found: Option<String>,
+    seen: std::sync::Mutex<Vec<(Vec<String>, String)>>,
+}
+
+impl Adapter for Wrapper {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+    fn capabilities(&self) -> Value {
+        self.inner.capabilities()
+    }
+    fn available(&self) -> Result<Availability, AdapterError> {
+        self.inner.available()
+    }
+    fn start(&self, spec: RunSpec, emit: Emit) -> Result<(), AdapterError> {
+        self.inner.start(spec, emit)
+    }
+    fn send(&self, spec: RunSpec, emit: Emit) -> Result<(), AdapterError> {
+        self.inner.send(spec, emit)
+    }
+    fn stop(&self, thread_id: &str, session: Option<&str>) -> Result<bool, AdapterError> {
+        self.inner.stop(thread_id, session)
+    }
+    fn is_running(&self, thread_id: &str) -> bool {
+        self.inner.is_running(thread_id)
+    }
+    fn forker(&self) -> Option<&dyn awaito_engine::Fork> {
+        self.inner.forker()
+    }
+    fn steerer(&self) -> Option<&dyn awaito_engine::Steer> {
+        self.inner.steerer()
+    }
+    fn interrupter(&self) -> Option<&dyn awaito_engine::Interrupt> {
+        self.inner.interrupter()
+    }
+    fn responder(&self) -> Option<&dyn awaito_engine::Respond> {
+        self.inner.responder()
+    }
+    fn lister(&self) -> Option<&dyn awaito_engine::Sessions> {
+        self.inner.lister()
+    }
+    fn branch(&self, _thread_id: &str, _session: &str, _project_path: &str) -> Option<Branch> {
+        self.branch.clone()
+    }
+    fn find_session(&self, dirs: &[String], first_prompt: &str) -> Option<String> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push((dirs.to_vec(), first_prompt.to_string()));
+        self.found.clone().filter(|_| first_prompt == "one")
+    }
+}
+
+struct Backed {
+    b: Base,
+    t3: Arc<FakeAdapter>,
+    native: Arc<FakeAdapter>,
+    finder: Arc<Wrapper>,
+    eng: Engine,
+}
+
+impl Backed {
+    fn new(branch: Option<Branch>, found: Option<&str>) -> Backed {
+        let b = Base::new();
+        let t3 = fake("t3");
+        t3.caps.lock().unwrap()["fork"] = json!("transcript");
+        let native = fake("fake");
+        let w3 = Arc::new(Wrapper {
+            inner: t3.clone(),
+            branch,
+            found: None,
+            seen: Default::default(),
+        });
+        let finder = Arc::new(Wrapper {
+            inner: native.clone(),
+            branch: None,
+            found: found.map(String::from),
+            seen: Default::default(),
+        });
+        let eng = Engine::new(
+            b.store.clone(),
+            vec![w3 as Arc<dyn Adapter>, finder.clone() as Arc<dyn Adapter>],
+        )
+        .unwrap();
+        Backed {
+            b,
+            t3,
+            native,
+            finder,
+            eng,
+        }
+    }
+
+    fn thread(&self, prompts: &[&str]) -> Record {
+        let r = self
+            .eng
+            .start("t3", &self.b.proj, prompts[0], StartArgs::default())
+            .unwrap();
+        assert!(self.eng.wait(&r.id, 5.0));
+        for p in &prompts[1..] {
+            self.eng.send(&r.id, p, SendArgs::default()).unwrap();
+            assert!(self.eng.wait(&r.id, 5.0));
+        }
+        self.b.store.get(&r.id).unwrap().unwrap()
+    }
+
+    fn seq_of(&self, tid: &str, text: &str) -> i64 {
+        self.b
+            .store
+            .events(tid, None, None)
+            .unwrap()
+            .into_iter()
+            .find(|e| e["kind"] == "text" && e["text"] == text)
+            .and_then(|e| e["seq"].as_i64())
+            .unwrap()
+    }
+}
+
+#[test]
+fn a_t3_thread_on_a_forkable_agent_forks_that_agents_session() {
+    let native = Branch::Native {
+        agent: "fake".into(),
+        dirs: vec!["/work/tree".into()],
+    };
+    let t = Backed::new(Some(native), Some("native-1"));
+    let r = t.thread(&["one", "two"]);
+    let at = t.seq_of(&r.id, "echo: one");
+    let f = t.eng.fork(&r.id, Some(at), None).unwrap();
+    assert_eq!(f.agent, "fake");
+    assert!(f.session.as_deref().unwrap().starts_with("fake-fork-"));
+    assert_eq!(
+        f.forked_from,
+        Some(json!({"threadId": r.id, "at": at, "mode": "native"}))
+    );
+    assert_eq!(f.turns, 1);
+    assert_eq!(
+        t.finder.seen.lock().unwrap()[..],
+        [(vec!["/work/tree".to_string()], "one".to_string())]
+    );
+    let forks: Vec<Call> = t
+        .native
+        .calls()
+        .into_iter()
+        .filter(|c| c.kind() == "fork")
+        .collect();
+    assert_eq!(
+        forks,
+        [Call::Fork {
+            thread: r.id.clone(),
+            session: "native-1".into(),
+            at: Some(ForkPoint {
+                seq: at,
+                kept: 1,
+                dropped: 1,
+                next_prompt: Some("two".into()),
+            }),
+        }]
+    );
+    assert!(!t.t3.calls().iter().any(|c| c.kind() == "fork"));
+    // the fork's turns run on that agent, in Awaito
+    t.eng.send(&f.id, "after", SendArgs::default()).unwrap();
+    assert!(t.eng.wait(&f.id, 5.0));
+    assert!(
+        t.native
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::Send { thread, .. } if *thread == f.id))
+    );
+}
+
+#[test]
+fn a_t3_thread_without_a_native_session_falls_back_to_the_transcript() {
+    let native = Branch::Native {
+        agent: "fake".into(),
+        dirs: vec![],
+    };
+    // no session file matches the thread's first prompt
+    let t = Backed::new(Some(native), None);
+    let r = t.thread(&["one"]);
+    let f = t.eng.fork(&r.id, None, None).unwrap();
+    assert_eq!(f.agent, "t3");
+    assert_eq!(f.session, None);
+    assert_eq!(f.forked_from.unwrap()["mode"], "transcript");
+    assert!(!t.native.calls().iter().any(|c| c.kind() == "fork"));
+
+    // another provider: a transcript fork that keeps the provider for its first start
+    let mut options = serde_json::Map::new();
+    options.insert("provider".into(), json!("gemini"));
+    let t = Backed::new(Some(Branch::Transcript { options }), None);
+    let r = t.thread(&["one"]);
+    let f = t.eng.fork(&r.id, None, None).unwrap();
+    assert_eq!(
+        f.forked_from,
+        Some(json!({"threadId": r.id, "at": null, "mode": "transcript",
+                    "options": {"provider": "gemini"}}))
+    );
 }

@@ -255,7 +255,7 @@ pub fn check_caps(caps: &Value, adapter: Option<&dyn Adapter>) -> Result<Capabil
         if !strs(&out["interrupt"]).is_empty() && a.interrupter().is_none() {
             missing.push("interrupt");
         }
-        if out["fork"] != "none" && a.forker().is_none() {
+        if (out["fork"] == "tip" || out["fork"] == "checkpoint") && a.forker().is_none() {
             missing.push("fork");
         }
         if (out["approvals"] != "none" || out["questions"] != "none") && a.responder().is_none() {

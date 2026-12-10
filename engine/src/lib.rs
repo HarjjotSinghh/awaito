@@ -23,7 +23,7 @@ pub mod time;
 pub mod types;
 
 pub use adapter::{
-    Adapter, AdapterError, Answer, Availability, Emit, Fork, ForkPoint, Interrupt, Respond,
+    Adapter, AdapterError, Answer, Availability, Branch, Emit, Fork, ForkPoint, Interrupt, Respond,
     RunSpec, SessionInfo, Sessions, Steer, Waiting, fork_cut,
 };
 pub use adapter_agy::{AgyAdapter, AgyConfig};

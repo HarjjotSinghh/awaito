@@ -1184,7 +1184,7 @@ impl Adapter for AgyAdapter {
             "version": 1,
             "send_modes": [],
             "interrupt": ["soft", "hard"],
-            "fork": "none",
+            "fork": "transcript",
             "resume": "cold",
             "approvals": "protocol",
             "questions": "none",

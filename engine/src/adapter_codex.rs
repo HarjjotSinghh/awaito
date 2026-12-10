@@ -1732,6 +1732,38 @@ impl Adapter for CodexAdapter {
     fn forker(&self) -> Option<&dyn Fork> {
         Some(self)
     }
+
+    /// A rollout in one of `dirs` whose first prompt (its title) matches `first_prompt`, newest
+    /// first.
+    fn find_session(&self, dirs: &[String], first_prompt: &str) -> Option<String> {
+        let want: Vec<String> = dirs.iter().map(|d| realpath(d)).collect();
+        let mut files = vec![];
+        rollouts(&self.inner.codex_home().join("sessions"), &mut files, 0);
+        files
+            .iter()
+            .filter_map(|p| self.inner.read_cached(p))
+            .filter(|i| want.contains(&realpath(&i.project_path)))
+            .filter(|i| {
+                i.title
+                    .as_deref()
+                    .is_some_and(|t| title_matches(t, first_prompt))
+            })
+            .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
+            .map(|i| i.session)
+    }
+}
+
+/// A rollout's title (its first prompt, cut to 80 characters) matches the prompt Awaito sent.
+pub fn title_matches(title: &str, want: &str) -> bool {
+    let (t, w) = (title.trim(), want.trim());
+    if w.is_empty() || t.is_empty() {
+        return false;
+    }
+    if t == cut(w, 80) || t.contains(w) {
+        return true;
+    }
+    let stem = t.trim_end_matches('…');
+    t.ends_with('…') && !stem.is_empty() && w.starts_with(stem)
 }
 
 /// The session a fork holds until its first turn: `fork:<source thread>` for the tip, or
@@ -2775,5 +2807,25 @@ mod tests {
             "{evs:?}"
         );
         assert!(lock(&p.st).partial.is_none(), "cleared on item/completed");
+    }
+}
+
+#[cfg(test)]
+mod find_tests {
+    use super::*;
+
+    #[test]
+    fn rollout_titles_match_the_first_prompt() {
+        assert!(title_matches(
+            "fix the pricing page",
+            "fix the pricing page"
+        ));
+        assert!(title_matches("<ctx> fix it", "fix it"));
+        let long = "word ".repeat(40);
+        assert!(title_matches(&cut(long.trim(), 80), long.trim()));
+        assert!(title_matches("fix the pri…", "fix the pricing page"));
+        assert!(!title_matches("fix the pricing page", "something else"));
+        assert!(!title_matches("anything", " "));
+        assert!(!title_matches("…", "x"));
     }
 }

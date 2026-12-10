@@ -13,7 +13,8 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::adapter::{
-    Adapter, AdapterError, Answer, Availability, Emit, ForkPoint, RunSpec, SessionInfo, Sessions,
+    Adapter, AdapterError, Answer, Availability, Branch, Emit, ForkPoint, RunSpec, SessionInfo,
+    Sessions,
 };
 use crate::caps::{Capabilities, CapsError, ENGINE_OPTIONS, check_caps, refine_caps};
 use crate::health;
@@ -399,6 +400,117 @@ fn text_of(v: Option<&Value>) -> Option<String> {
 
 fn chars(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
+}
+
+/// One fork in the making: the source, its log, where it is cut.
+struct Fork<'a> {
+    rec: &'a Record,
+    events: &'a [Value],
+    cut: &'a ForkCut,
+    at: Option<i64>,
+    cid: Option<&'a str>,
+}
+
+/// How much of a transcript fork's conversation its first turn gets, in characters.
+pub const FORK_CONTEXT_CHARS: usize = 60_000;
+
+/// A transcript fork waiting for its first turn: `forkedFrom.mode` is `transcript` and no agent
+/// session exists yet. That turn starts a fresh session with `fork_preamble` before the message.
+pub fn transcript_pending(rec: &Record) -> bool {
+    rec.session.as_deref().is_none_or(str::is_empty)
+        && rec
+            .forked_from
+            .as_ref()
+            .and_then(|f| f.get("mode"))
+            .and_then(Value::as_str)
+            == Some("transcript")
+}
+
+/// The context a transcript fork's first turn opens with: the conversation in `events` as plain
+/// text (user and agent messages, one line per tool call), newest turns kept within `cap`
+/// characters. Empty when there is no conversation.
+pub fn fork_preamble(events: &[Value], cap: usize) -> String {
+    let one_line =
+        |s: &str, n: usize| chars(&s.split_whitespace().collect::<Vec<_>>().join(" "), n);
+    let mut turns: Vec<String> = vec![];
+    for e in events {
+        if e.get("parent").is_some_and(|p| !p.is_null()) {
+            continue; // a subagent's work; its result reaches the main agent's reply
+        }
+        let line = match e.get("kind").and_then(Value::as_str) {
+            Some("user") => {
+                let Some(t) = text_of(e.get("text")) else {
+                    continue;
+                };
+                if starts_turn(e) {
+                    turns.push(String::new());
+                    format!("User: {}", t.trim())
+                } else {
+                    format!("User (while the agent worked): {}", t.trim())
+                }
+            }
+            Some("text") => match text_of(e.get("text")) {
+                Some(t) => format!("Agent: {}", t.trim()),
+                None => continue,
+            },
+            Some("tool") => {
+                let name = e.get("name").and_then(Value::as_str).unwrap_or("tool");
+                match e
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    Some(sm) => format!("[tool {name}: {}]", one_line(sm, 200)),
+                    None => format!("[tool {name}]"),
+                }
+            }
+            _ => continue,
+        };
+        if turns.is_empty() {
+            turns.push(String::new());
+        }
+        let cur = turns.last_mut().expect("a turn");
+        cur.push_str(&line);
+        cur.push('\n');
+    }
+    if turns.is_empty() {
+        return String::new();
+    }
+    let mut kept: Vec<String> = vec![];
+    let mut size = 0;
+    for t in turns.iter().rev() {
+        let n = t.chars().count() + 1;
+        if size + n > cap {
+            break;
+        }
+        size += n;
+        kept.push(t.clone());
+    }
+    if kept.is_empty() {
+        // the newest turn alone is over the cap: keep its end
+        let t = turns.last().expect("a turn");
+        let skip = t.chars().count().saturating_sub(cap);
+        kept.push(format!(
+            "[...] {}",
+            t.chars().skip(skip).collect::<String>()
+        ));
+    }
+    let dropped = turns.len() - kept.len();
+    kept.reverse();
+    let mut out = String::from(
+        "This thread is a fork of an earlier conversation, which this session has not seen. \
+         Here it is for context. Do not redo the work it describes; carry on from where it ends.\n\n\
+         <conversation>\n",
+    );
+    if dropped > 0 {
+        out.push_str(&format!(
+            "[{dropped} older turn{} cut to keep this short]\n\n",
+            if dropped == 1 { " was" } else { "s were" }
+        ));
+    }
+    out.push_str(&kept.join("\n"));
+    out.push_str("</conversation>\n\nNew message:\n");
+    out
 }
 
 /// A `user` event that starts a turn (a steer folds into the running one).
@@ -1233,7 +1345,10 @@ impl Engine {
         if mode == Some(SendMode::Restart) {
             return Err(bad_request("send mode restart is reserved for M4"));
         }
+        // a transcript fork's first turn starts a fresh session; the conversation goes with it
+        let fresh = !busy && transcript_pending(&rec);
         if rec.session.as_deref().is_none_or(str::is_empty)
+            && !fresh
             && !(rec.status == Status::Starting && mode == Some(SendMode::Queue))
         {
             return Err(bad_request("thread has no agent session to continue"));
@@ -1319,6 +1434,12 @@ impl Engine {
             }
         };
         self.arm(tid);
+        let preamble = if fresh {
+            let events = self.0.store.events(tid, None, None).unwrap_or_default();
+            fork_preamble(&events, FORK_CONTEXT_CHARS)
+        } else {
+            String::new()
+        };
         let mut ev = json!({"kind": "user", "text": text});
         if let Some(m) = mode {
             ev["mode"] = json!(m);
@@ -1333,6 +1454,17 @@ impl Engine {
             ev["access"] = json!(x);
         }
         let _ = self.0.store.append(tid, ev);
+        if fresh {
+            // start options the source thread had (a T3 provider) and the send did not override
+            let mut opts = opts;
+            let from = rec.forked_from.as_ref().and_then(|f| f.get("options"));
+            for (k, v) in from.and_then(Value::as_object).into_iter().flatten() {
+                opts.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+            let spec = self.spec(&rec, &format!("{preamble}{text}"), opts);
+            self.run(|s, e| a.start(s, e), spec)?;
+            return self.reload(tid);
+        }
         let spec = self.spec(&rec, text, opts);
         self.run(|s, e| a.send(s, e), spec)?;
         self.reload(tid)
@@ -1944,11 +2076,18 @@ impl Engine {
             ));
         }
         let a = self.adapter_named(&rec.agent)?;
-        let mode = self.caps_for(&rec).fork;
-        let forker = a
-            .forker()
-            .filter(|_| mode != ForkMode::None)
-            .ok_or_else(|| bad_request(format!("{} cannot fork a conversation", rec.agent)))?;
+        // a record keeps the capabilities of its first turn; a transcript fork the adapter gained
+        // since then still counts
+        let mode = match self.caps_for(&rec).fork {
+            ForkMode::None => self.caps_of(&rec.agent).fork,
+            m => m,
+        };
+        if mode == ForkMode::None {
+            return Err(bad_request(format!(
+                "{} cannot fork a conversation",
+                rec.agent
+            )));
+        }
         if rec.status.is_busy() {
             return Err(err(
                 ErrorCode::Busy,
@@ -1958,28 +2097,89 @@ impl Engine {
                 ),
             ));
         }
-        let Some(session) = rec.session.clone().filter(|s| !s.is_empty()) else {
-            return Err(bad_request("this thread has no agent session to fork yet"));
-        };
+        let session = rec.session.clone().filter(|s| !s.is_empty());
         let events = self.0.store.events(tid, None, None).map_err(store_err)?;
         let cut = fork_cut_of(&events, at)?;
-        if cut.point.is_some() && mode == ForkMode::Tip {
-            return Err(bad_request(format!(
-                "{} can fork only from its latest message",
-                rec.agent
-            )));
+        let fork = Fork {
+            rec: &rec,
+            events: &events,
+            cut: &cut,
+            at,
+            cid,
+        };
+        if mode != ForkMode::Transcript {
+            let forker = a
+                .forker()
+                .ok_or_else(|| bad_request(format!("{} cannot fork a conversation", rec.agent)))?;
+            let Some(session) = session else {
+                return Err(bad_request("this thread has no agent session to fork yet"));
+            };
+            if cut.point.is_some() && mode == ForkMode::Tip {
+                return Err(bad_request(format!(
+                    "{} can fork only from its latest message",
+                    rec.agent
+                )));
+            }
+            let new_session = forker
+                .fork(tid, &session, cut.point.as_ref())
+                .map_err(adapter_err)?;
+            return self.fork_create(&fork, &rec.agent, Some(new_session), None);
         }
-        let new_session = forker
-            .fork(tid, &session, cut.point.as_ref())
-            .map_err(adapter_err)?;
-        let kept = &events[..cut.end];
+        let mut options = Map::new();
+        if let Some(s) = &session {
+            match a.branch(tid, s, &rec.project.path) {
+                Some(Branch::Native { agent, dirs }) => {
+                    if let Some((agent, new_session)) = self.fork_backing(&fork, &agent, &dirs) {
+                        return self.fork_create(&fork, &agent, Some(new_session), None);
+                    }
+                }
+                Some(Branch::Transcript { options: o }) => options = o,
+                None => {}
+            }
+        }
+        self.fork_create(&fork, &rec.agent, None, Some(options))
+    }
+
+    /// The session of `agent` that backs a thread of another agent (T3 Code runs Claude Code and
+    /// Codex), forked at the same point. None when that agent is missing, cannot fork there, or
+    /// has no session whose first prompt is the thread's: the caller forks from the transcript.
+    fn fork_backing(&self, f: &Fork, agent: &str, dirs: &[String]) -> Option<(String, String)> {
+        let target = self.adapter_named(agent).ok()?;
+        let mode = self.caps_of(agent).fork;
+        let ok = match mode {
+            ForkMode::Checkpoint => true,
+            ForkMode::Tip => f.cut.point.is_none(),
+            _ => false,
+        };
+        let forker = target.forker().filter(|_| ok)?;
+        let first = f
+            .events
+            .iter()
+            .find(|e| starts_turn(e))
+            .and_then(|e| text_of(e.get("text")))?;
+        let native = target.find_session(dirs, &first)?;
+        let new = forker.fork(&f.rec.id, &native, f.cut.point.as_ref()).ok()?;
+        Some((agent.to_string(), new))
+    }
+
+    /// The new thread of a fork on `agent`: a native fork with `session`, or a transcript fork
+    /// (`options` set) whose first turn gets the conversation as text.
+    fn fork_create(
+        &self,
+        f: &Fork,
+        agent: &str,
+        session: Option<String>,
+        options: Option<Map<String, Value>>,
+    ) -> Result<Record, EngineError> {
+        let (rec, tid, at) = (f.rec, f.rec.id.as_str(), f.at);
+        let kept = &f.events[..f.cut.end];
         let last = |kind: &str| {
             kept.iter()
                 .rev()
                 .filter(|e| e.get("kind").and_then(Value::as_str) == Some(kind))
                 .find_map(|e| text_of(e.get("text")))
         };
-        let receipts = match cid {
+        let receipts = match f.cid {
             Some(c) => crate::store::Receipts::default().with(c, "fork"),
             None => crate::store::Receipts::default(),
         };
@@ -1988,22 +2188,33 @@ impl Engine {
         } else {
             format!("Fork of {}", rec.title)
         };
+        let mode = if options.is_some() {
+            "transcript"
+        } else {
+            "native"
+        };
+        let mut from = json!({"threadId": tid, "at": at, "mode": mode});
+        if let Some(o) = options.filter(|o| !o.is_empty()) {
+            from["options"] = Value::Object(o);
+        }
+        // another agent's thread: the source's capabilities and version are not this agent's
+        let same = agent == rec.agent;
         let new = crate::store::NewThread {
             title: Some(title),
             prompt: last("user"),
             model: rec.model.clone(),
             effort: rec.effort.clone(),
-            session: Some(new_session),
+            session,
             fields: Patch {
                 status: Some(Status::Idle),
                 access: Some(rec.access),
                 answer_policy: Some(rec.answer_policy),
                 request_timeout: Some(rec.request_timeout),
-                capabilities: rec.capabilities.clone().map(Some),
-                agent_version: Some(rec.agent_version.clone()),
+                capabilities: same.then(|| rec.capabilities.clone()),
+                agent_version: same.then(|| rec.agent_version.clone()),
                 last_agent: last("text").map(|t| chars(&t, crate::store::LAST_AGENT_CHARS)),
-                turns: Some(cut.kept as i64),
-                forked_from: Some(Some(json!({"threadId": tid, "at": at}))),
+                turns: Some(f.cut.kept as i64),
+                forked_from: Some(Some(from)),
                 receipts: Some(receipts),
                 ..Patch::default()
             },
@@ -2012,7 +2223,7 @@ impl Engine {
         let new = self
             .0
             .store
-            .create(&rec.agent, &rec.project.path, new)
+            .create(agent, &rec.project.path, new)
             .map_err(store_err)?;
         for ev in kept {
             let Some(m) = ev.as_object() else { continue };
@@ -2026,7 +2237,7 @@ impl Engine {
         }
         let _ = self.0.store.append(
             &new.id,
-            json!({"kind": "forked", "from": tid, "at": at, "agent": rec.agent}),
+            json!({"kind": "forked", "from": tid, "at": at, "agent": rec.agent, "mode": mode}),
         );
         self.reload(&new.id)
     }

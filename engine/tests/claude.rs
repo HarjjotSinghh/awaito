@@ -1255,7 +1255,7 @@ fn test_engine_fork_at_an_earlier_message() {
     assert_eq!(f.status, Status::Idle);
     assert_eq!(
         f.forked_from,
-        Some(serde_json::json!({"threadId": r.id, "at": at}))
+        Some(serde_json::json!({"threadId": r.id, "at": at, "mode": "native"}))
     );
     let kinds: Vec<String> = c.kinds(&f.id);
     assert_eq!(
@@ -2739,4 +2739,38 @@ fn test_live_partial() {
     assert!(count(&b, &r.id, "text") >= 1);
     eng.shutdown();
     a.shutdown();
+}
+
+/// A T3 thread on Claude Code forks natively once its session file is found: the newest file in
+/// one of the thread's folders whose first prompt is the thread's.
+#[test]
+fn test_find_session_by_first_prompt() {
+    let c = C::new(None, None);
+    let dir = c.b.root.path().join("projects").join(slug(&c.b.proj));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (id, prompt) in [
+        ("s-other", "something else"),
+        ("s-mine", "fix the pricing page"),
+    ] {
+        let lines = [
+            serde_json::json!({"type": "summary", "summary": "x"}),
+            serde_json::json!({"type": "user", "isMeta": true,
+                "message": {"role": "user", "content": "caveat"}}),
+            serde_json::json!({"type": "user",
+                "message": {"role": "user", "content": [{"type": "text", "text": prompt}]}}),
+        ];
+        let body: Vec<String> = lines.iter().map(Value::to_string).collect();
+        std::fs::write(dir.join(format!("{id}.jsonl")), body.join("\n")).unwrap();
+    }
+    let dirs = vec!["/nowhere".to_string(), c.b.proj.clone()];
+    assert_eq!(
+        c.a.find_session(&dirs, "fix the pricing page").as_deref(),
+        Some("s-mine")
+    );
+    assert_eq!(c.a.find_session(&dirs, "never sent"), None);
+    assert_eq!(c.a.find_session(&dirs, "  "), None);
+    assert!(awaito_engine::adapter_claude::prompt_matches(
+        "<ctx>\nfix it\n</ctx>",
+        "fix it"
+    ));
 }

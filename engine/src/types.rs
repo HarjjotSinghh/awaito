@@ -186,8 +186,9 @@ str_enum!(
 );
 
 str_enum!(
-    /// Capability `fork` (reserved, M2).
-    ForkMode { None = "none", Tip = "tip", Checkpoint = "checkpoint" }
+    /// Capability `fork`: `tip` and `checkpoint` branch the agent's own session; `transcript` starts
+    /// a fresh session that gets the conversation as text on its first turn.
+    ForkMode { None = "none", Tip = "tip", Checkpoint = "checkpoint", Transcript = "transcript" }
 );
 
 str_enum!(

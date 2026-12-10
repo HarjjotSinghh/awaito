@@ -257,6 +257,44 @@ mod t3 {
         super::exactly_one_end_per_turn(&t());
     }
 
+    /// A T3 thread on a provider with no native fork forks from its transcript: the fork's first
+    /// send starts a new T3 thread whose prompt carries the conversation, once.
+    #[test]
+    fn test_fork_from_the_transcript() {
+        let t = t();
+        let r = t.go("text_turn").unwrap();
+        assert!(t.eng.wait(&r.id, 30.0));
+        let f = t.eng.fork(&r.id, None, None).unwrap();
+        assert_eq!(f.agent, "conf");
+        assert_eq!(f.session, None);
+        assert_eq!(
+            f.forked_from,
+            Some(serde_json::json!({"threadId": r.id, "at": null, "mode": "transcript"}))
+        );
+        t.eng.send(&f.id, "after", SendArgs::default()).unwrap();
+        assert!(t.eng.wait(&f.id, 30.0));
+        let f2 = t.get(&f.id);
+        assert!(f2.session.as_deref().is_some_and(|s| !s.is_empty()));
+        assert_ne!(f2.session, t.get(&r.id).session, "a new T3 thread");
+        // the fake echoes the prompt it got
+        let echo =
+            t.b.store
+                .events(&f.id, None, None)
+                .unwrap()
+                .into_iter()
+                .rev()
+                .filter(|e| e["kind"] == "text")
+                .find_map(|e| e["text"].as_str().map(String::from))
+                .unwrap();
+        assert!(echo.starts_with("echo: This thread is a fork"), "{echo}");
+        assert!(echo.contains("User: hello\nAgent: echo: hello"), "{echo}");
+        assert!(echo.ends_with("New message:\nafter"), "{echo}");
+        t.eng.send(&f.id, "again", SendArgs::default()).unwrap();
+        assert!(t.eng.wait(&f.id, 30.0));
+        assert_eq!(t.get(&f.id).last_agent, "echo: again");
+        assert_eq!(t.get(&f.id).session, f2.session);
+    }
+
     /// Stop is refused (no CLI verb): the thread keeps running and its turn ends as usual.
     #[test]
     fn test_stop_is_refused_and_the_turn_ends() {

@@ -246,8 +246,22 @@ pub trait Adapter: Send + Sync {
         None
     }
 
-    /// Needed when `fork` is not `none`.
+    /// Needed when `fork` is `tip` or `checkpoint`.
     fn forker(&self) -> Option<&dyn Fork> {
+        None
+    }
+
+    /// For `fork: transcript`: how a fork of `session` should run. An agent that runs another
+    /// agent's sessions (T3 Code on Claude Code or Codex) names that agent, so the engine forks its
+    /// session instead. None: a transcript fork with no start options.
+    fn branch(&self, _thread_id: &str, _session: &str, _project_path: &str) -> Option<Branch> {
+        None
+    }
+
+    /// The id of this agent's session in one of `dirs` whose first prompt is `first_prompt`, for
+    /// a session another program started and named (T3 Code keeps its own ids). The newest one
+    /// wins. None when there is none.
+    fn find_session(&self, _dirs: &[String], _first_prompt: &str) -> Option<String> {
         None
     }
 
@@ -288,6 +302,15 @@ pub trait Fork: Send + Sync {
         session: &str,
         at: Option<&ForkPoint>,
     ) -> Result<String, AdapterError>;
+}
+
+/// What `Adapter::branch` answers.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Branch {
+    /// Fork the session of `agent` that backs the thread; `dirs` are the folders it may run in.
+    Native { agent: String, dirs: Vec<String> },
+    /// A transcript fork whose first turn starts with these `RunSpec.options`.
+    Transcript { options: Map<String, Value> },
 }
 
 /// Where a fork cuts, worked out by the engine from the thread's event log. The fork keeps the
