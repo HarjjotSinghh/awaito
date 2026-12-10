@@ -37,6 +37,8 @@ pub struct Capabilities {
     pub sessions: bool,
     /// Accepts a session id chosen up front (Claude Code `--session-id`).
     pub preset_session: bool,
+    /// Reports the agent's thinking as `thinking` events.
+    pub thinking: bool,
     pub models: Vec<String>,
     pub efforts: Vec<String>,
     /// Adapter option keys allowed in `RunSpec.options`.
@@ -62,6 +64,7 @@ impl Default for Capabilities {
             deterministic_turn_end: false,
             sessions: false,
             preset_session: false,
+            thinking: false,
             models: vec![],
             efforts: vec![],
             options: vec![],
@@ -82,7 +85,12 @@ impl fmt::Display for CapsError {
 
 impl std::error::Error for CapsError {}
 
-const BOOLS: [&str; 3] = ["deterministic_turn_end", "sessions", "preset_session"];
+const BOOLS: [&str; 4] = [
+    "deterministic_turn_end",
+    "sessions",
+    "preset_session",
+    "thinking",
+];
 const LISTS: [&str; 6] = [
     "send_modes",
     "interrupt",

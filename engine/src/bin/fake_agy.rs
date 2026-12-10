@@ -3,8 +3,9 @@
 //! `session/prompt`.
 //!
 //! The fixture is picked by the prompt: "approve" replays `acp_approval`, "count" or "sleep"
-//! replays `acp_interrupt`, "limit" answers the prompt with a usage-limit error, anything else
-//! replays `acp_ok`. A server request in the fixture waits for the client's answer;
+//! replays `acp_interrupt`, "limit" answers the prompt with a usage-limit error, "think" replays
+//! `acp_thinking` (thought chunks before a tool call and before the reply), anything else replays
+//! `acp_ok`. A server request in the fixture waits for the client's answer;
 //! `{"fake":"wait_cancel"}` waits for `session/cancel`; `{"fake":"result"}` is the prompt's reply.
 //! A session id containing "missing" cannot be resumed or loaded. Every call and answer goes to
 //! `$FAKE_AGY_LOG` as one JSON line. `--version` prints `1.5.28`.
@@ -90,6 +91,8 @@ fn fixture(prompt: &str) -> &'static str {
         "acp_approval"
     } else if p.contains("count") || p.contains("sleep") {
         "acp_interrupt"
+    } else if p.contains("think") {
+        "acp_thinking"
     } else {
         "acp_ok"
     }

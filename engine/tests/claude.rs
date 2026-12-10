@@ -2358,3 +2358,125 @@ fn test_a_subagent_ask_names_its_subagent() {
     assert_eq!(sub("r3"), Some(None));
     c.eng.stop(&r.id, None).unwrap();
 }
+
+/// Thinking blocks from claude 2.1.339 (tests/fixtures/claude/2.1.339/thinking_stream.jsonl):
+/// one `thinking` event per block with text, in stream order between the tool events; the
+/// signature-only block (claude without `showThinkingSummaries`) and `redacted_thinking` give none.
+#[test]
+fn test_thinking_blocks_are_thinking_events_in_stream_order() {
+    let c = C::new(None, None);
+    let lines: Vec<Value> = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/claude/2.1.339/thinking_stream.jsonl"
+    ))
+    .unwrap()
+    .lines()
+    .map(|l| serde_json::from_str(l).unwrap())
+    .collect();
+    let r = c.wait(&c.start(&wired(&lines)).id);
+    assert_eq!(r.status, Status::Idle);
+    let evs = c.events(&r.id);
+    let seen: Vec<&str> = evs
+        .iter()
+        .filter_map(|e| e["kind"].as_str())
+        .filter(|k| ["thinking", "tool", "tool_result", "text"].contains(k))
+        .collect();
+    assert_eq!(seen, ["thinking", "tool", "tool_result", "text"]);
+    let th = evs.iter().find(|e| e["kind"] == "thinking").unwrap();
+    let text = th["text"].as_str().unwrap();
+    assert!(text.starts_with("I'm checking whether 391"), "{text}");
+    assert!(text.ends_with("run the echo command."), "trimmed: {text:?}");
+    assert!(th.get("parent").is_none_or(Value::is_null));
+    assert!(th.get("signature").is_none());
+    assert!(th["seq"].is_u64() && th["ts"].is_string(), "{th}");
+    // the adapter asks claude for its thinking text
+    let argv = &c.argvs()[0];
+    assert!(
+        argv.iter()
+            .any(|a| a == r#"--settings={"showThinkingSummaries":true}"#),
+        "{argv:?}"
+    );
+}
+
+#[test]
+fn test_subagent_thinking_carries_its_parent() {
+    use serde_json::json;
+    let c = C::new(None, None);
+    let prompt = wired(&[
+        json!({"type": "assistant", "parent_tool_use_id": null, "message": {"role": "assistant",
+               "model": "claude-fake", "content": [
+                   {"type": "thinking", "thinking": "Hand the audit to a subagent.", "signature": "S"},
+                   {"type": "tool_use", "id": "toolu_a", "name": "Agent", "input": {
+                       "description": "Audit", "prompt": "Audit it."}}]}}),
+        json!({"type": "assistant", "parent_tool_use_id": "toolu_a", "message": {"role": "assistant",
+               "model": "claude-fake", "content": [
+                   {"type": "thinking", "thinking": "  Read auth.ts first.\n", "signature": "S"},
+                   {"type": "tool_use", "id": "toolu_r", "name": "Read",
+                    "input": {"file_path": "/w/auth.ts"}}]}}),
+        json!({"type": "user", "parent_tool_use_id": null, "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_a", "content": "done"}]}}),
+    ]);
+    let r = c.wait(&c.start(&prompt).id);
+    let th: Vec<Value> = c
+        .events(&r.id)
+        .into_iter()
+        .filter(|e| e["kind"] == "thinking")
+        .collect();
+    assert_eq!(th.len(), 2, "{th:?}");
+    assert_eq!(th[0]["text"], "Hand the audit to a subagent.");
+    assert!(th[0].get("parent").is_none_or(Value::is_null));
+    assert_eq!(th[1]["text"], "Read auth.ts first.");
+    assert_eq!(th[1]["parent"], "toolu_a");
+}
+
+#[test]
+fn test_fake_tool_turn_thinks_before_the_tool() {
+    let c = C::new(None, None);
+    let r = c.wait(&c.start("tool:Read").id);
+    let k: Vec<String> = c
+        .events(&r.id)
+        .iter()
+        .filter_map(|e| e["kind"].as_str().map(String::from))
+        .filter(|k| k == "thinking" || k == "tool")
+        .collect();
+    assert_eq!(k, ["thinking", "tool"]);
+}
+
+#[test]
+fn test_thinking_summaries_can_be_turned_off() {
+    let c = C::build(None, None, &[], |cfg| cfg.thinking_summaries = false);
+    c.wait(&c.start("hello").id);
+    assert!(!c.argvs()[0].iter().any(|a| a.starts_with("--settings")));
+}
+
+/// One real thinking turn through `claude` (Opus, effort high): at least one `thinking` event with
+/// text. Run with `AWAITO_LIVE_CLAUDE=1 cargo test --test claude live_thinking -- --ignored`.
+#[test]
+#[ignore]
+fn test_live_thinking() {
+    if !live_on() {
+        return;
+    }
+    let (b, a, eng) = live_engine(Arc::default());
+    let r = eng
+        .start(
+            "claude",
+            &b.proj,
+            LIVE_THINK,
+            StartArgs::default().model("opus").effort("high"),
+        )
+        .unwrap();
+    let rec = live_end(&b, &eng, &r.id);
+    let evs = b.store.events(&r.id, None, None).unwrap();
+    let kinds: Vec<&str> = evs.iter().filter_map(|e| e["kind"].as_str()).collect();
+    eprintln!("kinds: {kinds:?}");
+    for e in evs.iter().filter(|e| e["kind"] == "thinking") {
+        eprintln!("thinking: {}", e["text"]);
+    }
+    assert_eq!(rec.status, Status::Idle, "{evs:?}");
+    assert!(count(&b, &r.id, "thinking") >= 1, "{kinds:?}");
+    eng.shutdown();
+    a.shutdown();
+}
+
+const LIVE_THINK: &str = "Think step by step about which of 391, 437 and 493 are prime, then reply with just the primes.";

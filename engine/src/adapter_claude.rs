@@ -10,7 +10,9 @@
 //! - A reader thread per child turns stdout lines into engine events: `system/init` to `session`,
 //!   assistant text and `tool_use` to `text` and `tool`, `rate_limit_event` to `limit`,
 //!   `can_use_tool` to `request`, `control_cancel_request` to `request_closed`, `result` to
-//!   `finished`. Hook and thinking lines are skipped; task lines only track running tasks.
+//!   `finished`. A `thinking` content block with text becomes a `thinking` event (in stream
+//!   order, `parent` set for a subagent's); hook and `thinking_tokens` lines are skipped; task
+//!   lines only track running tasks.
 //! - Asks outlive the turn's `result`: background tasks (subagents with `run_in_background`) keep
 //!   asking after it, so `finished` lists them in `open_requests` and they stay answerable. Idle
 //!   exit never closes stdin while an ask is open or a task runs.
@@ -64,6 +66,10 @@ pub struct ClaudeConfig {
     /// Seconds to wait for claude to answer a `set_model` or `apply_flag_settings` request. With no
     /// answer by then (a CLI that predates them) the switch falls back to a new child.
     pub control_timeout: f64,
+    /// Ask claude for its thinking as text (`showThinkingSummaries`, passed with `--settings`), so
+    /// thinking blocks reach the transcript as `thinking` events. Off, claude 2.1 sends thinking
+    /// blocks with empty text and the adapter has nothing to show.
+    pub thinking_summaries: bool,
 }
 
 /// The awaito MCP server (`core/mcp_server.py`) added to each Claude thread Awaito starts, so the agent
@@ -147,6 +153,7 @@ impl Default for ClaudeConfig {
             config_dir: None,
             ask: None,
             control_timeout: 5.0,
+            thinking_summaries: true,
         }
     }
 }
@@ -602,6 +609,13 @@ impl ClaudeAdapter {
                 return Err(AdapterError::failed("no claude session to resume"));
             }
             (None, _) => {}
+        }
+        if cfg.thinking_summaries {
+            // claude 2.1 leaves thinking text out of stream-json unless this setting is on
+            cmd.arg(format!(
+                "--settings={}",
+                json!({"showThinkingSummaries": true})
+            ));
         }
         if let Some(ask) = &cfg.ask {
             cmd.args(ask.args(&spec.thread_id));
@@ -1119,6 +1133,23 @@ fn on_line(
                         ) {
                             let ev = json!({"kind": "step", "parent": p, "text": cut(t, 4000)});
                             sidechain(&mut st, &mut out, p, ev);
+                        }
+                    }
+                    Some("thinking") => {
+                        // signature-only blocks (thinking text omitted) and redacted_thinking
+                        // carry nothing to show
+                        if let Some(t) = str_of(block, "thinking")
+                            .map(str::trim)
+                            .filter(|t| !t.is_empty())
+                        {
+                            let mut ev = json!({"kind": "thinking", "text": t});
+                            match &parent {
+                                Some(p) => {
+                                    ev["parent"] = json!(p);
+                                    sidechain(&mut st, &mut out, p, ev);
+                                }
+                                None => out.push(ev),
+                            }
                         }
                     }
                     Some("tool_use") => {
@@ -1798,6 +1829,7 @@ impl Adapter for ClaudeAdapter {
             "deterministic_turn_end": true,
             "sessions": true,
             "preset_session": true,
+            "thinking": true,
             "models": ["haiku", "sonnet", "opus"],
             "efforts": ["low", "medium", "high", "xhigh", "max"],
             "options": OPTIONS,

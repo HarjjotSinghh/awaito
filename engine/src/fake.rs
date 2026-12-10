@@ -5,7 +5,8 @@
 //! - anything: session, text "echo: <prompt>", finished ok
 //! - `sleep:<s> ...`: works `<s>` seconds first (stop or a soft interrupt ends it early)
 //! - `hang:<s> ...`: like sleep, but ignores stop for `<s>` seconds (tests the engine's grace window)
-//! - `tool:<name> ...`: emits a tool event first
+//! - `tool:<name> ...`: emits a thinking event, then a tool event, first
+//! - `bashout`, `bashfail`, `bashlong`: a thinking event, then a Bash tool and its result
 //! - `fail ...`: finished with ok false
 //! - `overloaded ...`: one API retry (529), then finished with ok false and an `errorInfo`
 //! - `crash ...`: start or send fails before the turn begins
@@ -170,7 +171,7 @@ impl FakeAdapter {
             "version": 1, "send_modes": o.send_modes, "interrupt": ["soft", "hard"],
             "approvals": channel, "questions": channel,
             "usage_events": "structured", "status_authority": "protocol", "deterministic_turn_end": true,
-            "resume": "cold", "sessions": true, "preset_session": o.preset_session,
+            "resume": "cold", "sessions": true, "preset_session": o.preset_session, "thinking": true,
             "models": ["fake-small", "fake-large"], "efforts": ["low", "high"],
             "options": o.options, "access": o.access,
         });
@@ -299,6 +300,7 @@ impl Fake {
         if let Some(name) = word.strip_prefix("tool:")
             && p.starts_with("tool:")
         {
+            emit(json!({"kind": "thinking", "text": format!("I'll run {name} for this.")}));
             emit(json!({"kind": "tool", "name": name, "summary": format!("Running {name}")}));
         }
         // `bashout`, `bashfail`, `bashlong`: a Bash step with its command and the output it gave
@@ -319,6 +321,7 @@ impl Fake {
                     "hello\n\u{1b}[32mgreen\u{1b}[0m   done\ttab\n  indented".to_string(),
                 )
             };
+            emit(json!({"kind": "thinking", "text": format!("Let me run `{cmd}`.")}));
             emit(json!({"kind": "tool", "name": "Bash", "id": "fk-bash-1",
                         "summary": format!("Bash: {cmd}"), "command": cmd}));
             emit(json!({"kind": "tool_result", "id": "fk-bash-1", "error": fail, "text": out}));

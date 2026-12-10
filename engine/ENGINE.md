@@ -97,6 +97,7 @@ A dict with `version: 1`. The engine branches on capabilities only, never on the
 | `deterministic_turn_end` | bool | Every turn ends with one `finished` or `error` the agent itself sends. |
 | `sessions` | bool | Can list outside sessions. |
 | `preset_session` | bool | Accepts a session id chosen up front (Claude Code `--session-id`). The engine stores it before the agent starts, so `sync()` never takes Awaito's own session for an outside one. |
+| `thinking` | bool | The adapter sends the agent's thinking as `thinking` events. Claude Code, Codex and Antigravity declare it. |
 | `models`, `efforts` | lists | Values the picker may offer. |
 | `options` | list | Adapter option keys allowed in `RunSpec.options`. Any other key is refused. |
 | `access` | non-empty subset of the access levels | Ceilings the adapter can enforce. |
@@ -121,6 +122,7 @@ The `session` event may carry `capabilities` the running agent reported (Claude 
 | `session` | `session`, `model`?, `provider`?, `provider_version`?, `session_file`?, `capabilities`? | Sets `session`, `model`, `agentVersion`, `sessionFile`, refined `capabilities`. `starting` becomes `running`. |
 | `text` | `text` | `lastAgent` |
 | `tool` | `name`, `summary`? | `activity` |
+| `thinking` | `text`, `parent`? | None. One completed thinking block, trimmed, in stream order between the tool events around it; `parent` is the subagent it came from, as on `tool`. Empty, redacted and signature-only blocks are never sent. Claude Code: a `thinking` content block (the adapter passes `--settings={"showThinkingSummaries":true}`, since claude 2.1 otherwise sends the block with empty text; `ClaudeConfig.thinking_summaries` turns it off). Codex: a completed `reasoning` item, its `summary` parts joined with blank lines, else its `content` (the adapter sends `summary: "auto"` on `turn/start`, `CodexConfig.reasoning_summary`). Antigravity: consecutive `agent_thought_chunk` text, closed by any update with content or by the turn's end. Counts as progress (the model at work), like `step`. |
 | `activity` | `text` | `activity`: a now line that is not a tool (the T3 adapter's "Waiting on a background task"). An empty `text` clears it. Not progress. |
 | `limit` | `scope`, `reset_at`, `verified`, `source` (`structured` or `text`), `state` (`warning` or `blocked`), `info`? (raw) | `limit`. `verified` holds only with a parseable `reset_at`. `info.status == "rejected"` alone also means blocked. A new `reset_at` resets `resumeTries`. |
 | `request` | `id`, `type` (`permission`, `question`, `auth`), `response_capability` (`live`, `message`, `not_resumable`; default live), `payload`?, `summary`?, `options`? `[{id, label}]`, `expires_at`? | Adds an open request; `starting`/`running` becomes `waiting`, and so does `idle` for a live request (background work asking after its turn ended). Refused (logged `request_rejected`) when the capability is not declared. |

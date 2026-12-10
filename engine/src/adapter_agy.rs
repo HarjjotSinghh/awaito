@@ -11,7 +11,8 @@
 //! - agy picks the session id: the `session/new` reply's `sessionId` is sent on as the `session`
 //!   event.
 //! - `session/update` notifications become engine events: `agent_message_chunk` text is gathered
-//!   per `messageId` and sent as one `text` event when the message ends, `tool_call` becomes `tool`,
+//!   per `messageId` and sent as one `text` event when the message ends, consecutive
+//!   `agent_thought_chunk` text becomes one `thinking` event, `tool_call` becomes `tool`,
 //!   a finished `tool_call_update` becomes `tool_result`, `usage_update` becomes `context`.
 //!   `session/request_permission` becomes a permission `request`. The `session/prompt` reply ends
 //!   the turn (`stopReason` and `usage`). Other server requests get a JSON-RPC error.
@@ -227,6 +228,9 @@ struct ProcState {
     /// The message being streamed (`messageId`) and its text so far.
     msg_id: Option<String>,
     buf: String,
+    /// The thought being streamed: consecutive `agent_thought_chunk` text, one `thinking` event
+    /// when anything else (message, tool call, plan, turn end) arrives.
+    thought: String,
     /// The last message text of this turn.
     text: Option<String>,
     /// Tool calls already reported, and the ones whose result was sent.
@@ -246,8 +250,23 @@ impl ProcState {
             .to_string()
     }
 
+    /// The thought and then the message streamed so far, as `thinking` and `text` events. Only one
+    /// of them is ever pending: a chunk of one closes the other.
+    fn flush_text(&mut self) -> Vec<Value> {
+        let mut out: Vec<Value> = self.flush_thought().into_iter().collect();
+        out.extend(self.flush_message());
+        out
+    }
+
+    /// The thought streamed so far, as one `thinking` event.
+    fn flush_thought(&mut self) -> Option<Value> {
+        let t = std::mem::take(&mut self.thought);
+        let t = t.trim();
+        (!t.is_empty()).then(|| json!({"kind": "thinking", "text": t}))
+    }
+
     /// The text of the message streamed so far, as one `text` event.
-    fn flush_text(&mut self) -> Option<Value> {
+    fn flush_message(&mut self) -> Option<Value> {
         self.msg_id = None;
         let t = std::mem::take(&mut self.buf);
         let t = t.trim();
@@ -305,7 +324,7 @@ impl ProcState {
 
     /// Per-turn state back to idle; the `finished` event for the prompt reply.
     fn finished(&mut self, result: Option<&Value>, err: Option<&Value>) -> Vec<Value> {
-        let mut out: Vec<Value> = self.flush_text().into_iter().collect();
+        let mut out: Vec<Value> = self.flush_text();
         let mut closed: Vec<String> = self.asks.drain().map(|(r, _)| r).collect();
         closed.sort();
         for rid in closed {
@@ -1067,7 +1086,27 @@ fn on_line(p: &Proc, v: &Value) -> (Option<Emit>, Vec<Value>) {
                 .and_then(|p| p.get("update"))
                 .cloned()
                 .unwrap_or(json!({}));
-            match str_of(&u, "sessionUpdate").unwrap_or("") {
+            let kind = str_of(&u, "sessionUpdate").unwrap_or("");
+            // anything with content closes a thought; usage, title, config and command lists
+            // do not split one
+            let passive = [
+                "agent_thought_chunk",
+                "usage_update",
+                "session_info_update",
+                "config_option_update",
+                "current_mode_update",
+                "available_commands_update",
+            ];
+            if !passive.contains(&kind) {
+                out.extend(st.flush_thought());
+            }
+            match kind {
+                "agent_thought_chunk" => {
+                    out.extend(st.flush_message());
+                    if let Some(t) = u.get("content").and_then(|c| str_of(c, "text")) {
+                        st.thought.push_str(t);
+                    }
+                }
                 "agent_message_chunk" => {
                     let mid = str_of(&u, "messageId").map(String::from);
                     if mid.is_some() && st.msg_id.is_some() && mid != st.msg_id {
@@ -1119,7 +1158,7 @@ fn on_line(p: &Proc, v: &Value) -> (Option<Emit>, Vec<Value>) {
                 "current_mode_update" => {
                     st.cur_mode = str_of(&u, "currentModeId").map(String::from);
                 }
-                _ => {} // thoughts, plans, titles, commands: nothing for the record
+                _ => {} // plans, titles, commands: nothing for the record
             }
         }
         _ => {}
@@ -1146,6 +1185,7 @@ impl Adapter for AgyAdapter {
             "deterministic_turn_end": true,
             "sessions": false,
             "preset_session": false,
+            "thinking": true,
             "models": MODELS,
             "efforts": EFFORTS,
             "options": [],
@@ -1507,6 +1547,68 @@ mod tests {
         assert_eq!(f["usage"]["output_tokens"], 146);
         assert_eq!(f["usage"]["cache_read_input_tokens"], 0);
         assert!(!lock(&p.st).turn);
+    }
+
+    #[test]
+    fn thought_chunks_are_one_thinking_event_per_stretch() {
+        let (evs, _) = replay("acp_thinking");
+        let k: Vec<&str> = kinds(&evs)
+            .into_iter()
+            .filter(|k| *k != "context")
+            .collect();
+        assert_eq!(
+            k,
+            [
+                "thinking",
+                "tool",
+                "tool_result",
+                "thinking",
+                "text",
+                "finished"
+            ]
+        );
+        let th: Vec<&Value> = evs.iter().filter(|e| e["kind"] == "thinking").collect();
+        // four chunks with a usage update among them: one block, trimmed
+        let first = th[0]["text"].as_str().unwrap();
+        assert!(first.starts_with("Evaluating primality"));
+        assert!(first.contains("\n\nFactoring 391"));
+        assert!(first.ends_with("Re-evaluating the run steps."));
+        assert!(
+            th[1]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("Initial assumption")
+        );
+        assert_eq!(
+            evs.iter().find(|e| e["kind"] == "text").unwrap()["text"],
+            "None."
+        );
+    }
+
+    #[test]
+    fn a_thought_closes_at_turn_end_and_a_message_closes_on_a_thought() {
+        let p = bare();
+        let upd = |u: Value| {
+            json!({"jsonrpc": "2.0", "method": "session/update",
+                   "params": {"sessionId": SID, "update": u}})
+        };
+        let mut evs = vec![];
+        for v in [
+            upd(
+                json!({"sessionUpdate": "agent_message_chunk", "messageId": "m1",
+                       "content": {"type": "text", "text": "hi"}}),
+            ),
+            upd(json!({"sessionUpdate": "agent_thought_chunk",
+                       "content": {"type": "text", "text": "  hmm "}})),
+            upd(json!({"sessionUpdate": "agent_thought_chunk",
+                       "content": {"type": "text", "text": " "}})),
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"stopReason": "end_turn"}}),
+        ] {
+            evs.extend(on_line(&p, &v).1);
+        }
+        assert_eq!(kinds(&evs), ["text", "thinking", "finished"]);
+        assert_eq!(evs[1]["text"], "hmm");
+        assert_eq!(evs[2]["text"], "hi");
     }
 
     #[test]

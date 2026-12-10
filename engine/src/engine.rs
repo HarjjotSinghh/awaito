@@ -2484,10 +2484,10 @@ impl Engine {
         let Ok(Some(rec)) = self.0.store.get(tid) else {
             return;
         };
-        // a context number or a compaction is the model at work too
+        // a context number, a compaction or a thought is the model at work too
         let busy = matches!(
             kind.as_str(),
-            "context" | "compaction" | "step" | "tool_result"
+            "context" | "compaction" | "step" | "tool_result" | "thinking"
         );
         self.touch(tid, busy || PROGRESS.contains(&kind.as_str()));
         let mut f = Patch::default();
@@ -2496,7 +2496,8 @@ impl Engine {
         {
             f.looping = Some(Some(self.suspect(tid, hit)));
         }
-        if rec.retry.is_some() && matches!(kind.as_str(), "text" | "tool" | "session") {
+        if rec.retry.is_some() && matches!(kind.as_str(), "text" | "thinking" | "tool" | "session")
+        {
             f.retry = Some(None); // the API answered again
         }
         match kind.as_str() {

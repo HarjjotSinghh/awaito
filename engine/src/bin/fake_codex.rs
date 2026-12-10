@@ -2,7 +2,8 @@
 //! replays a recorded turn from tests/fixtures/codex/0.172.0 on each `turn/start`.
 //!
 //! The fixture is picked by the prompt: "approve" replays `app_approval`, "count" replays
-//! `app_interrupt`, "limit" replays `app_usage_limit`, anything else `app_ok`. A server request in
+//! `app_interrupt`, "limit" replays `app_usage_limit`, "think" replays the 0.173.0
+//! `app_reasoning` (reasoning summaries before a command), anything else `app_ok`. A server request in
 //! the fixture waits for the client's answer; `{"fake":"wait_interrupt"}` waits for
 //! `turn/interrupt`. Every call and answer goes to `$FAKE_CODEX_LOG` as one JSON line.
 //! `--version` prints `codex-cli 0.172.0`.
@@ -74,6 +75,8 @@ fn fixture(prompt: &str) -> &'static str {
         "app_interrupt"
     } else if p.contains("limit") {
         "app_usage_limit"
+    } else if p.contains("think") {
+        "../0.173.0/app_reasoning"
     } else {
         "app_ok"
     }

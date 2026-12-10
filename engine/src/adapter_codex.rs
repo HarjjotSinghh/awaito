@@ -9,7 +9,8 @@
 //! - Codex picks the session id: `thread/start` returns `thread.id`, sent on as the `session`
 //!   event. The rollout file (`thread.path`) is the session file.
 //! - A reader thread per child turns stdout lines into engine events: `item/completed`
-//!   `agentMessage` to `text`, `item/started` `commandExecution` / `fileChange` to `tool`,
+//!   `agentMessage` to `text`, `reasoning` to `thinking` (its summary, asked for with `turn/start`
+//!   `summary`), `item/started` `commandExecution` / `fileChange` to `tool`,
 //!   approval and `requestUserInput` server requests to `request`, `serverRequest/resolved` to
 //!   `request_closed`, `turn/completed` to `finished`. Other server requests get a JSON-RPC error.
 //! - Usage limit: `error {codexErrorInfo: usageLimitExceeded}` (or a `turn/completed` that failed
@@ -55,6 +56,10 @@ pub struct CodexConfig {
     /// Codex's home folder (rollout files live in `<dir>/sessions`). None reads `CODEX_HOME` from
     /// `env` or the process, then falls back to `~/.codex`.
     pub codex_home: Option<PathBuf>,
+    /// `turn/start` `summary`: the reasoning summary codex writes into `reasoning` items, which
+    /// become `thinking` events. Codex sends them empty unless a summary is asked for (0.173).
+    /// None leaves codex's own setting.
+    pub reasoning_summary: Option<String>,
 }
 
 impl Default for CodexConfig {
@@ -65,6 +70,7 @@ impl Default for CodexConfig {
             extra_args: vec![],
             stop_grace: 5.0,
             codex_home: None,
+            reasoning_summary: Some("auto".into()),
         }
     }
 }
@@ -136,6 +142,29 @@ fn error_kind(err: &Value) -> Option<String> {
 /// A `contextCompaction` item, from `item/started` or `item/completed`: reported once per item id.
 /// Codex 0.173 sends `item/started`, then the `tokenUsage` with the size after, then
 /// `item/completed`, so the compaction must start on whichever notice comes first.
+/// A finished `reasoning` item as one `thinking` event: its summary parts joined with blank lines,
+/// else its raw content. Empty (no summary asked for, or encrypted only): nothing.
+fn reasoning_event(item: &Value) -> Option<Value> {
+    if str_of(item, "type") != Some("reasoning") {
+        return None;
+    }
+    let join = |key: &str| {
+        let parts: Vec<&str> = item
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::trim).collect())
+            .unwrap_or_default();
+        let t = parts
+            .into_iter()
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        (!t.is_empty()).then_some(t)
+    };
+    let text = join("summary").or_else(|| join("content"))?;
+    Some(json!({"kind": "thinking", "text": text}))
+}
+
 fn codex_compaction_item(st: &mut ProcState, item: &Value) -> Option<Value> {
     if str_of(item, "type") != Some("contextCompaction") {
         return None;
@@ -433,6 +462,8 @@ struct Proc {
     st: Mutex<ProcState>,
     stderr: Mutex<VecDeque<String>>,
     exited: Flag,
+    /// `CodexConfig.reasoning_summary`, sent with every `turn/start`.
+    summary: Option<String>,
 }
 
 impl Proc {
@@ -486,6 +517,9 @@ impl Proc {
         if let Some(e) = &effort {
             params["effort"] = json!(e);
             st.effort = Some(e.clone());
+        }
+        if let Some(sum) = self.summary.as_deref().filter(|s| !s.is_empty()) {
+            params["summary"] = json!(sum);
         }
         if let Some(a) = access {
             let (sandbox, approval) = turn_policy_for(a);
@@ -689,6 +723,7 @@ impl CodexAdapter {
             st: Mutex::new(ProcState::default()),
             stderr: Mutex::new(VecDeque::new()),
             exited: Flag::default(),
+            summary: cfg.reasoning_summary.clone(),
         });
         {
             let mut st = lock(&proc.st);
@@ -1179,6 +1214,7 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                         out.push(res);
                     }
                     out.extend(codex_compaction_item(&mut st, &item));
+                    out.extend(reasoning_event(&item));
                     if str_of(&item, "type") == Some("agentMessage")
                         && let Some(t) = str_of(&item, "text").filter(|t| !t.is_empty())
                     {
@@ -1340,6 +1376,7 @@ impl Adapter for CodexAdapter {
             "deterministic_turn_end": true,
             "sessions": true,
             "preset_session": false,
+            "thinking": true,
             "models": MODELS,
             "efforts": EFFORTS,
             "options": [],
@@ -1793,6 +1830,7 @@ mod tests {
             }),
             stderr: M::new(VecDeque::new()),
             exited: Flag::default(),
+            summary: Some("auto".into()),
         };
         let sh = Shared {
             cfg: CodexConfig::default(),
@@ -1829,6 +1867,71 @@ mod tests {
         assert_eq!(f["text"], "OK");
         assert!(f["usage"]["output_tokens"].as_u64().is_some());
         assert_eq!(lock(&sh.limits)["primary"]["usedPercent"], 4);
+    }
+
+    #[test]
+    fn reasoning_summaries_are_thinking_in_stream_order() {
+        // recorded on 0.173.0 with `turn/start` `summary: "auto"`
+        let (p, sh) = bare();
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/codex/0.173.0/app_reasoning.jsonl"
+        );
+        let mut evs = vec![];
+        for l in fs::read_to_string(path).unwrap().lines() {
+            evs.extend(on_line(&p, &sh, &serde_json::from_str(l).unwrap()).1);
+        }
+        let k: Vec<&str> = kinds(&evs)
+            .into_iter()
+            .filter(|k| *k != "context")
+            .collect();
+        assert_eq!(
+            k,
+            [
+                "thinking",
+                "text",
+                "tool",
+                "tool_result",
+                "thinking",
+                "text",
+                "finished"
+            ]
+        );
+        let th: Vec<&Value> = evs.iter().filter(|e| e["kind"] == "thinking").collect();
+        assert_eq!(th[0]["text"], "**Clarifying prime interpretation**");
+        assert_eq!(
+            th[1]["text"],
+            "**Checking the prime subset**\n\n**Resolving the factor interpretation**"
+        );
+        assert!(th.iter().all(|e| e.get("parent").is_none()));
+    }
+
+    #[test]
+    fn reasoning_falls_back_to_content_and_skips_empty() {
+        let item = |v: Value| reasoning_event(&v);
+        assert_eq!(
+            item(json!({"type": "reasoning", "summary": [], "content": ["a ", "", " b"]})).unwrap()
+                ["text"],
+            "a\n\nb"
+        );
+        assert!(item(json!({"type": "reasoning", "summary": [" "], "content": []})).is_none());
+        assert!(item(json!({"type": "reasoning", "id": "rs_1"})).is_none());
+        assert!(item(json!({"type": "agentMessage", "summary": ["x"]})).is_none());
+    }
+
+    #[test]
+    fn turn_start_asks_for_reasoning_summaries() {
+        let (p, _) = bare();
+        let mut st = lock(&p.st);
+        st.ready = false; // the line waits in the outbox
+        p.start_turn(&mut st, "hi", None, None, None).unwrap();
+        let line: Value = serde_json::from_str(st.outbox.last().unwrap()).unwrap();
+        assert_eq!(line["method"], "turn/start");
+        assert_eq!(line["params"]["summary"], "auto");
+        assert_eq!(
+            CodexConfig::default().reasoning_summary.as_deref(),
+            Some("auto")
+        );
     }
 
     #[test]

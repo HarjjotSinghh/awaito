@@ -7,7 +7,7 @@
 //!   differ. Each "in" row is written to stdout, with our request ids and the session id swapped in.
 //!   A mismatch is logged and the process exits 3.
 //! - After the fixture (or without one) it runs a tiny script per user line, like the fake adapter:
-//!   `tool:<Name>`, `sleep:<s>`, `ask:permission` (Write), `ask:bash <command>`, `ask:question`,
+//!   `tool:<Name>` (a thinking block, then the tool), `sleep:<s>`, `ask:permission` (Write), `ask:bash <command>`, `ask:question`,
 //!   `ask:questions` (two, the second multiSelect), `recall`, `limitblock`, `crash`, or echo.
 //! - `bg:<secs>` starts a background task (a subagent run with `run_in_background`) and ends the
 //!   turn. The task asks for Bash `<secs>` after the `result` (0: before it, so the ask is open when
@@ -453,6 +453,9 @@ impl Fake {
             return;
         }
         if let Some(name) = word.strip_prefix("tool:") {
+            // a thinking block first, the way claude sends one with showThinkingSummaries on
+            self.assistant(json!([{"type": "thinking", "signature": "fake",
+                                   "thinking": format!("I'll use {name} on x.")}]));
             self.assistant(
                 json!([{"type": "tool_use", "id": "toolu_fake", "name": name,
                                    "input": {"file_path": "/WORK/x"}}]),

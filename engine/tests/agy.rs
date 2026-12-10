@@ -82,6 +82,7 @@ fn capabilities_pass_check_caps() {
     let dyn_a: &dyn Adapter = c.a.as_ref();
     let caps = check_caps(&c.a.capabilities(), Some(dyn_a)).unwrap();
     assert!(!caps.preset_session);
+    assert!(caps.thinking);
     assert!(c.eng.agents().iter().any(|a| a.name == "agy"));
     let av = c.a.available().unwrap();
     assert!(av.ok);
@@ -296,5 +297,62 @@ fn test_live_agy() {
     assert_eq!(rec2.status, Status::Idle, "{evs:?}");
     assert_eq!(rec2.session, rec.session, "resume kept the session");
     eprintln!("turn 2 (cold resume): reply {:?}", rec2.last_agent);
+    a.shutdown();
+}
+
+#[test]
+fn thinking_arrives_between_the_tool_events() {
+    let c = C::new();
+    let r = c.wait(
+        &c.start("Think about it, then run echo ok.", StartArgs::default())
+            .id,
+    );
+    let evs = c.events(&r.id);
+    let seen: Vec<&str> = evs
+        .iter()
+        .filter_map(|e| e["kind"].as_str())
+        .filter(|k| ["thinking", "tool", "tool_result"].contains(k))
+        .collect();
+    assert_eq!(seen, ["thinking", "tool", "tool_result", "thinking"]);
+    let th = evs.iter().find(|e| e["kind"] == "thinking").unwrap();
+    assert!(!th["text"].as_str().unwrap().is_empty());
+    assert!(th["seq"].is_u64() && th["ts"].is_string(), "{th}");
+}
+
+/// One real thinking turn through `agy acp`: at least one `thinking` event with text. Run with
+/// `AWAITO_LIVE_AGY=1 cargo test --test agy live_thinking -- --ignored`.
+#[test]
+#[ignore]
+fn test_live_thinking() {
+    if std::env::var("AWAITO_LIVE_AGY").as_deref() != Ok("1") {
+        eprintln!("set AWAITO_LIVE_AGY=1 to run");
+        return;
+    }
+    let b = Base::new();
+    let bin = std::env::var("AWAITO_AGY").unwrap_or_else(|_| "agy".into());
+    let a = Arc::new(AgyAdapter::new(AgyConfig {
+        bin: bin.into(),
+        stop_grace: 3.0,
+        ..AgyConfig::default()
+    }));
+    let dyn_a: Arc<dyn Adapter> = a.clone();
+    let eng = Engine::with_config(b.store.clone(), vec![dyn_a], EngineConfig::default()).unwrap();
+    let r = eng
+        .start(
+            "agy",
+            &b.proj,
+            "Think step by step about which of 391, 437 and 493 are prime, then reply with just \
+             the primes.",
+            StartArgs::default().access(awaito_engine::Access::Full),
+        )
+        .unwrap();
+    assert!(eng.wait(&r.id, 240.0), "turn did not end");
+    let evs = b.store.events(&r.id, None, None).unwrap();
+    let kinds: Vec<&str> = evs.iter().filter_map(|e| e["kind"].as_str()).collect();
+    eprintln!("kinds: {kinds:?}");
+    for e in evs.iter().filter(|e| e["kind"] == "thinking") {
+        eprintln!("thinking: {}", e["text"]);
+    }
+    assert!(kinds.contains(&"thinking"), "{evs:?}");
     a.shutdown();
 }

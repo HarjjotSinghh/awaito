@@ -87,6 +87,7 @@ fn capabilities_pass_check_caps() {
     let dyn_a: &dyn Adapter = c.a.as_ref();
     let caps = check_caps(&c.a.capabilities(), Some(dyn_a)).unwrap();
     assert!(!caps.preset_session);
+    assert!(caps.thinking);
     assert!(c.eng.agents().iter().any(|a| a.name == "codex"));
     let av = c.a.available().unwrap();
     assert!(av.ok);
@@ -253,4 +254,62 @@ fn sessions_list_rollouts_from_outside() {
     assert_eq!(all[0].running, None);
     let none = awaito_engine::Sessions::sessions(c.a.as_ref(), Some("/nowhere"));
     assert!(none.is_empty());
+}
+
+#[test]
+fn thinking_arrives_between_the_tool_events() {
+    let c = C::new();
+    let r = c.wait(
+        &c.start("Think about it, then run echo ok.", StartArgs::default())
+            .id,
+    );
+    let evs = c.events(&r.id);
+    let seen: Vec<&str> = evs
+        .iter()
+        .filter_map(|e| e["kind"].as_str())
+        .filter(|k| ["thinking", "tool", "tool_result"].contains(k))
+        .collect();
+    assert_eq!(seen, ["thinking", "tool", "tool_result", "thinking"]);
+    let th = evs.iter().find(|e| e["kind"] == "thinking").unwrap();
+    assert!(!th["text"].as_str().unwrap().is_empty());
+    assert!(th["seq"].is_u64() && th["ts"].is_string(), "{th}");
+}
+
+/// One real thinking turn through `codex app-server` with the default reasoning summaries: at least
+/// one `thinking` event with text. Run with
+/// `AWAITO_LIVE_CODEX=1 cargo test --test codex live_thinking -- --ignored`.
+#[test]
+#[ignore]
+fn test_live_thinking() {
+    if std::env::var("AWAITO_LIVE_CODEX").as_deref() != Ok("1") {
+        eprintln!("set AWAITO_LIVE_CODEX=1 to run");
+        return;
+    }
+    let b = Base::new();
+    let bin = std::env::var("AWAITO_CODEX").unwrap_or_else(|_| "codex".into());
+    let a = Arc::new(CodexAdapter::new(CodexConfig {
+        bin: bin.into(),
+        ..CodexConfig::default()
+    }));
+    let dyn_a: Arc<dyn Adapter> = a.clone();
+    let eng = Engine::with_config(b.store.clone(), vec![dyn_a], EngineConfig::default()).unwrap();
+    let r = eng
+        .start(
+            "codex",
+            &b.proj,
+            "Think carefully, step by step, about which of 391, 437, 493, 527 and 551 are prime, \
+             and how many distinct prime factors their product has. Reply with just the primes.",
+            StartArgs::default().access(Access::Full).effort("medium"),
+        )
+        .unwrap();
+    assert!(eng.wait(&r.id, 240.0), "turn did not end");
+    let evs = b.store.events(&r.id, None, None).unwrap();
+    let kinds: Vec<&str> = evs.iter().filter_map(|e| e["kind"].as_str()).collect();
+    eprintln!("kinds: {kinds:?}");
+    for e in evs.iter().filter(|e| e["kind"] == "thinking") {
+        eprintln!("thinking: {}", e["text"]);
+    }
+    assert!(kinds.contains(&"thinking"), "{evs:?}");
+    eng.shutdown();
+    a.shutdown();
 }
