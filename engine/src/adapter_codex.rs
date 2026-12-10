@@ -33,7 +33,7 @@ use serde_json::{Map, Value, json};
 
 use crate::adapter::{
     Adapter, AdapterError, Answer, Availability, Emit, Interrupt, Respond, RunSpec, SessionInfo,
-    Sessions, Steer,
+    Sessions, Steer, clip_tool_text, tool_result_fields,
 };
 use crate::health;
 use crate::store::realpath;
@@ -940,7 +940,8 @@ fn tool_event(item: &Value) -> Option<Value> {
     match str_of(item, "type")? {
         "commandExecution" => {
             let cmd = unwrap_shell(str_of(item, "command").unwrap_or(""));
-            Some(json!({"kind": "tool", "name": "Bash", "summary": cut(&cmd, 160)}))
+            Some(json!({"kind": "tool", "name": "Bash", "summary": cut(&cmd, 160),
+                        "command": clip_tool_text(&cmd).0}))
         }
         "fileChange" => {
             let paths: Vec<&str> = item
@@ -1133,8 +1134,26 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                             item.get("result").unwrap_or(&Value::Null),
                             item.get("error").unwrap_or(&Value::Null),
                         );
-                        out.push(json!({"kind": "tool_result", "id": id, "error": failed,
-                                        "digest": format!("{:016x}", health::fnv(&body))}));
+                        let mut res = json!({"kind": "tool_result", "id": id, "error": failed,
+                                             "digest": format!("{:016x}", health::fnv(&body))});
+                        // the output itself, for the step's expanded card
+                        let shown = str_of(&item, "aggregatedOutput")
+                            .map(String::from)
+                            .or_else(|| str_of(&item, "error").map(String::from))
+                            .or_else(|| {
+                                item.get("result")
+                                    .and_then(|r| r.get("content"))
+                                    .and_then(Value::as_array)
+                                    .map(|a| {
+                                        a.iter()
+                                            .filter_map(|b| str_of(b, "text"))
+                                            .collect::<Vec<_>>()
+                                            .join("\n")
+                                    })
+                            })
+                            .unwrap_or_default();
+                        tool_result_fields(&mut res, &shown);
+                        out.push(res);
                     }
                     out.extend(codex_compaction_item(&mut st, &item));
                     if str_of(&item, "type") == Some("agentMessage")

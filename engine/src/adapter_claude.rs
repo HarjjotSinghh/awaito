@@ -34,7 +34,7 @@ use serde_json::{Map, Value, json};
 
 use crate::adapter::{
     Adapter, AdapterError, Answer, Availability, Emit, Fork, Interrupt, Respond, RunSpec,
-    SessionInfo, Sessions, Steer, Waiting,
+    SessionInfo, Sessions, Steer, Waiting, clip_tool_text, tool_result_fields,
 };
 use crate::health;
 use crate::store::realpath;
@@ -1104,6 +1104,10 @@ fn on_line(
                         let input = block.get("input").unwrap_or(&Value::Null);
                         let mut ev = json!({"kind": "tool", "name": name,
                                             "summary": tool_summary(name, input)});
+                        // the whole command (the summary is cut at 160 characters)
+                        if let Some(c) = str_of(input, "command").filter(|c| !c.is_empty()) {
+                            ev["command"] = json!(clip_tool_text(c).0);
+                        }
                         let id = str_of(block, "id").filter(|i| !i.is_empty());
                         if let Some(id) = id {
                             ev["id"] = json!(id);
@@ -1190,9 +1194,13 @@ fn on_line(
                 };
                 // what the tool gave back, for the loop detector and the tool-wait clock
                 let bad = block.get("is_error").is_some_and(|e| e == &json!(true));
-                let digest = health::fnv(&format!("{bad}|{}", result_text(block)));
-                out.push(json!({"kind": "tool_result", "id": id, "error": bad,
-                                "digest": format!("{digest:016x}")}));
+                let full = result_text(block);
+                let digest = health::fnv(&format!("{bad}|{full}"));
+                let mut res = json!({"kind": "tool_result", "id": id, "error": bad,
+                                     "digest": format!("{digest:016x}")});
+                // the output itself, for the step's expanded card
+                tool_result_fields(&mut res, &full);
+                out.push(res);
                 let Some(&bg) = st.subs.get(id) else { continue };
                 if bg && !bad || (!bad && launched(block)) {
                     st.subs.insert(id.to_string(), true); // runs on; task_notification ends it

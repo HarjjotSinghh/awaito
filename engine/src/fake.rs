@@ -301,6 +301,28 @@ impl Fake {
         {
             emit(json!({"kind": "tool", "name": name, "summary": format!("Running {name}")}));
         }
+        // `bashout`, `bashfail`, `bashlong`: a Bash step with its command and the output it gave
+        // back (ANSI colours included), so the UI's tool cards have a result to show
+        if p.starts_with("bashout") || p.starts_with("bashfail") || p.starts_with("bashlong") {
+            let fail = p.starts_with("bashfail");
+            let (cmd, out) = if p.starts_with("bashlong") {
+                let lines: Vec<String> = (1..=45).map(|i| format!("line {i}")).collect();
+                ("seq 1 45".to_string(), lines.join("\n"))
+            } else if fail {
+                (
+                    "cat missing.txt".to_string(),
+                    "\u{1b}[31mcat: missing.txt: No such file or directory\u{1b}[0m".to_string(),
+                )
+            } else {
+                (
+                    "echo hello && ls -la".to_string(),
+                    "hello\n\u{1b}[32mgreen\u{1b}[0m   done\ttab\n  indented".to_string(),
+                )
+            };
+            emit(json!({"kind": "tool", "name": "Bash", "id": "fk-bash-1",
+                        "summary": format!("Bash: {cmd}"), "command": cmd}));
+            emit(json!({"kind": "tool_result", "id": "fk-bash-1", "error": fail, "text": out}));
+        }
         if p.starts_with("askmsg") {
             emit(
                 json!({"kind": "request", "id": format!("q-{}", short_hex(6)), "type": "question",

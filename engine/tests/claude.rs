@@ -217,6 +217,20 @@ fn test_fixture_permission_allow() {
     c.assert_replayed();
     assert_eq!((r.status, r.last_agent.as_str()), (Status::Idle, "DONE"));
     assert!(r.requests.is_empty());
+    // the tool's output reaches the log, so the UI can show it under the step
+    let evs = c.events(&r.id);
+    let res = evs
+        .iter()
+        .find(|e| e["kind"] == "tool_result")
+        .expect("a tool_result event");
+    assert_eq!(res["error"], false);
+    assert!(
+        res["text"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("File created successfully"))
+    );
+    let tool = evs.iter().find(|e| e["kind"] == "tool").unwrap();
+    assert_eq!(tool["id"], res["id"]);
 }
 
 #[test]

@@ -298,3 +298,64 @@ pub trait Sessions: Send + Sync {
         None
     }
 }
+
+/// The most of a tool's output (or command) the thread log keeps per event. A longer output keeps
+/// its head and its tail (errors and totals sit at the end) with one marker line between them.
+pub const TOOL_TEXT_HEAD: usize = 12_000;
+pub const TOOL_TEXT_TAIL: usize = 4_000;
+
+/// `s` as the thread log keeps it: whole when it fits, else head + marker + tail. The bool says
+/// whether anything was left out.
+pub fn clip_tool_text(s: &str) -> (String, bool) {
+    let total = s.chars().count();
+    if total <= TOOL_TEXT_HEAD + TOOL_TEXT_TAIL {
+        return (s.to_string(), false);
+    }
+    let head: String = s.chars().take(TOOL_TEXT_HEAD).collect();
+    let tail: String = s.chars().skip(total - TOOL_TEXT_TAIL).collect();
+    let gone = total - TOOL_TEXT_HEAD - TOOL_TEXT_TAIL;
+    (format!("{head}\n... {gone} characters left out ...\n{tail}"), true)
+}
+
+/// The `text` (and `truncated`) fields of a `tool_result` event, for output that is not empty.
+pub fn tool_result_fields(ev: &mut Value, text: &str) {
+    if text.trim().is_empty() {
+        return;
+    }
+    let (t, cut) = clip_tool_text(text);
+    ev["text"] = json!(t);
+    if cut {
+        ev["truncated"] = json!(true);
+    }
+}
+
+#[cfg(test)]
+mod tool_text_tests {
+    use super::*;
+
+    #[test]
+    fn short_output_is_kept_whole() {
+        assert_eq!(clip_tool_text("ok\n"), ("ok\n".to_string(), false));
+    }
+
+    #[test]
+    fn long_output_keeps_head_and_tail() {
+        let s = format!("{}{}", "a".repeat(20_000), "END");
+        let (t, cut) = clip_tool_text(&s);
+        assert!(cut);
+        assert!(t.starts_with("aaaa"));
+        assert!(t.ends_with("END"));
+        assert!(t.contains("characters left out"));
+        assert!(t.chars().count() < 16_100);
+    }
+
+    #[test]
+    fn empty_output_adds_no_field() {
+        let mut ev = json!({"kind": "tool_result", "id": "x"});
+        tool_result_fields(&mut ev, "  \n");
+        assert!(ev.get("text").is_none());
+        tool_result_fields(&mut ev, "hello");
+        assert_eq!(ev["text"], "hello");
+        assert!(ev.get("truncated").is_none());
+    }
+}
