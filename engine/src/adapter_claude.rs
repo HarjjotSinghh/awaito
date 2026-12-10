@@ -33,8 +33,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 
 use crate::adapter::{
-    Adapter, AdapterError, Answer, Availability, Emit, Fork, Interrupt, Respond, RunSpec,
-    SessionInfo, Sessions, Steer, Waiting, clip_tool_text, tool_result_fields,
+    Adapter, AdapterError, Answer, Availability, Emit, Fork, Interrupt, ModelCache, Respond,
+    RunSpec, SessionInfo, Sessions, Steer, Waiting, clip_tool_text, probe_json, tool_result_fields,
 };
 use crate::health;
 use crate::store::realpath;
@@ -518,6 +518,8 @@ struct Shared {
     /// Session files already read, by path, with the size and change time they had: the live scan
     /// runs every few seconds and a long session file is many megabytes.
     seen: Mutex<HashMap<PathBuf, (SeenKey, SessionRead)>>,
+    /// The model list `initialize` reported (`models`).
+    models: Arc<ModelCache>,
 }
 
 /// What `read_session` gives for one file.
@@ -550,6 +552,7 @@ impl ClaudeAdapter {
                 usage: Mutex::new(json!({})),
                 seq: AtomicU64::new(0),
                 seen: Mutex::new(HashMap::new()),
+                models: Arc::default(),
             }),
         }
     }
@@ -1802,6 +1805,13 @@ impl Adapter for ClaudeAdapter {
         })
     }
 
+    /// The models this login can use, from the `models` list a bare `initialize` returns (the same
+    /// list Claude Code's own /model picker shows, older ones flagged `overflow`). No model call.
+    fn models(&self) -> Vec<Value> {
+        let cfg = self.inner.cfg.clone();
+        self.inner.models.get(move || claude_models(&cfg))
+    }
+
     /// `claude --version`, cached for 30 s. No model call.
     fn available(&self) -> Result<Availability, AdapterError> {
         if let Some((at, a)) = lock(&self.inner.avail).as_ref()
@@ -2638,6 +2648,60 @@ fn merge_usage(store: &mut Value, info: &Value) {
     store["unifiedWindows"] = wins;
 }
 
+/// Ask a short-lived `claude -p` child for its model list: `initialize` only, no prompt, so no
+/// model call and no session file. The `default` alias is folded into the model it resolves to.
+fn claude_models(cfg: &ClaudeConfig) -> Vec<Value> {
+    let mut cmd = Command::new(&cfg.bin);
+    strip_session_markers(&mut cmd);
+    cmd.args([
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+    ])
+    .envs(cfg.env.iter().map(|(k, v)| (k, v)))
+    .current_dir(std::env::temp_dir());
+    let init = json!({"type": "control_request", "request_id": "awaito-models",
+                      "request": {"subtype": "initialize", "hooks": null}});
+    let got = probe_json(cmd, &[init], Duration::from_secs(20), |v| {
+        (v["type"] == "control_response").then(|| v["response"]["response"]["models"].clone())
+    });
+    claude_model_list(
+        got.as_ref()
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]),
+    )
+}
+
+/// `initialize`'s `models` in the engine's shape (see `Adapter::models`).
+fn claude_model_list(raw: &[Value]) -> Vec<Value> {
+    let default = raw
+        .iter()
+        .find(|m| m["value"] == "default")
+        .and_then(|m| m["resolvedModel"].as_str())
+        .unwrap_or("");
+    raw.iter()
+        .filter_map(|m| {
+            let id = m["value"]
+                .as_str()
+                .filter(|v| !v.is_empty() && *v != "default")?;
+            let more = m["overflow"].as_bool().unwrap_or(false);
+            Some(json!({
+                "id": id,
+                "name": m["displayName"].as_str().unwrap_or(id),
+                "description": m["description"].as_str().unwrap_or(""),
+                "efforts": m.get("supportedEffortLevels").cloned().unwrap_or_else(|| json!([])),
+                "fast": m["supportsFastMode"].as_bool().unwrap_or(false),
+                "more": more,
+                "default": !more && !default.is_empty() && m["resolvedModel"] == default,
+            }))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -2920,5 +2984,36 @@ mod tests {
         assert_eq!(info.model.as_deref(), Some("claude-haiku-5-5"));
         assert_eq!(info.created_at.as_deref(), Some("2026-11-14T10:00:00Z"));
         assert_eq!(info.updated_at.as_deref(), Some("2026-11-14T10:00:05Z"));
+    }
+
+    #[test]
+    fn model_list_folds_default_and_keeps_overflow() {
+        let raw = vec![
+            json!({"value": "default", "resolvedModel": "claude-opus-5-5", "displayName": "Default"}),
+            json!({"value": "opus", "resolvedModel": "claude-opus-5-5", "displayName": "Opus 5.5",
+                   "description": "Most capable", "supportedEffortLevels": ["low", "high"],
+                   "supportsFastMode": true}),
+            json!({"value": "sonnet", "resolvedModel": "claude-sonnet-5-5", "displayName": "Sonnet 5.5"}),
+            json!({"value": "claude-opus-4-8", "resolvedModel": "claude-opus-4-8", "overflow": true}),
+        ];
+        let l = claude_model_list(&raw);
+        assert_eq!(l.len(), 3);
+        assert_eq!(l[0]["id"], "opus");
+        assert_eq!(l[0]["default"], true);
+        assert_eq!(l[0]["fast"], true);
+        assert_eq!(l[0]["efforts"], json!(["low", "high"]));
+        assert_eq!(l[1]["default"], false);
+        assert_eq!(l[1]["efforts"], json!([]));
+        assert_eq!(l[2]["more"], true);
+        assert_eq!(l[2]["name"], "claude-opus-4-8");
+    }
+
+    /// Runs the real `claude` on PATH: `cargo test -- --ignored live_claude_models`.
+    #[test]
+    #[ignore]
+    fn live_claude_models() {
+        let l = claude_models(&ClaudeConfig::default());
+        eprintln!("{}", serde_json::to_string_pretty(&l).unwrap());
+        assert!(l.len() > 3);
     }
 }

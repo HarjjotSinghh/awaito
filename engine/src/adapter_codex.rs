@@ -32,8 +32,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 
 use crate::adapter::{
-    Adapter, AdapterError, Answer, Availability, Emit, Interrupt, Respond, RunSpec, SessionInfo,
-    Sessions, Steer, clip_tool_text, tool_result_fields,
+    Adapter, AdapterError, Answer, Availability, Emit, Interrupt, ModelCache, Respond, RunSpec,
+    SessionInfo, Sessions, Steer, clip_tool_text, probe_json, tool_result_fields,
 };
 use crate::health;
 use crate::store::realpath;
@@ -562,6 +562,8 @@ struct Shared {
     /// The last `rateLimits` Codex reported.
     limits: Mutex<Value>,
     seen: Mutex<HashMap<PathBuf, (SeenKey, SessionRead)>>,
+    /// The model list `model/list` reported.
+    models: Arc<ModelCache>,
 }
 
 impl Shared {
@@ -626,6 +628,7 @@ impl CodexAdapter {
                 avail: Mutex::new(None),
                 limits: Mutex::new(json!({})),
                 seen: Mutex::new(HashMap::new()),
+                models: Arc::default(),
             }),
         }
     }
@@ -1438,6 +1441,12 @@ impl Adapter for CodexAdapter {
         self.proc(thread_id).is_some_and(|p| !p.exited.is_set())
     }
 
+    /// The models `model/list` reports for this login (hidden ones left out). No model call.
+    fn models(&self) -> Vec<Value> {
+        let cfg = self.inner.cfg.clone();
+        self.inner.models.get(move || codex_models(&cfg))
+    }
+
     /// The last rate-limit windows Codex reported.
     fn usage(&self) -> Value {
         let limits = lock(&self.inner.limits).clone();
@@ -1696,6 +1705,65 @@ impl Sessions for CodexAdapter {
     }
 }
 
+/// Ask a short-lived `codex app-server` for `model/list` (the picker's list, hidden ones left
+/// out). No model call, no thread.
+fn codex_models(cfg: &CodexConfig) -> Vec<Value> {
+    let mut cmd = Command::new(&cfg.bin);
+    cmd.arg("app-server")
+        .args(&cfg.extra_args)
+        .envs(cfg.env.iter().map(|(k, v)| (k, v)))
+        .current_dir(std::env::temp_dir());
+    let lines = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+               "params": {"clientInfo": {"name": "awaito", "title": "Awaito",
+                                         "version": env!("CARGO_PKG_VERSION")}}}),
+        json!({"jsonrpc": "2.0", "method": "initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "model/list", "params": {"limit": 200}}),
+    ];
+    let got = probe_json(cmd, &lines, Duration::from_secs(20), |v| {
+        (v["id"] == 2).then(|| v["result"]["data"].clone())
+    });
+    codex_model_list(
+        got.as_ref()
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]),
+    )
+}
+
+/// `model/list` data in the engine's shape (see `Adapter::models`).
+fn codex_model_list(raw: &[Value]) -> Vec<Value> {
+    raw.iter()
+        .filter(|m| !m["hidden"].as_bool().unwrap_or(false))
+        .filter_map(|m| {
+            let id = m["model"]
+                .as_str()
+                .or(m["id"].as_str())
+                .filter(|v| !v.is_empty())?;
+            let efforts: Vec<Value> = m["supportedReasoningEfforts"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .map(|e| e["reasoningEffort"].clone())
+                        .filter(|e| e.is_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let fast = m["serviceTiers"].as_array().is_some_and(|t| !t.is_empty());
+            Some(json!({
+                "id": id,
+                "name": m["displayName"].as_str().unwrap_or(id),
+                "description": m["description"].as_str().unwrap_or(""),
+                "efforts": efforts,
+                "defaultEffort": m["defaultReasoningEffort"],
+                "fast": fast,
+                "more": false,
+                "default": m["isDefault"].as_bool().unwrap_or(false),
+            }))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1732,6 +1800,7 @@ mod tests {
             avail: M::new(None),
             limits: M::new(json!({})),
             seen: M::new(HashMap::new()),
+            models: Arc::default(),
         };
         (p, sh)
     }
@@ -2051,5 +2120,33 @@ mod tests {
             Some("httpConnectionFailed")
         );
         assert_eq!(error_kind(&json!({"codexErrorInfo": null})), None);
+    }
+
+    #[test]
+    fn model_list_skips_hidden_and_reads_efforts() {
+        let raw = vec![
+            json!({"id": "gpt-a", "model": "gpt-a", "displayName": "GPT A", "isDefault": true,
+                   "defaultReasoningEffort": "medium", "serviceTiers": ["fast"],
+                   "supportedReasoningEfforts": [{"reasoningEffort": "low"}, {"reasoningEffort": "ultra"}]}),
+            json!({"id": "gpt-h", "model": "gpt-h", "hidden": true}),
+            json!({"id": "gpt-b", "model": "gpt-b"}),
+        ];
+        let l = codex_model_list(&raw);
+        assert_eq!(l.len(), 2);
+        assert_eq!(l[0]["default"], true);
+        assert_eq!(l[0]["fast"], true);
+        assert_eq!(l[0]["efforts"], json!(["low", "ultra"]));
+        assert_eq!(l[0]["defaultEffort"], "medium");
+        assert_eq!(l[1]["name"], "gpt-b");
+        assert_eq!(l[1]["fast"], false);
+    }
+
+    /// Runs the real `codex` on PATH: `cargo test -- --ignored live_codex_models`.
+    #[test]
+    #[ignore]
+    fn live_codex_models() {
+        let l = codex_models(&CodexConfig::default());
+        eprintln!("{}", serde_json::to_string_pretty(&l).unwrap());
+        assert!(l.len() > 2);
     }
 }

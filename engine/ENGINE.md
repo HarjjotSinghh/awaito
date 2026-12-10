@@ -307,6 +307,13 @@ The engine runs as its own process, one per Awaito home. It owns an `Engine` wit
     time the engine received that window's report.
     Claude reports windows on every turn (`five_hour`, `seven_day`, ...), and the engine keeps each window's
     latest report, so one event that names only `seven_day` does not erase `five_hour`.
+  - `models {agent}`: `{agent, models: [{id, name, description?, efforts, defaultEffort?, fast?, more?, default?}]}`.
+    The models the agent CLI says this login can use, for a picker. Claude: the `models` list a bare `initialize`
+    returns from a short-lived `claude -p` child (the `default` alias is folded into the entry it resolves to,
+    and `more` marks the older ones Claude Code shows under "show more"). Codex: `model/list` from a short-lived
+    `codex app-server`, hidden models left out. No model call is made. The list is cached for 10 minutes and
+    then refreshed in the background; until a probe succeeds the result is the capability `models` as bare
+    `{id, name, efforts}`. Any listed `id` is a valid `model` for `start` and `switch`.
   - `threads {agent?, project?, status?, origin?}`: `{threads: [view]}`, newest first.
   - `thread {id}`: view. `events {id, after?, limit?}`: `{events, last, epoch}` (each event carries `seq` and `epoch`).
   - `start {agent, project, prompt, model?, effort?, title?, options?, access?, autoResume?, requestTimeout?, commandId?}`.

@@ -215,6 +215,14 @@ pub trait Adapter: Send + Sync {
         json!({})
     }
 
+    /// The models the agent offers right now, as it reports them (`{id, name, description,
+    /// efforts, defaultEffort, fast, more, default}` each; `more` marks one a picker folds under
+    /// "Show more"). No model call; an adapter may run a short helper child and cache the list.
+    /// Empty when the agent cannot say; callers then fall back to `capabilities.models`.
+    fn models(&self) -> Vec<Value> {
+        Vec::new()
+    }
+
     /// `{"ok": bool, ...}` about the adapter's own processes.
     fn health(&self) -> Value {
         json!({"ok": true})
@@ -360,5 +368,177 @@ mod tool_text_tests {
         tool_result_fields(&mut ev, "hello");
         assert_eq!(ev["text"], "hello");
         assert!(ev.get("truncated").is_none());
+    }
+}
+
+/// A model list cached by an adapter: fresh for ten minutes, then served stale while one
+/// background probe refreshes it, so a picker never waits on the helper child twice.
+#[derive(Default)]
+pub struct ModelCache {
+    /// The last good list with its time, and whether a background refresh is running.
+    st: std::sync::Mutex<(Option<Stamped>, bool)>,
+}
+
+type Stamped = (std::time::Instant, Vec<Value>);
+
+impl ModelCache {
+    const FRESH: std::time::Duration = std::time::Duration::from_secs(600);
+
+    /// The cached list, probing with `probe` when there is none yet (blocking, once) or in the
+    /// background when it is stale. A failed probe (empty list) keeps the last good one.
+    pub fn get(self: &Arc<Self>, probe: impl Fn() -> Vec<Value> + Send + 'static) -> Vec<Value> {
+        let mut g = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        match &g.0 {
+            Some((at, list)) if at.elapsed() < Self::FRESH => list.clone(),
+            Some((_, list)) => {
+                let list = list.clone();
+                if !g.1 {
+                    g.1 = true;
+                    let me = Arc::clone(self);
+                    std::thread::spawn(move || {
+                        let fresh = probe();
+                        let mut g = me.st.lock().unwrap_or_else(|e| e.into_inner());
+                        if !fresh.is_empty() {
+                            g.0 = Some((std::time::Instant::now(), fresh));
+                        }
+                        g.1 = false;
+                    });
+                }
+                list
+            }
+            None => {
+                drop(g);
+                let fresh = probe();
+                if !fresh.is_empty() {
+                    let mut g = self.st.lock().unwrap_or_else(|e| e.into_inner());
+                    g.0 = Some((std::time::Instant::now(), fresh.clone()));
+                }
+                fresh
+            }
+        }
+    }
+}
+
+/// Run a short-lived helper child (a model list probe): write `lines` to its stdin as JSON lines
+/// and return the first stdout JSON line `pick` accepts, or None after `wait`. The child leads its
+/// own process group and the whole group is killed either way. No model call.
+pub fn probe_json(
+    mut cmd: std::process::Command,
+    lines: &[Value],
+    wait: std::time::Duration,
+    pick: impl Fn(&Value) -> Option<Value> + Send + 'static,
+) -> Option<Value> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let kill = |child: &mut std::process::Child| {
+        #[cfg(unix)]
+        {
+            unsafe extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            if let Ok(pid) = i32::try_from(child.id())
+                && pid > 0
+            {
+                // SAFETY: the child leads its own process group, so -pid names that group only.
+                unsafe {
+                    kill(-pid, 9);
+                }
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        kill(&mut child);
+        return None;
+    };
+    for l in lines {
+        if writeln!(stdin, "{l}").is_err() {
+            break;
+        }
+    }
+    let _ = stdin.flush();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some(x) = serde_json::from_str::<Value>(&line)
+                .ok()
+                .and_then(|v| pick(&v))
+            {
+                let _ = tx.send(x);
+                return;
+            }
+        }
+    });
+    let got = rx.recv_timeout(wait).ok();
+    drop(stdin);
+    kill(&mut child);
+    got
+}
+
+#[cfg(test)]
+mod model_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn probe_json_returns_the_picked_line_and_kills_the_child() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "read l; echo nope; echo '{\"a\":1}'; sleep 30"]);
+        let t = std::time::Instant::now();
+        let got = probe_json(
+            cmd,
+            &[json!({"hi": 1})],
+            std::time::Duration::from_secs(5),
+            |v| v.get("a").cloned(),
+        );
+        assert_eq!(got, Some(json!(1)));
+        assert!(t.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn probe_json_times_out_on_a_silent_child() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 30"]);
+        let got = probe_json(cmd, &[], std::time::Duration::from_millis(300), |v| {
+            Some(v.clone())
+        });
+        assert_eq!(got, None);
+    }
+
+    #[test]
+    fn model_cache_probes_once_and_keeps_the_last_good_list() {
+        let c = Arc::new(ModelCache::default());
+        let n = Arc::new(AtomicUsize::new(0));
+        let n1 = n.clone();
+        assert_eq!(
+            c.get(move || {
+                n1.fetch_add(1, Ordering::SeqCst);
+                vec![json!("a")]
+            }),
+            vec![json!("a")]
+        );
+        let n2 = n.clone();
+        assert_eq!(
+            c.get(move || {
+                n2.fetch_add(1, Ordering::SeqCst);
+                vec![json!("b")]
+            }),
+            vec![json!("a")]
+        );
+        assert_eq!(n.load(Ordering::SeqCst), 1);
+        // an empty first probe caches nothing, so the next call probes again
+        let e = Arc::new(ModelCache::default());
+        assert!(e.get(Vec::new).is_empty());
+        assert_eq!(e.get(|| vec![json!("x")]), vec![json!("x")]);
     }
 }

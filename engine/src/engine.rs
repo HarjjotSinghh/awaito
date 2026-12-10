@@ -547,6 +547,27 @@ impl Engine {
         Value::Object(out)
     }
 
+    /// The models an agent can run, for a picker: the list the agent CLI reports (see
+    /// `Adapter::models`), or its capability list as bare `{id, name}` when it reports none.
+    pub fn models(&self, agent: &str) -> Result<Vec<Value>, EngineError> {
+        let (a, caps) = {
+            let reg = self.reg();
+            match (reg.adapters.get(agent), reg.caps.get(agent)) {
+                (Some(a), Some(c)) => (a.clone(), c.clone()),
+                _ => return Err(bad_request(format!("unknown agent: {agent}"))),
+            }
+        };
+        let list = a.models();
+        if !list.is_empty() {
+            return Ok(list);
+        }
+        Ok(caps
+            .models
+            .iter()
+            .map(|m| json!({"id": m, "name": m, "efforts": caps.efforts}))
+            .collect())
+    }
+
     pub fn agents(&self) -> Vec<AgentInfo> {
         let list: Vec<(String, Arc<dyn Adapter>, Capabilities)> = {
             let reg = self.reg();

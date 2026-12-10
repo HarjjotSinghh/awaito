@@ -502,6 +502,11 @@ impl Daemon {
             })),
             "agents" => Ok(json!({"agents": eng.agents()})),
             "usage" => Ok(json!({"agents": eng.usage()})),
+            // the models one agent can run (the CLI's own list), for the app's model picker
+            "models" => {
+                let agent = req_str(p, "agent")?;
+                Ok(json!({"agent": agent, "models": eng.models(agent)?}))
+            }
             // the text appended to the system prompt of a thread this engine starts, so the app's
             // first-run check (core/blockcheck.py) asks for the report with the same words
             "prompts" => Ok(json!({"claude": appended_prompt()})),
