@@ -240,3 +240,61 @@ fn stop_then_send_resumes_the_session() {
     assert_eq!(c.calls("session/resume")[0]["sessionId"], SESSION);
     assert_eq!(c.calls("session/new").len(), 1);
 }
+
+/// One real turn through `agy acp`, then a cold resume in a new child. Costs two small model calls.
+/// Run with `AWAITO_LIVE_AGY=1 cargo test --test agy -- --ignored` (agy from `AWAITO_AGY` or PATH).
+#[test]
+#[ignore]
+fn test_live_agy() {
+    if std::env::var("AWAITO_LIVE_AGY").as_deref() != Ok("1") {
+        eprintln!("set AWAITO_LIVE_AGY=1 to run");
+        return;
+    }
+    let b = Base::new();
+    let bin = std::env::var("AWAITO_AGY").unwrap_or_else(|_| "agy".into());
+    let a = Arc::new(AgyAdapter::new(AgyConfig {
+        bin: bin.into(),
+        stop_grace: 3.0,
+        ..AgyConfig::default()
+    }));
+    let dyn_a: Arc<dyn Adapter> = a.clone();
+    let eng = Engine::with_config(b.store.clone(), vec![dyn_a], EngineConfig::default()).unwrap();
+    let r = eng
+        .start(
+            "agy",
+            &b.proj,
+            "Reply with the single word ok and nothing else.",
+            StartArgs::default().model("gemini-4-neon").effort("low"),
+        )
+        .unwrap();
+    assert!(eng.wait(&r.id, 180.0), "first turn did not end");
+    let rec = b.store.get(&r.id).unwrap().unwrap();
+    let evs = b.store.events(&r.id, None, None).unwrap();
+    assert_eq!(rec.status, Status::Idle, "{evs:?}");
+    assert!(rec.session.is_some());
+    assert!(
+        rec.last_agent.to_lowercase().contains("ok"),
+        "{}",
+        rec.last_agent
+    );
+    eprintln!(
+        "turn 1: session {:?}, reply {:?}",
+        rec.session, rec.last_agent
+    );
+    // an idle thread keeps its child: end it, so the next message reopens the session cold
+    a.shutdown();
+    assert!(until(|| !a.is_running(&r.id), 10.0), "child did not exit");
+    eng.send(
+        &r.id,
+        "What single word did you reply with last time? Answer with that word only.",
+        SendArgs::default(),
+    )
+    .unwrap();
+    assert!(eng.wait(&r.id, 180.0), "resumed turn did not end");
+    let rec2 = b.store.get(&r.id).unwrap().unwrap();
+    let evs = b.store.events(&r.id, None, None).unwrap();
+    assert_eq!(rec2.status, Status::Idle, "{evs:?}");
+    assert_eq!(rec2.session, rec.session, "resume kept the session");
+    eprintln!("turn 2 (cold resume): reply {:?}", rec2.last_agent);
+    a.shutdown();
+}
