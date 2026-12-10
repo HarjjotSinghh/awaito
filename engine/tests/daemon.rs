@@ -52,6 +52,7 @@ fn spawn_with(home: &Path, extra: &[&str], err: Stdio) -> Child {
             "--no-claude",
             "--no-t3",
             "--no-codex",
+            "--no-agy",
             "--tick",
             "0.2",
         ])
@@ -555,6 +556,7 @@ fn t3_adapter_registers_from_the_flag_and_runs_a_turn() {
             &home.0.to_string_lossy(),
             "--no-claude",
             "--no-codex",
+            "--no-agy",
         ])
         .args(["--t3", env!("CARGO_BIN_EXE_fake_t3"), "--tick", "0.2"])
         .env("FAKE_T3_DIR", &state)

@@ -1,0 +1,5 @@
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"d8e62d28-9b52-45f5-acfd-ec168d01e808","update":{"sessionUpdate":"usage_update","used":0,"size":1048576}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"d8e62d28-9b52-45f5-acfd-ec168d01e808","update":{"sessionUpdate":"session_info_update","title":"Reply With The Word Ok"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"d8e62d28-9b52-45f5-acfd-ec168d01e808","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"},"messageId":"step-1"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"d8e62d28-9b52-45f5-acfd-ec168d01e808","update":{"sessionUpdate":"usage_update","used":31285,"size":1048576}}}
+{"fake":"result","result":{"stopReason":"end_turn","usage":{"inputTokens":31139,"outputTokens":146,"cachedReadTokens":0,"cachedWriteTokens":0,"thoughtTokens":144,"totalTokens":31285}}}

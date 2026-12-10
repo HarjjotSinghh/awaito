@@ -8,6 +8,7 @@ mod json;
 mod sync;
 
 pub mod adapter;
+pub mod adapter_agy;
 pub mod adapter_claude;
 pub mod adapter_codex;
 pub mod adapter_t3;
@@ -25,6 +26,7 @@ pub use adapter::{
     Adapter, AdapterError, Answer, Availability, Emit, Fork, Interrupt, Respond, RunSpec,
     SessionInfo, Sessions, Steer, Waiting,
 };
+pub use adapter_agy::{AgyAdapter, AgyConfig};
 pub use adapter_claude::{
     ASK_PROMPT, AskTool, ClaudeAdapter, ClaudeConfig, REPORT_PROMPT, appended_prompt,
 };

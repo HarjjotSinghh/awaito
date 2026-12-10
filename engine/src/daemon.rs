@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 
 use crate::adapter::{Adapter, Answer};
+use crate::adapter_agy::{AgyAdapter, AgyConfig};
 use crate::adapter_claude::{AskTool, ClaudeAdapter, ClaudeConfig, appended_prompt};
 use crate::adapter_codex::{CodexAdapter, CodexConfig};
 use crate::adapter_t3::{T3Adapter, T3Config};
@@ -925,6 +926,8 @@ pub struct Options {
     pub no_t3: bool,
     pub codex: Option<PathBuf>,
     pub no_codex: bool,
+    pub agy: Option<PathBuf>,
+    pub no_agy: bool,
     /// Seconds between ticks.
     pub tick: f64,
     pub life: Lifecycle,
@@ -933,7 +936,7 @@ pub struct Options {
 pub const USAGE: &str = "usage: awaito-engined [--home DIR] [--claude PATH] [--no-claude] [--fake] [--tick SECS]
                       [--idle-exit SECS] [--parent-pid PID] [--parent-grace SECS]
                       [--mcp-server PATH] [--no-ask] [--t3 PATH] [--no-t3]
-                      [--codex PATH] [--no-codex]
+                      [--codex PATH] [--no-codex] [--agy PATH] [--no-agy]
 
   --home DIR           Awaito home (default: $AWAITO_HOME, else ~/.awaito); the socket is DIR/engine.sock
   --claude PATH        the claude executable (default: $AWAITO_CLAUDE, else \"claude\" in DIR/config.json, else PATH)
@@ -947,6 +950,9 @@ pub const USAGE: &str = "usage: awaito-engined [--home DIR] [--claude PATH] [--n
   --codex PATH         the codex executable (default: $AWAITO_CODEX, else \"codex\" in DIR/config.json, else PATH);
                        the Codex adapter is registered only when it is an executable file
   --no-codex           do not register the Codex adapter
+  --agy PATH           the Antigravity agy executable (default: $AWAITO_AGY, else \"agy\" in DIR/config.json, else
+                       PATH); the Antigravity adapter is registered only when it is an executable file
+  --no-agy             do not register the Antigravity adapter
   --fake               register the fake adapter as \"fake\" (tests)
   --tick SECS          seconds between engine ticks (default 2)
   --idle-exit SECS     exit after this long with no live thread, connection or request (default 600, 0 = never)
@@ -1001,6 +1007,8 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             "--no-t3" => o.no_t3 = true,
             "--codex" => o.codex = Some(PathBuf::from(val("--codex")?)),
             "--no-codex" => o.no_codex = true,
+            "--agy" => o.agy = Some(PathBuf::from(val("--agy")?)),
+            "--no-agy" => o.no_agy = true,
             "-h" | "--help" => return Err(String::new()),
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -1174,6 +1182,41 @@ pub fn codex_bin(flag: Option<&Path>, home: &Path) -> Option<PathBuf> {
         }
     }
     best.map(|(_, p)| p)
+}
+
+/// The Antigravity executable: the flag, else $AWAITO_AGY, else "agy" in config.json, else `agy` on
+/// PATH or in the usual install folders (an app's PATH often lacks them). None when that is not an
+/// executable file: Antigravity's CLI is not installed, and the adapter is left out.
+pub fn agy_bin(flag: Option<&Path>, home: &Path) -> Option<PathBuf> {
+    let from_env = || {
+        std::env::var_os("AWAITO_AGY")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let from_cfg = || {
+        fs::read(home.join("config.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|c| c.get("agy").and_then(Value::as_str).map(PathBuf::from))
+            .filter(|p| !p.as_os_str().is_empty())
+    };
+    if let Some(p) = flag
+        .map(Path::to_path_buf)
+        .or_else(from_env)
+        .or_else(from_cfg)
+    {
+        return runnable(&p).then_some(p);
+    }
+    let name = if cfg!(windows) { "agy.exe" } else { "agy" };
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    if let Some(h) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(h).join(".local").join("bin"));
+    }
+    dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    dirs.push(PathBuf::from("/usr/local/bin"));
+    dirs.into_iter().map(|d| d.join(name)).find(|p| runnable(p))
 }
 
 /// Bin folders of Node version managers (fnm, nvm, Volta, Bun), newest Node first. npm puts `codex`
@@ -1403,6 +1446,20 @@ pub fn main(args: &[String]) -> i32 {
                 adapters.push(Arc::new(CodexAdapter::new(cfg)));
             }
             None => log("codex not found: the Codex adapter is not registered"),
+        }
+    }
+    if !o.no_agy {
+        match agy_bin(o.agy.as_deref(), &home) {
+            Some(bin) => {
+                log(&format!("agy: {}", bin.display()));
+                let cfg = AgyConfig {
+                    env: vec![("PATH".to_string(), path_with(&bin))],
+                    bin,
+                    ..AgyConfig::default()
+                };
+                adapters.push(Arc::new(AgyAdapter::new(cfg)));
+            }
+            None => log("agy not found: the Antigravity adapter is not registered"),
         }
     }
     if o.fake {

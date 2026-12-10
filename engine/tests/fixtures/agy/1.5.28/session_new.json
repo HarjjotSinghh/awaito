@@ -1,0 +1,128 @@
+{
+ "sessionId": "d8e62d28-9b52-45f5-acfd-ec168d01e808",
+ "models": {
+  "currentModelId": "gemini-4-neon-high"
+ },
+ "modes": {
+  "currentModeId": "default",
+  "availableModes": [
+   {
+    "id": "default",
+    "name": "Default",
+    "description": "Ask before edits and commands, per your permission settings."
+   },
+   {
+    "id": "accept-edits",
+    "name": "Accept edits",
+    "description": "Approve file edits in the workspace without asking."
+   },
+   {
+    "id": "auto",
+    "name": "Auto",
+    "description": "Approve edits and safe commands; ask before irreversible actions."
+   },
+   {
+    "id": "plan",
+    "name": "Plan",
+    "description": "Plan carefully before executing a task."
+   }
+  ]
+ },
+ "configOptions": [
+  {
+   "id": "model",
+   "name": "Model",
+   "category": "model",
+   "type": "select",
+   "currentValue": "gemini-4-neon",
+   "options": [
+    {
+     "value": "gemini-4-neon",
+     "name": "Gemini 4 Neon"
+    },
+    {
+     "value": "gemini-4-carbon",
+     "name": "Gemini 4 Carbon"
+    },
+    {
+     "value": "gemini-4-hydrogen",
+     "name": "Gemini 4 Hydrogen"
+    },
+    {
+     "value": "gemini-pro-orchestrator-neon",
+     "name": "Orchestrator (Neon)"
+    },
+    {
+     "value": "gemini-pro-orchestrator",
+     "name": "Orchestrator (Carbon)"
+    },
+    {
+     "value": "gemini-pro-orchestrator-argon",
+     "name": "Orchestrator (Argon)"
+    },
+    {
+     "value": "claude-opus-5-5",
+     "name": "Claude Opus 5.5"
+    },
+    {
+     "value": "claude-sonnet-5-5",
+     "name": "Claude Sonnet 5.5"
+    }
+   ]
+  },
+  {
+   "id": "thought_level",
+   "name": "Thinking Level",
+   "category": "thought_level",
+   "type": "select",
+   "currentValue": "high",
+   "options": [
+    {
+     "value": "low",
+     "name": "Low"
+    },
+    {
+     "value": "medium",
+     "name": "Medium"
+    },
+    {
+     "value": "high",
+     "name": "High"
+    },
+    {
+     "value": "xhigh",
+     "name": "Extra"
+    }
+   ]
+  },
+  {
+   "id": "mode",
+   "name": "Mode",
+   "category": "mode",
+   "type": "select",
+   "currentValue": "default",
+   "options": [
+    {
+     "value": "default",
+     "name": "Default",
+     "description": "Ask before edits and commands, per your permission settings."
+    },
+    {
+     "value": "accept-edits",
+     "name": "Accept edits",
+     "description": "Approve file edits in the workspace without asking."
+    },
+    {
+     "value": "auto",
+     "name": "Auto",
+     "description": "Approve edits and safe commands; ask before irreversible actions."
+    },
+    {
+     "value": "plan",
+     "name": "Plan",
+     "description": "Plan carefully before executing a task."
+    }
+   ]
+  }
+ ]
+}
