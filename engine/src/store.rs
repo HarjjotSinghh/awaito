@@ -37,7 +37,7 @@ pub const LAST_AGENT_CHARS: usize = 600;
 pub const LAST_USER_CHARS: usize = 300;
 
 /// `threads.FIELDS`: the record keys `update` may change.
-pub const FIELDS: [&str; 41] = [
+pub const FIELDS: [&str; 42] = [
     "title",
     "status",
     "session",
@@ -74,6 +74,7 @@ pub const FIELDS: [&str; 41] = [
     "subagents",
     "movedTo",
     "movedFrom",
+    "forkedFrom",
     "lastError",
     "retry",
     "context",
@@ -278,6 +279,10 @@ pub struct Record {
     /// On the thread a move started: `{id, agent, at}` of the thread it came from.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub moved_from: Option<Value>,
+    /// On a thread made by `Engine::fork`: `{threadId, at}`, the thread it branched from and the
+    /// seq of the agent message it was cut at (null for the tip). Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<Value>,
     /// Why the last turn failed, from `health::error_info`: `{kind, message, retryable, status?,
     /// code?, at}`. Cleared when a turn ends well. Absent otherwise, so older records still write
     /// back byte for byte (as are the four fields below).
@@ -345,6 +350,7 @@ impl Default for Record {
             subagents: None,
             moved_to: None,
             moved_from: None,
+            forked_from: None,
             last_error: None,
             retry: None,
             context: None,
@@ -411,6 +417,8 @@ pub struct Patch {
     pub moved_to: Option<Option<Value>>,
     #[serde(deserialize_with = "present")]
     pub moved_from: Option<Option<Value>>,
+    #[serde(deserialize_with = "present")]
+    pub forked_from: Option<Option<Value>>,
     #[serde(deserialize_with = "present")]
     pub last_error: Option<Option<Value>>,
     #[serde(deserialize_with = "present")]
@@ -489,6 +497,7 @@ impl Patch {
             subagents,
             moved_to,
             moved_from,
+            forked_from,
             last_error,
             retry,
             context,

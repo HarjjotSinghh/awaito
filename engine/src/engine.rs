@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::adapter::{
-    Adapter, AdapterError, Answer, Availability, Emit, RunSpec, SessionInfo, Sessions,
+    Adapter, AdapterError, Answer, Availability, Emit, ForkPoint, RunSpec, SessionInfo, Sessions,
 };
 use crate::caps::{Capabilities, CapsError, ENGINE_OPTIONS, check_caps, refine_caps};
 use crate::health;
@@ -23,8 +23,8 @@ use crate::store::{Limit, Patch, Record, Request, StoreError, ThreadStore, is_ag
 use crate::sync::{Flag, RLock, lock};
 use crate::time::{iso, now as wall_now, parse_iso};
 use crate::types::{
-    Access, AnswerPolicy, Channel, Decision, ErrorCode, InterruptLevel, LimitState, RequestType,
-    ResponseCapability, SendMode, Source, Stall, Status,
+    Access, AnswerPolicy, Channel, Decision, ErrorCode, ForkMode, InterruptLevel, LimitState,
+    RequestType, ResponseCapability, SendMode, Source, Stall, Status,
 };
 
 /// Start or send options: the adapter's share and the engine's share.
@@ -399,6 +399,69 @@ fn text_of(v: Option<&Value>) -> Option<String> {
 
 fn chars(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
+}
+
+/// A `user` event that starts a turn (a steer folds into the running one).
+fn starts_turn(ev: &Value) -> bool {
+    ev.get("kind").and_then(Value::as_str) == Some("user")
+        && ev.get("mode").and_then(Value::as_str) != Some("steer")
+}
+
+/// What `Engine::fork` keeps of a thread's log: `events[..end]`, `kept` turns, and the point to
+/// hand the adapter (None for a tip fork).
+#[derive(Debug, PartialEq)]
+struct ForkCut {
+    end: usize,
+    kept: usize,
+    point: Option<ForkPoint>,
+}
+
+/// Where a fork at the agent message `at` (a `text` event's seq) cuts `events`: after the last
+/// event of that message's turn, which ends where the next turn's `user` event starts. A cut in the
+/// last turn keeps everything and is a tip fork. None keeps everything too.
+fn fork_cut_of(events: &[Value], at: Option<i64>) -> Result<ForkCut, EngineError> {
+    let starts: Vec<usize> = (0..events.len())
+        .filter(|&i| starts_turn(&events[i]))
+        .collect();
+    let Some(seq) = at else {
+        return Ok(ForkCut {
+            end: events.len(),
+            kept: starts.len(),
+            point: None,
+        });
+    };
+    let i = events
+        .iter()
+        .position(|e| {
+            e.get("seq").and_then(Value::as_i64) == Some(seq)
+                && e.get("kind").and_then(Value::as_str) == Some("text")
+        })
+        .ok_or_else(|| bad_request(format!("no agent message with seq {seq} in this thread")))?;
+    let kept = starts.iter().filter(|&&s| s < i).count();
+    let next = starts.iter().copied().find(|&s| s > i);
+    let Some(mut end) = next else {
+        return Ok(ForkCut {
+            end: events.len(),
+            kept,
+            point: None,
+        });
+    };
+    let next_prompt = text_of(events[end].get("text"));
+    // an auto-resume note belongs to the turn it starts, not the one before
+    while end > i + 1 && events[end - 1].get("kind").and_then(Value::as_str) == Some("auto_resume")
+    {
+        end -= 1;
+    }
+    Ok(ForkCut {
+        end,
+        kept,
+        point: Some(ForkPoint {
+            seq,
+            kept,
+            dropped: starts.len() - kept,
+            next_prompt,
+        }),
+    })
 }
 
 fn round_to(x: f64, places: i32) -> f64 {
@@ -1847,6 +1910,125 @@ impl Engine {
             .store
             .append(tid, json!({"kind": "moved", "to": new.id, "agent": agent}));
         Ok((old, new))
+    }
+
+    /// Branch a new thread off `tid`: same agent, project, model, effort and access, title
+    /// "Fork of <title>", `forkedFrom: {threadId, at}`, idle. Its log is a copy of the source log up
+    /// to the end of the turn that holds the agent message `at` (a `text` event's seq), or all of it
+    /// when `at` is None, then one `forked` event. The session comes from the adapter's `fork`, so
+    /// the next `send` goes on from that point. Refused while a turn runs in `tid`, for an agent
+    /// without fork, for a cut before the last turn when the agent forks at the tip only, and for
+    /// an `at` that names no agent message. A repeated `command_id` returns the thread it made.
+    pub fn fork(
+        &self,
+        tid: &str,
+        at: Option<i64>,
+        command_id: Option<&str>,
+    ) -> Result<Record, EngineError> {
+        let cid = command_id.filter(|c| !c.is_empty());
+        if let Some(seen) = cid.and_then(|c| self.0.store.find_receipt(c))
+            && seen
+                .forked_from
+                .as_ref()
+                .and_then(|m| m.get("threadId"))
+                .and_then(Value::as_str)
+                == Some(tid)
+        {
+            return Ok(seen);
+        }
+        let rec = self.thread(tid)?;
+        if rec.read_only {
+            return Err(err(
+                ErrorCode::ReadOnly,
+                "this session runs outside Awaito; take it over first",
+            ));
+        }
+        let a = self.adapter_named(&rec.agent)?;
+        let mode = self.caps_for(&rec).fork;
+        let forker = a
+            .forker()
+            .filter(|_| mode != ForkMode::None)
+            .ok_or_else(|| bad_request(format!("{} cannot fork a conversation", rec.agent)))?;
+        if rec.status.is_busy() {
+            return Err(err(
+                ErrorCode::Busy,
+                format!(
+                    "{} is still working on this thread; fork it when the turn ends",
+                    rec.agent
+                ),
+            ));
+        }
+        let Some(session) = rec.session.clone().filter(|s| !s.is_empty()) else {
+            return Err(bad_request("this thread has no agent session to fork yet"));
+        };
+        let events = self.0.store.events(tid, None, None).map_err(store_err)?;
+        let cut = fork_cut_of(&events, at)?;
+        if cut.point.is_some() && mode == ForkMode::Tip {
+            return Err(bad_request(format!(
+                "{} can fork only from its latest message",
+                rec.agent
+            )));
+        }
+        let new_session = forker
+            .fork(tid, &session, cut.point.as_ref())
+            .map_err(adapter_err)?;
+        let kept = &events[..cut.end];
+        let last = |kind: &str| {
+            kept.iter()
+                .rev()
+                .filter(|e| e.get("kind").and_then(Value::as_str) == Some(kind))
+                .find_map(|e| text_of(e.get("text")))
+        };
+        let receipts = match cid {
+            Some(c) => crate::store::Receipts::default().with(c, "fork"),
+            None => crate::store::Receipts::default(),
+        };
+        let title = if rec.title.is_empty() {
+            "Fork".to_string()
+        } else {
+            format!("Fork of {}", rec.title)
+        };
+        let new = crate::store::NewThread {
+            title: Some(title),
+            prompt: last("user"),
+            model: rec.model.clone(),
+            effort: rec.effort.clone(),
+            session: Some(new_session),
+            fields: Patch {
+                status: Some(Status::Idle),
+                access: Some(rec.access),
+                answer_policy: Some(rec.answer_policy),
+                request_timeout: Some(rec.request_timeout),
+                capabilities: rec.capabilities.clone().map(Some),
+                agent_version: Some(rec.agent_version.clone()),
+                last_agent: last("text").map(|t| chars(&t, crate::store::LAST_AGENT_CHARS)),
+                turns: Some(cut.kept as i64),
+                forked_from: Some(Some(json!({"threadId": tid, "at": at}))),
+                receipts: Some(receipts),
+                ..Patch::default()
+            },
+            ..crate::store::NewThread::default()
+        };
+        let new = self
+            .0
+            .store
+            .create(&rec.agent, &rec.project.path, new)
+            .map_err(store_err)?;
+        for ev in kept {
+            let Some(m) = ev.as_object() else { continue };
+            if m.get("kind").and_then(Value::as_str) == Some("moved") {
+                continue; // the source moved on; the fork did not
+            }
+            let mut m = m.clone();
+            m.remove("seq");
+            m.remove("epoch");
+            let _ = self.0.store.append(&new.id, Value::Object(m));
+        }
+        let _ = self.0.store.append(
+            &new.id,
+            json!({"kind": "forked", "from": tid, "at": at, "agent": rec.agent}),
+        );
+        self.reload(&new.id)
     }
 
     pub fn sync(

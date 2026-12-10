@@ -692,3 +692,38 @@ fn move_answers_over_the_socket_and_refuses_what_it_cannot_do() {
         "not_found"
     );
 }
+
+#[test]
+fn fork_answers_over_the_socket() {
+    let d = Daemon::new();
+    let mut c = d.conn();
+    let tid = d.start(&mut c, "one");
+    c.status_until(&tid, "idle");
+    c.ok("send", json!({"id": tid, "text": "two"}));
+    c.status_until(&tid, "idle");
+    let evs = c.ok("events", json!({"id": tid}))["events"].clone();
+    let at = evs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "text")
+        .and_then(|e| e["seq"].as_i64())
+        .unwrap();
+    let res = c.ok("fork", json!({"threadId": tid, "at": at}));
+    let new = res["threadId"].as_str().unwrap().to_string();
+    assert_ne!(new, tid);
+    let v = c.status_until(&new, "idle");
+    assert_eq!(v["forkedFrom"], json!({"threadId": tid, "at": at}));
+    assert_eq!(v["lastAgent"], json!("echo: one"));
+    let tip = c.ok("fork", json!({"threadId": tid}));
+    assert!(tip["threadId"].is_string());
+    assert_eq!(
+        c.err_code("fork", json!({"threadId": tid, "at": 99999})),
+        "bad_request"
+    );
+    assert_eq!(c.err_code("fork", json!({})), "bad_request");
+    assert_eq!(
+        c.err_code("fork", json!({"threadId": "thr-000000000000"})),
+        "not_found"
+    );
+}

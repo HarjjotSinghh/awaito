@@ -246,7 +246,7 @@ pub trait Adapter: Send + Sync {
         None
     }
 
-    /// Reserved (M2). Needed when `fork` is not `none`.
+    /// Needed when `fork` is not `none`.
     fn forker(&self) -> Option<&dyn Fork> {
         None
     }
@@ -277,14 +277,51 @@ pub trait Respond: Send + Sync {
     ) -> Result<bool, AdapterError>;
 }
 
-/// Reserved (M2): a new session that branches from `session`. Returns the new session id.
+/// A new session that branches from `session`. Returns the new session id, which the engine stores
+/// on the new thread; the fork's first turn (`send` with that id as `spec.session`) runs it.
+/// `at` is None for a fork at the tip (capability `fork: tip`), else the point to cut at
+/// (capability `fork: checkpoint`). Refused while `thread_id` runs a turn.
 pub trait Fork: Send + Sync {
     fn fork(
         &self,
         thread_id: &str,
         session: &str,
-        at: Option<&str>,
+        at: Option<&ForkPoint>,
     ) -> Result<String, AdapterError>;
+}
+
+/// Where a fork cuts, worked out by the engine from the thread's event log. The fork keeps the
+/// turns up to and including the one that holds the agent message `seq`, and drops `dropped` turns
+/// after it (always at least one; a cut in the last turn is a tip fork and has no `ForkPoint`).
+/// `next_prompt` is the prompt of the first dropped turn, which an adapter matches against its own
+/// history: the event log of a synced or taken-over thread may not start where the session did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForkPoint {
+    pub seq: i64,
+    pub kept: usize,
+    pub dropped: usize,
+    pub next_prompt: Option<String>,
+}
+
+/// The index in `prompts` (an agent's own turn prompts, oldest first) of the first prompt a fork at
+/// `at` drops. A prompt equal to `at.next_prompt` (trimmed) wins, the one nearest index `at.kept`
+/// when the text repeats; with no match, `at.kept` when the counts agree. None when the point
+/// cannot be placed, or would drop the first prompt.
+pub fn fork_cut(prompts: &[String], at: &ForkPoint) -> Option<usize> {
+    let want = at
+        .next_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    let hit = want.and_then(|w| {
+        prompts
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| *i > 0 && p.trim() == w)
+            .min_by_key(|(i, _)| i.abs_diff(at.kept))
+            .map(|(i, _)| i)
+    });
+    hit.or_else(|| (prompts.len() == at.kept + at.dropped && at.kept > 0).then_some(at.kept))
 }
 
 /// Sessions the agent knows, started anywhere.
@@ -337,6 +374,48 @@ pub fn tool_result_fields(ev: &mut Value, text: &str) {
     ev["text"] = json!(t);
     if cut {
         ev["truncated"] = json!(true);
+    }
+}
+
+#[cfg(test)]
+mod fork_cut_tests {
+    use super::*;
+
+    fn pt(kept: usize, dropped: usize, next: Option<&str>) -> ForkPoint {
+        ForkPoint {
+            seq: 1,
+            kept,
+            dropped,
+            next_prompt: next.map(String::from),
+        }
+    }
+
+    fn v(p: &[&str]) -> Vec<String> {
+        p.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn the_next_prompt_text_places_the_cut() {
+        let p = v(&["a", "steered", "b", "c"]);
+        assert_eq!(fork_cut(&p, &pt(1, 2, Some("b"))), Some(2));
+        assert_eq!(fork_cut(&p, &pt(1, 2, Some("  c\n"))), Some(3));
+    }
+
+    #[test]
+    fn a_repeated_prompt_takes_the_one_nearest_the_count() {
+        let p = v(&["go", "go", "go", "go"]);
+        assert_eq!(fork_cut(&p, &pt(2, 2, Some("go"))), Some(2));
+        assert_eq!(fork_cut(&p, &pt(3, 1, Some("go"))), Some(3));
+    }
+
+    #[test]
+    fn no_match_falls_back_to_the_count_only_when_it_agrees() {
+        let p = v(&["a", "b", "c"]);
+        assert_eq!(fork_cut(&p, &pt(1, 2, Some("zzz"))), Some(1));
+        assert_eq!(fork_cut(&p, &pt(1, 3, Some("zzz"))), None);
+        assert_eq!(fork_cut(&p, &pt(2, 1, None)), Some(2));
+        // never drops the first prompt
+        assert_eq!(fork_cut(&p, &pt(0, 3, Some("a"))), None);
     }
 }
 

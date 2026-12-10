@@ -16,6 +16,9 @@
 //! - `askmsg ...`: asks a question in plain text (response_capability message) and ends the turn
 //!
 //! Turns run on a background thread unless the adapter is built with `sync: true`.
+//!
+//! Fork (`fork: checkpoint`) returns a new `fake-fork-<hex>` session and records the call; it
+//! refuses while a turn of the thread runs.
 
 use std::collections::HashMap;
 use std::ops::Deref;
@@ -26,8 +29,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::adapter::{
-    Adapter, AdapterError, Answer, Availability, Emit, Interrupt, Respond, RunSpec, SessionInfo,
-    Sessions, Steer,
+    Adapter, AdapterError, Answer, Availability, Emit, Fork, ForkPoint, Interrupt, Respond,
+    RunSpec, SessionInfo, Sessions, Steer,
 };
 use crate::store::realpath;
 use crate::sync::{Flag, lock};
@@ -89,10 +92,16 @@ pub enum Call {
         request: String,
         decision: Decision,
     },
+    Fork {
+        thread: String,
+        session: String,
+        /// The engine's cut point, when the fork is not at the tip.
+        at: Option<ForkPoint>,
+    },
 }
 
 impl Call {
-    /// The call's name: start, send, steer, stop, interrupt, respond.
+    /// The call's name: start, send, steer, stop, interrupt, respond, fork.
     pub fn kind(&self) -> &'static str {
         match self {
             Call::Start { .. } => "start",
@@ -101,6 +110,7 @@ impl Call {
             Call::Stop { .. } => "stop",
             Call::Interrupt { .. } => "interrupt",
             Call::Respond { .. } => "respond",
+            Call::Fork { .. } => "fork",
         }
     }
 }
@@ -172,7 +182,7 @@ impl FakeAdapter {
             "approvals": channel, "questions": channel,
             "usage_events": "structured", "status_authority": "protocol", "deterministic_turn_end": true,
             "resume": "cold", "sessions": true, "preset_session": o.preset_session, "thinking": true,
-            "partial": true,
+            "partial": true, "fork": "checkpoint",
             "models": ["fake-small", "fake-large"], "efforts": ["low", "high"],
             "options": o.options, "access": o.access,
         });
@@ -521,6 +531,29 @@ impl Adapter for FakeAdapter {
 
     fn lister(&self) -> Option<&dyn Sessions> {
         Some(self)
+    }
+
+    fn forker(&self) -> Option<&dyn Fork> {
+        Some(self)
+    }
+}
+
+impl Fork for FakeAdapter {
+    fn fork(
+        &self,
+        thread_id: &str,
+        session: &str,
+        at: Option<&ForkPoint>,
+    ) -> Result<String, AdapterError> {
+        self.call(Call::Fork {
+            thread: thread_id.into(),
+            session: session.into(),
+            at: at.cloned(),
+        });
+        if self.is_running(thread_id) {
+            return Err(AdapterError::failed("cannot fork while a turn runs"));
+        }
+        Ok(format!("fake-fork-{}", short_hex(8)))
     }
 }
 

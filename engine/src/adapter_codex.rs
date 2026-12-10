@@ -36,8 +36,9 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 
 use crate::adapter::{
-    Adapter, AdapterError, Answer, Availability, Emit, Interrupt, ModelCache, Respond, RunSpec,
-    SessionInfo, Sessions, Steer, clip_tool_text, probe_json, tool_result_fields,
+    Adapter, AdapterError, Answer, Availability, Emit, Fork, ForkPoint, Interrupt, ModelCache,
+    Respond, RunSpec, SessionInfo, Sessions, Steer, clip_tool_text, fork_cut, probe_json,
+    tool_result_fields,
 };
 use crate::health;
 use crate::store::realpath;
@@ -843,6 +844,15 @@ impl CodexAdapter {
             params["model"] = json!(m);
         }
         let opener = match session {
+            // a fork's first turn: codex branches the source thread in this child, then runs it
+            Some(s) if resume && parse_fork_session(s).is_some() => {
+                let (from, turn) = parse_fork_session(s).unwrap_or_default();
+                params["threadId"] = json!(from);
+                if let Some(t) = turn {
+                    params["lastTurnId"] = json!(t);
+                }
+                ("thread/fork".to_string(), params)
+            }
             Some(s) if resume => {
                 params["threadId"] = json!(s);
                 ("thread/resume".to_string(), params)
@@ -1539,7 +1549,7 @@ impl Adapter for CodexAdapter {
             "version": 1,
             "send_modes": ["steer"],
             "interrupt": ["soft", "hard"],
-            "fork": "none",
+            "fork": "checkpoint",
             "resume": "cold",
             "approvals": "protocol",
             "questions": "protocol",
@@ -1717,6 +1727,110 @@ impl Adapter for CodexAdapter {
 
     fn lister(&self) -> Option<&dyn Sessions> {
         Some(self)
+    }
+
+    fn forker(&self) -> Option<&dyn Fork> {
+        Some(self)
+    }
+}
+
+/// The session a fork holds until its first turn: `fork:<source thread>` for the tip, or
+/// `fork:<source thread>@<last kept turn id>`. The first turn runs `thread/fork` with it (and
+/// `lastTurnId`), and the `session` event then carries codex's id for the new thread. It lives
+/// in the record, so a fork survives a daemon restart before its first turn.
+pub fn fork_session(from: &str, turn: Option<&str>) -> String {
+    match turn {
+        Some(t) => format!("fork:{from}@{t}"),
+        None => format!("fork:{from}"),
+    }
+}
+
+/// `fork_session` read back: (source thread, last kept turn id).
+pub fn parse_fork_session(s: &str) -> Option<(String, Option<String>)> {
+    let rest = s.strip_prefix("fork:")?.trim();
+    let (from, turn) = match rest.split_once('@') {
+        Some((f, t)) => (f, Some(t.to_string()).filter(|t| !t.is_empty())),
+        None => (rest, None),
+    };
+    (!from.is_empty()).then(|| (from.to_string(), turn))
+}
+
+/// The id of the last turn a fork at `at` keeps, from the source thread's turns (`thread/read`
+/// with `includeTurns`). A turn's prompt is its first `userMessage` (a steer adds a second one).
+pub fn codex_fork_turn(turns: &[Value], at: &ForkPoint) -> Option<String> {
+    let prompts: Vec<String> = turns
+        .iter()
+        .map(|t| {
+            t["items"]
+                .as_array()
+                .and_then(|items| items.iter().find(|i| i["type"] == "userMessage"))
+                .and_then(|i| i["content"].as_array())
+                .map(|c| {
+                    c.iter()
+                        .filter_map(|p| p["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default()
+        })
+        .collect();
+    let k = fork_cut(&prompts, at)?;
+    str_of(&turns[k - 1], "id").map(String::from)
+}
+
+/// The turns of a codex thread, read by a short-lived `codex app-server` (`thread/read` with
+/// `includeTurns`; no model call). None when it fails or times out.
+fn codex_thread_turns(cfg: &CodexConfig, thread: &str) -> Option<Vec<Value>> {
+    let mut cmd = Command::new(&cfg.bin);
+    cmd.arg("app-server")
+        .args(&cfg.extra_args)
+        .envs(cfg.env.iter().map(|(k, v)| (k, v)))
+        .current_dir(std::env::temp_dir());
+    let lines = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+               "params": {"clientInfo": {"name": "awaito", "title": "Awaito",
+                                         "version": env!("CARGO_PKG_VERSION")}}}),
+        json!({"jsonrpc": "2.0", "method": "initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "thread/read",
+               "params": {"threadId": thread, "includeTurns": true}}),
+    ];
+    let got = probe_json(cmd, &lines, Duration::from_secs(20), |v| {
+        (v["id"] == 2).then(|| v.get("result").cloned().unwrap_or(Value::Null))
+    })?;
+    got["thread"]["turns"].as_array().cloned()
+}
+
+impl Fork for CodexAdapter {
+    /// A new thread that branches from `session` (`fork: checkpoint`). Nothing runs now: the
+    /// returned session is `fork_session(source, last kept turn)`, and the fork's first turn opens
+    /// it with `thread/fork` (with `lastTurnId` when the fork drops later turns). A fork at a point
+    /// reads the source's turns first and finds the cut by the first dropped prompt (`fork_cut`).
+    fn fork(
+        &self,
+        thread_id: &str,
+        session: &str,
+        at: Option<&ForkPoint>,
+    ) -> Result<String, AdapterError> {
+        if session.is_empty() {
+            return Err(AdapterError::failed("no codex thread to fork"));
+        }
+        if self
+            .proc(thread_id)
+            .is_some_and(|p| p.alive() && lock(&p.st).turn)
+        {
+            return Err(AdapterError::failed("cannot fork while a turn runs"));
+        }
+        // a fork of a fork that has not run yet branches from the same thread
+        let (from, parent_turn) =
+            parse_fork_session(session).unwrap_or_else(|| (session.to_string(), None));
+        let Some(at) = at else {
+            return Ok(fork_session(&from, parent_turn.as_deref()));
+        };
+        let turns = codex_thread_turns(&self.inner.cfg, &from)
+            .ok_or_else(|| AdapterError::failed(format!("cannot read codex thread {from}")))?;
+        let turn = codex_fork_turn(&turns, at)
+            .ok_or_else(|| AdapterError::failed("cannot find that message in the codex thread"))?;
+        Ok(fork_session(&from, Some(&turn)))
     }
 }
 

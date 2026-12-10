@@ -1166,7 +1166,7 @@ fn test_several_questions_in_one_ask() {
     );
 }
 
-/// Run one turn on the adapter itself (the engine has no fork call yet) and return its events.
+/// Run one turn on the adapter itself and return its events.
 fn direct_turn(a: &ClaudeAdapter, spec: awaito_engine::RunSpec) -> Vec<Value> {
     let (tx, rx) = std::sync::mpsc::channel::<Value>();
     let tx = std::sync::Mutex::new(tx);
@@ -1207,12 +1207,11 @@ fn fork_spec(
 #[test]
 fn test_fork_branches_from_the_tip() {
     let c = C::with_env(None, None, &[("FAKE_CLAUDE_SESSIONS", "1")]);
-    assert_eq!(c.a.capabilities()["fork"], "tip");
+    assert_eq!(c.a.capabilities()["fork"], "checkpoint");
     let r = c.start("remember PELICAN");
     let r = c.wait(&r.id);
     let sid = r.session.clone().unwrap();
     let f = c.a.forker().unwrap();
-    assert!(f.fork(&r.id, &sid, Some("msg-1")).is_err(), "tip only");
     assert!(f.fork(&r.id, "no-such-session", None).is_err());
     let new = f.fork(&r.id, &sid, None).unwrap();
     assert_ne!(new, sid);
@@ -1226,10 +1225,106 @@ fn test_fork_branches_from_the_tip() {
     assert_eq!(arg_after(&argv, "--resume"), Some(sid.as_str()));
     assert_eq!(arg_after(&argv, "--session-id"), Some(new.as_str()));
     assert!(argv.iter().any(|a| a == "--fork-session"));
+    assert!(!argv.iter().any(|a| a == "--resume-session-at"));
     // the parent goes on alone: the fork's turn is not in it
     c.eng.send(&r.id, "recall", SendArgs::default()).unwrap();
     assert_eq!(c.wait(&r.id).last_agent, "recall: remember PELICAN");
     c.a.shutdown();
+}
+
+/// The engine's fork at an earlier agent message: the new thread holds turn 1 only, and claude
+/// resumes the parent session at turn 1's last assistant line.
+#[test]
+fn test_engine_fork_at_an_earlier_message() {
+    let c = C::with_env(None, None, &[("FAKE_CLAUDE_SESSIONS", "1")]);
+    let r = c.start("remember PELICAN");
+    c.wait(&r.id);
+    c.eng
+        .send(&r.id, "remember OTTER", SendArgs::default())
+        .unwrap();
+    let r = c.wait(&r.id);
+    let sid = r.session.clone().unwrap();
+    let first = c
+        .events(&r.id)
+        .into_iter()
+        .find(|e| e["kind"] == "text")
+        .unwrap();
+    let at = first["seq"].as_i64().unwrap();
+    let f = c.eng.fork(&r.id, Some(at), None).unwrap();
+    assert_eq!(f.title, format!("Fork of {}", r.title));
+    assert_eq!(f.status, Status::Idle);
+    assert_eq!(
+        f.forked_from,
+        Some(serde_json::json!({"threadId": r.id, "at": at}))
+    );
+    let kinds: Vec<String> = c.kinds(&f.id);
+    assert_eq!(
+        kinds.iter().filter(|k| *k == "user").count(),
+        1,
+        "{kinds:?}"
+    );
+    assert_eq!(kinds.last().map(String::as_str), Some("forked"));
+    c.eng.send(&f.id, "recall", SendArgs::default()).unwrap();
+    let f = c.wait(&f.id);
+    assert_eq!(f.last_agent, "recall: remember PELICAN");
+    let argv = c.argvs().last().cloned().unwrap();
+    assert_eq!(arg_after(&argv, "--resume"), Some(sid.as_str()));
+    assert!(
+        arg_after(&argv, "--resume-session-at").is_some(),
+        "{argv:?}"
+    );
+    assert_ne!(f.session.as_deref(), Some(sid.as_str()));
+    // the source keeps both turns
+    c.eng.send(&r.id, "recall", SendArgs::default()).unwrap();
+    assert_eq!(
+        c.wait(&r.id).last_agent,
+        "recall: remember PELICAN | remember OTTER"
+    );
+    c.a.shutdown();
+}
+
+#[test]
+fn test_fork_args_and_cut_uuid() {
+    use awaito_engine::ForkPoint;
+    use awaito_engine::adapter_claude::{fork_args, fork_uuid};
+    assert_eq!(
+        fork_args("A", Some("u1"), "B"),
+        [
+            "--resume",
+            "A",
+            "--resume-session-at",
+            "u1",
+            "--fork-session",
+            "--session-id",
+            "B"
+        ]
+    );
+    assert_eq!(
+        fork_args("A", None, "B"),
+        ["--resume", "A", "--fork-session", "--session-id", "B"]
+    );
+    let body = [
+        r#"{"type":"user","uuid":"p1","message":{"role":"user","content":"one"}}"#,
+        r#"{"type":"assistant","uuid":"a1","message":{"role":"assistant","content":[{"type":"text","text":"x"}]}}"#,
+        r#"{"type":"assistant","uuid":"side","isSidechain":true,"message":{"role":"assistant","content":[]}}"#,
+        r#"{"type":"assistant","uuid":"a2","message":{"role":"assistant","content":[{"type":"text","text":"y"}]}}"#,
+        r#"{"type":"user","uuid":"p2","message":{"role":"user","content":[{"type":"text","text":"two"}]}}"#,
+        r#"{"type":"assistant","uuid":"b1","message":{"role":"assistant","content":[]}}"#,
+    ]
+    .join("\n");
+    let at = ForkPoint {
+        seq: 3,
+        kept: 1,
+        dropped: 1,
+        next_prompt: Some("two".into()),
+    };
+    assert_eq!(fork_uuid(&body, &at).as_deref(), Some("a2"));
+    let missing = ForkPoint {
+        next_prompt: Some("nope".into()),
+        dropped: 5,
+        ..at
+    };
+    assert_eq!(fork_uuid(&body, &missing), None);
 }
 
 #[test]

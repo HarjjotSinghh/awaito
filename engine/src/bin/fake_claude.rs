@@ -35,7 +35,8 @@
 //!   that a rule (or `setMode acceptEdits`) covers runs without asking and replies `auto-allowed`.
 //! - `FAKE_CLAUDE_SESSIONS=1` writes a session file per session under
 //!   `$CLAUDE_CONFIG_DIR/projects/<slug>/<id>.jsonl`. `--resume <id> --fork-session [--session-id
-//!   <new>]` copies it into the new id. `recall` replies with every earlier prompt of the session.
+//!   <new>]` copies it into the new id; with `--resume-session-at <uuid>` it copies only the lines
+//!   up to and including that line. `recall` replies with every earlier prompt of the session.
 //! - `set_model`, `apply_flag_settings` and `set_permission_mode` control requests are answered at any time, mid-turn
 //!   too, like claude 2.1.332: success, with the model reported as `claude-<model>-fake` from then
 //!   on. `FAKE_CLAUDE_SWITCH=error` refuses them (an error `control_response`); `=silent` never
@@ -183,6 +184,7 @@ impl Fake {
         }
         let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned());
         let line = json!({"type": kind, "sessionId": self.session, "cwd": cwd.unwrap_or_default(),
+                          "uuid": uuid::Uuid::new_v4().to_string(),
                           "message": {"role": kind, "content": text}});
         if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
             let _ = writeln!(f, "{line}");
@@ -851,8 +853,19 @@ fn main() {
     if fork
         && let (Some(from), Some(to)) = (after("--resume").and_then(|p| session_path(&p)), &file)
     {
-        // the fork starts as a copy of its parent, under the new id
-        let body = std::fs::read_to_string(&from).unwrap_or_default();
+        // the fork starts as a copy of its parent, under the new id (cut after a line, if asked)
+        let mut body = std::fs::read_to_string(&from).unwrap_or_default();
+        if let Some(at) = after("--resume-session-at") {
+            let mut kept = String::new();
+            for l in body.lines() {
+                kept.push_str(l);
+                kept.push('\n');
+                if serde_json::from_str::<Value>(l).is_ok_and(|v| v["uuid"] == at.as_str()) {
+                    break;
+                }
+            }
+            body = kept;
+        }
         let old = after("--resume").unwrap_or_default();
         if let Some(dir) = to.parent() {
             let _ = std::fs::create_dir_all(dir);

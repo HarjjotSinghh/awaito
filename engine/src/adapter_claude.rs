@@ -36,8 +36,9 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 
 use crate::adapter::{
-    Adapter, AdapterError, Answer, Availability, Emit, Fork, Interrupt, ModelCache, Respond,
-    RunSpec, SessionInfo, Sessions, Steer, Waiting, clip_tool_text, probe_json, tool_result_fields,
+    Adapter, AdapterError, Answer, Availability, Emit, Fork, ForkPoint, Interrupt, ModelCache,
+    Respond, RunSpec, SessionInfo, Sessions, Steer, Waiting, clip_tool_text, fork_cut, probe_json,
+    tool_result_fields,
 };
 use crate::health;
 use crate::store::realpath;
@@ -521,9 +522,10 @@ impl Proc {
 struct Shared {
     cfg: ClaudeConfig,
     procs: Mutex<HashMap<String, Arc<Proc>>>,
-    /// Forks not run yet: new session id to the session it branches from. The first turn on the new
-    /// id starts claude with `--resume <parent> --fork-session --session-id <new>`.
-    forks: Mutex<HashMap<String, String>>,
+    /// Forks not run yet: new session id to the session it branches from and the message uuid to
+    /// cut it at (None: the tip). The first turn on the new id starts claude with `--resume <parent>
+    /// [--resume-session-at <uuid>] --fork-session --session-id <new>`.
+    forks: Mutex<HashMap<String, (String, Option<String>)>>,
     avail: Mutex<Option<(Instant, Availability)>>,
     usage: Mutex<Value>,
     seq: AtomicU64,
@@ -601,10 +603,11 @@ impl ClaudeAdapter {
         }
         let session = spec.session.as_deref().filter(|s| !s.is_empty());
         let parent = session.and_then(|s| lock(&sh.forks).get(s).cloned());
-        match (session, parent.as_deref()) {
-            (Some(s), Some(from)) => {
-                // a fork's first turn: claude copies `from` into the new id (SPIKE-STDIO, fork)
-                cmd.args(["--resume", from, "--fork-session", "--session-id", s]);
+        match (session, parent) {
+            (Some(s), Some((from, at))) => {
+                // a fork's first turn: claude copies `from` into the new id (SPIKE-STDIO, fork),
+                // up to and including the message `at` when the fork is not at the tip
+                cmd.args(fork_args(&from, at.as_deref(), s));
             }
             (Some(s), None) if resume => {
                 cmd.args(["--resume", s]);
@@ -1884,7 +1887,7 @@ impl Adapter for ClaudeAdapter {
             "version": 1,
             "send_modes": ["steer"],
             "interrupt": ["soft", "hard"],
-            "fork": "tip",
+            "fork": "checkpoint",
             "resume": "cold",
             "approvals": "protocol",
             "questions": "protocol",
@@ -2188,22 +2191,19 @@ impl Respond for ClaudeAdapter {
 }
 
 impl Fork for ClaudeAdapter {
-    /// A new session that branches from the tip of `session` (`fork: tip`). The new id is picked
-    /// here and returned at once. Claude creates the session on the fork's first turn (`start` or
-    /// `send` with `spec.session` set to the new id), run as `--resume <session> --fork-session
-    /// --session-id <new>`; `system/init` then carries the new id (SPIKE-STDIO, fork). A fork that
-    /// never ran lives only in this adapter's memory.
+    /// A new session that branches from `session` (`fork: checkpoint`). The new id is picked here
+    /// and returned at once. Claude creates the session on the fork's first turn (`start` or `send`
+    /// with `spec.session` set to the new id), run as `--resume <session> --fork-session
+    /// --session-id <new>`; `system/init` then carries the new id (SPIKE-STDIO, fork). A fork at a
+    /// point adds `--resume-session-at <uuid>`, the last assistant message of the kept turn, found
+    /// in the session file by the prompt of the first dropped turn (`fork_cut`). A fork that never
+    /// ran lives only in this adapter's memory.
     fn fork(
         &self,
         thread_id: &str,
         session: &str,
-        at: Option<&str>,
+        at: Option<&ForkPoint>,
     ) -> Result<String, AdapterError> {
-        if at.is_some_and(|a| !a.is_empty()) {
-            return Err(AdapterError::failed(
-                "claude forks at the tip only; a fork point (`at`) is not supported",
-            ));
-        }
         if session.is_empty() {
             return Err(AdapterError::failed("no claude session to fork"));
         }
@@ -2214,27 +2214,104 @@ impl Fork for ClaudeAdapter {
             return Err(AdapterError::failed("cannot fork while a turn runs"));
         }
         // a fork of a fork that has not run yet branches from the same place
-        let from = lock(&self.inner.forks)
+        let (from, parent_at) = lock(&self.inner.forks)
             .get(session)
             .cloned()
-            .unwrap_or_else(|| session.to_string());
+            .unwrap_or_else(|| (session.to_string(), None));
         let root = self.inner.config_dir().join("projects");
         let file = format!("{from}.jsonl");
-        let on_disk = fs::read_dir(&root)
-            .map(|rd| {
-                rd.filter_map(Result::ok)
-                    .any(|e| e.path().join(&file).is_file())
-            })
-            .unwrap_or(false);
-        if !on_disk {
+        let path = fs::read_dir(&root).ok().and_then(|rd| {
+            rd.filter_map(Result::ok)
+                .map(|e| e.path().join(&file))
+                .find(|p| p.is_file())
+        });
+        let Some(path) = path else {
             return Err(AdapterError::failed(format!(
                 "no claude session file for {from}"
             )));
-        }
+        };
+        let cut = match at {
+            None => parent_at,
+            Some(at) => {
+                let body = fs::read_to_string(&path).map_err(|e| {
+                    AdapterError::failed(format!("cannot read {}: {e}", path.display()))
+                })?;
+                Some(fork_uuid(&body, at).ok_or_else(|| {
+                    AdapterError::failed("cannot find that message in the claude session")
+                })?)
+            }
+        };
         let new = uuid::Uuid::new_v4().to_string();
-        lock(&self.inner.forks).insert(new.clone(), from);
+        lock(&self.inner.forks).insert(new.clone(), (from, cut));
         Ok(new)
     }
+}
+
+/// The claude arguments for a fork's first turn.
+pub fn fork_args(from: &str, at: Option<&str>, new: &str) -> Vec<String> {
+    let mut out = vec!["--resume".to_string(), from.to_string()];
+    if let Some(u) = at {
+        out.extend(["--resume-session-at".to_string(), u.to_string()]);
+    }
+    out.extend([
+        "--fork-session".to_string(),
+        "--session-id".to_string(),
+        new.to_string(),
+    ]);
+    out
+}
+
+/// A person's prompt in a claude session file line: a main-thread `user` line that is not a tool
+/// result, a meta line or a compaction summary.
+fn session_prompt(v: &Value) -> Option<String> {
+    let flag = |k: &str| v.get(k).and_then(Value::as_bool) == Some(true);
+    if str_of(v, "type") != Some("user")
+        || flag("isSidechain")
+        || flag("isMeta")
+        || flag("isCompactSummary")
+        || v.get("toolUseResult").is_some()
+    {
+        return None;
+    }
+    match v.get("message")?.get("content")? {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(a) => {
+            if a.iter().any(|b| str_of(b, "type") == Some("tool_result")) {
+                return None;
+            }
+            let t: Vec<&str> = a
+                .iter()
+                .filter(|b| str_of(b, "type") == Some("text"))
+                .filter_map(|b| str_of(b, "text"))
+                .collect();
+            (!t.is_empty()).then(|| t.join("\n"))
+        }
+        _ => None,
+    }
+}
+
+/// The uuid of the last main-thread assistant message before the first prompt a fork at `at`
+/// drops, within the turn before it. None when the session file does not show that point.
+pub fn fork_uuid(body: &str, at: &ForkPoint) -> Option<String> {
+    let lines: Vec<Value> = body
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let (pos, prompts): (Vec<usize>, Vec<String>) = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| session_prompt(v).map(|t| (i, t)))
+        .unzip();
+    let k = fork_cut(&prompts, at)?;
+    lines[pos[k - 1] + 1..pos[k]]
+        .iter()
+        .rev()
+        .find(|v| {
+            str_of(v, "type") == Some("assistant")
+                && v.get("isSidechain").and_then(Value::as_bool) != Some(true)
+        })
+        .and_then(|v| str_of(v, "uuid"))
+        .map(String::from)
 }
 
 /// The `entrypoint` T3 Code writes on every user and assistant line of a Claude session it runs. Such

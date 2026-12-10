@@ -9,6 +9,10 @@
 //! text as deltas, the way codex 0.173 does. Every call and answer goes to `$FAKE_CODEX_LOG` as one
 //! JSON line.
 //! `--version` prints `codex-cli 0.172.0`.
+//!
+//! Each `turn/start` also records its prompt in `$CODEX_HOME/fake-turns/<thread>.jsonl` (turn ids
+//! `turn-1`, `turn-2`, ...). `thread/read` returns those turns, and `thread/fork` copies them, up
+//! to and including `lastTurnId`, into a new thread.
 
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -25,6 +29,25 @@ fn log(what: &str, v: Value) {
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "{}", json!({"what": what, "v": v}));
     }
+}
+
+fn turns_path(home: &str, thread: &str) -> String {
+    format!("{home}/fake-turns/{thread}.jsonl")
+}
+
+/// The turns recorded for `thread`: `{"id", "prompt"}`.
+fn turns_of(home: &str, thread: &str) -> Vec<Value> {
+    fs::read_to_string(turns_path(home, thread))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
+}
+
+fn save_turns(home: &str, thread: &str, turns: &[Value]) {
+    let _ = fs::create_dir_all(format!("{home}/fake-turns"));
+    let body: String = turns.iter().map(|t| format!("{t}\n")).collect();
+    let _ = fs::write(turns_path(home, thread), body);
 }
 
 fn out(v: &Value) {
@@ -179,8 +202,51 @@ fn main() {
                                           "cwd": params.get("cwd")},
                                "model": model, "reasoningEffort": "medium"})
                     }
+                    "thread/fork" => {
+                        if let Some(x) = params.get("model").and_then(Value::as_str) {
+                            model = x.to_string();
+                        }
+                        let src = params.get("threadId").and_then(Value::as_str).unwrap_or("");
+                        let mut turns = turns_of(&home, src);
+                        if let Some(last) = params.get("lastTurnId").and_then(Value::as_str) {
+                            match turns.iter().position(|t| t["id"] == last) {
+                                Some(i) => turns.truncate(i + 1),
+                                None => {
+                                    out(&json!({"id": id, "error": {"code": -32600,
+                                                                    "message": "unknown turn"}}));
+                                    continue;
+                                }
+                            }
+                        }
+                        let nanos = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0);
+                        let tid = format!("0f0f0f0f-0000-7000-8000-{:012x}", nanos % (1 << 48));
+                        save_turns(&home, &tid, &turns);
+                        thread = tid.clone();
+                        let path = format!("{home}/sessions/2026/12/01/rollout-{tid}.jsonl");
+                        json!({"thread": {"id": tid, "path": path, "cliVersion": "0.172.0",
+                                          "cwd": params.get("cwd")},
+                               "model": model, "reasoningEffort": "medium"})
+                    }
+                    "thread/read" => {
+                        let tid = params.get("threadId").and_then(Value::as_str).unwrap_or("");
+                        let turns: Vec<Value> = turns_of(&home, tid)
+                            .iter()
+                            .map(|t| {
+                                json!({"id": t["id"], "items": [{"type": "userMessage",
+                                    "content": [{"type": "text", "text": t["prompt"]}]}]})
+                            })
+                            .collect();
+                        json!({"thread": {"id": tid, "turns": turns}})
+                    }
                     "turn/start" => {
                         let prompt = params["input"][0]["text"].as_str().unwrap_or("");
+                        let mut turns = turns_of(&home, &thread);
+                        turns.push(json!({"id": format!("turn-{}", turns.len() + 1),
+                                          "prompt": prompt}));
+                        save_turns(&home, &thread, &turns);
                         let name = fixture(prompt);
                         let lines: Vec<Value> =
                             fs::read_to_string(format!("{FIXTURES}/{name}.jsonl"))

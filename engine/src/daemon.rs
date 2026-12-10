@@ -625,6 +625,16 @@ impl Daemon {
                 )?;
                 Ok(json!({"old": rec_json(self, old), "new": rec_json(self, new)}))
             }
+            // a new thread that carries the conversation up to the turn holding agent text event
+            // `at` (the tip without it); the agent's session is forked to match
+            "fork" => {
+                let rec = eng.fork(
+                    req_str(p, "threadId")?,
+                    opt_i64(p, "at")?,
+                    opt_str(p, "commandId")?,
+                )?;
+                Ok(json!({"threadId": rec.id}))
+            }
             "sync" => {
                 let counts = eng.sync(opt_str(p, "agent")?, opt_str(p, "project")?)?;
                 Ok(json!({"counts": counts}))

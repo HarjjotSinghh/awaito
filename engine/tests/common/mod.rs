@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use awaito_engine::fake::FakeAdapter;
 use awaito_engine::{
-    Adapter, AdapterError, Availability, Emit, Interrupt, Respond, RunSpec, SessionInfo, Sessions,
-    Steer, SyncCount, ThreadStore,
+    Adapter, AdapterError, Availability, Emit, Fork, Interrupt, Respond, RunSpec, SessionInfo,
+    Sessions, Steer, SyncCount, ThreadStore,
 };
 use serde_json::{Value, json};
 
@@ -190,6 +190,9 @@ impl Adapter for Patched {
     }
     fn lister(&self) -> Option<&dyn Sessions> {
         self.inner.lister()
+    }
+    fn forker(&self) -> Option<&dyn Fork> {
+        self.inner.forker()
     }
 }
 

@@ -419,3 +419,159 @@ fn test_live_partial() {
     eng.shutdown();
     a.shutdown();
 }
+
+fn first_text_seq(c: &C, tid: &str) -> i64 {
+    c.events(tid)
+        .into_iter()
+        .find(|e| e["kind"] == "text")
+        .and_then(|e| e["seq"].as_i64())
+        .unwrap()
+}
+
+#[test]
+fn fork_at_an_earlier_message_opens_thread_fork_with_its_last_turn() {
+    let c = C::new();
+    let r = c.start("first", StartArgs::default());
+    c.wait(&r.id);
+    c.eng.send(&r.id, "second", SendArgs::default()).unwrap();
+    let r = c.wait(&r.id);
+    let at = first_text_seq(&c, &r.id);
+    let f = c.eng.fork(&r.id, Some(at), None).unwrap();
+    assert_eq!(
+        f.session.as_deref(),
+        Some(&*format!("fork:{THREAD}@turn-1"))
+    );
+    assert_eq!(
+        f.forked_from,
+        Some(serde_json::json!({"threadId": r.id, "at": at}))
+    );
+    assert_eq!(c.calls("thread/read")[0]["threadId"], THREAD);
+    c.eng.send(&f.id, "third", SendArgs::default()).unwrap();
+    let f = c.wait(&f.id);
+    assert_eq!(f.status, Status::Idle);
+    let fork = &c.calls("thread/fork")[0];
+    assert_eq!(fork["threadId"], THREAD);
+    assert_eq!(fork["lastTurnId"], "turn-1");
+    assert_eq!(fork["approvalsReviewer"], "user");
+    let sid = f.session.clone().unwrap();
+    assert!(sid != THREAD && !sid.starts_with("fork:"), "{sid}");
+    // the new codex thread holds turn 1 and the fork's own turn, not turn 2
+    let turns =
+        std::fs::read_to_string(c.b.root.path().join(format!("fake-turns/{sid}.jsonl"))).unwrap();
+    let prompts: Vec<String> = turns
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .map(|t| t["prompt"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(prompts, ["first", "third"]);
+    c.a.shutdown();
+}
+
+#[test]
+fn fork_at_the_tip_forks_the_whole_thread() {
+    let c = C::new();
+    let r = c.start("first", StartArgs::default());
+    let r = c.wait(&r.id);
+    let f = c.eng.fork(&r.id, None, None).unwrap();
+    assert_eq!(f.session.as_deref(), Some(&*format!("fork:{THREAD}")));
+    assert!(c.calls("thread/read").is_empty());
+    c.eng.send(&f.id, "again", SendArgs::default()).unwrap();
+    c.wait(&f.id);
+    let fork = &c.calls("thread/fork")[0];
+    assert_eq!(fork["threadId"], THREAD);
+    assert!(fork.get("lastTurnId").is_none(), "{fork}");
+    c.a.shutdown();
+}
+
+#[test]
+fn fork_session_helpers() {
+    use awaito_engine::ForkPoint;
+    use awaito_engine::adapter_codex::{codex_fork_turn, fork_session, parse_fork_session};
+    assert_eq!(fork_session("T", None), "fork:T");
+    assert_eq!(fork_session("T", Some("u2")), "fork:T@u2");
+    assert_eq!(
+        parse_fork_session("fork:T@u2"),
+        Some(("T".into(), Some("u2".into())))
+    );
+    assert_eq!(parse_fork_session("fork:T"), Some(("T".into(), None)));
+    assert_eq!(parse_fork_session(THREAD), None);
+    assert_eq!(parse_fork_session("fork:"), None);
+    let turn = |id: &str, text: &str| {
+        serde_json::json!({"id": id, "items": [
+            {"type": "userMessage", "content": [{"type": "text", "text": text}]},
+            {"type": "agentMessage", "text": "ok"}]})
+    };
+    let turns = [turn("t1", "one"), turn("t2", "two"), turn("t3", "three")];
+    let at = ForkPoint {
+        seq: 9,
+        kept: 2,
+        dropped: 1,
+        next_prompt: Some("three".into()),
+    };
+    assert_eq!(codex_fork_turn(&turns, &at).as_deref(), Some("t2"));
+    let lost = ForkPoint {
+        next_prompt: Some("gone".into()),
+        dropped: 4,
+        ..at
+    };
+    assert_eq!(codex_fork_turn(&turns, &lost), None);
+}
+
+/// One real fork through `codex app-server`: two turns, a fork after the first, and the fork
+/// remembers only the first. Run with
+/// `AWAITO_LIVE_CODEX=1 cargo test --test codex live_fork -- --ignored`.
+#[test]
+#[ignore]
+fn test_live_fork() {
+    if std::env::var("AWAITO_LIVE_CODEX").as_deref() != Ok("1") {
+        eprintln!("set AWAITO_LIVE_CODEX=1 to run");
+        return;
+    }
+    let b = Base::new();
+    let bin = std::env::var("AWAITO_CODEX").unwrap_or_else(|_| "codex".into());
+    let a = Arc::new(CodexAdapter::new(CodexConfig {
+        bin: bin.into(),
+        ..CodexConfig::default()
+    }));
+    let dyn_a: Arc<dyn Adapter> = a.clone();
+    let eng = Engine::with_config(b.store.clone(), vec![dyn_a], EngineConfig::default()).unwrap();
+    let args = || StartArgs::default().effort("low");
+    let r = eng
+        .start(
+            "codex",
+            &b.proj,
+            "Remember the word PELICAN. Reply OK only.",
+            args(),
+        )
+        .unwrap();
+    assert!(eng.wait(&r.id, 180.0));
+    eng.send(
+        &r.id,
+        "Also remember OTTER. Reply OK only.",
+        SendArgs::default(),
+    )
+    .unwrap();
+    assert!(eng.wait(&r.id, 180.0));
+    let at = b
+        .store
+        .events(&r.id, None, None)
+        .unwrap()
+        .into_iter()
+        .find(|e| e["kind"] == "text")
+        .and_then(|e| e["seq"].as_i64())
+        .unwrap();
+    let f = eng.fork(&r.id, Some(at), None).unwrap();
+    eng.send(
+        &f.id,
+        "Which words did I ask you to remember? Reply with them only.",
+        SendArgs::default(),
+    )
+    .unwrap();
+    assert!(eng.wait(&f.id, 180.0));
+    let f = b.store.get(&f.id).unwrap().unwrap();
+    eprintln!("live fork: session {:?} text {}", f.session, f.last_agent);
+    assert!(f.last_agent.contains("PELICAN"), "{}", f.last_agent);
+    assert!(!f.last_agent.contains("OTTER"), "{}", f.last_agent);
+    eng.shutdown();
+    a.shutdown();
+}
