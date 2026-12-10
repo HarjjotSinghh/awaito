@@ -300,8 +300,10 @@ The engine runs as its own process, one per Awaito home. It owns an `Engine` wit
 - **Methods** (params in camelCase; thread results are `view()` objects):
   - `health`: `{ok, protocol, version, pid, epoch, home, socket, cleanStart, uptime, adapters}`.
   - `agents`: `{agents: [{name, available, capabilities}]}`.
-  - `usage`: `{agents: {<name>: {windows: [{scope, used, resetAt, status, at}]}}}`. Each adapter's account
+  - `usage`: `{agents: {<name>: {windows: [{scope, used, resetAt, status?, at?}]}}}`. Each adapter's account
     usage windows as its agent last reported them; `used` is 0 to 1, and an adapter with nothing yet gives `{}`.
+    `status` and `at` appear only when the agent supplies them (Codex sends no `at`); for Claude, `at` is the
+    time the engine received that window's report.
     Claude reports windows on every turn (`five_hour`, `seven_day`, ...), and the engine keeps each window's
     latest report, so one event that names only `seven_day` does not erase `five_hour`.
   - `threads {agent?, project?, status?, origin?}`: `{threads: [view]}`, newest first.
