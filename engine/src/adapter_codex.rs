@@ -98,6 +98,18 @@ pub fn policy_for(access: Access) -> (&'static str, &'static str) {
     }
 }
 
+/// `turn/start` overrides for an access ceiling, the same policy as `policy_for` in the turn's own
+/// shapes. Codex keeps them for the turns after it too.
+pub fn turn_policy_for(access: Access) -> (Value, &'static str) {
+    let (sandbox, approval) = policy_for(access);
+    let kind = match sandbox {
+        "read-only" => "readOnly",
+        "danger-full-access" => "dangerFullAccess",
+        _ => "workspaceWrite",
+    };
+    (json!({"type": kind}), approval)
+}
+
 fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str)
 }
@@ -453,6 +465,7 @@ impl Proc {
         prompt: &str,
         model: Option<String>,
         effort: Option<String>,
+        access: Option<Access>,
     ) -> Result<(), AdapterError> {
         let Some(tid) = st.thread.clone() else {
             st.queued = Some((prompt.to_string(), model, effort));
@@ -473,6 +486,11 @@ impl Proc {
         if let Some(e) = &effort {
             params["effort"] = json!(e);
             st.effort = Some(e.clone());
+        }
+        if let Some(a) = access {
+            let (sandbox, approval) = turn_policy_for(a);
+            params["sandboxPolicy"] = sandbox;
+            params["approvalPolicy"] = json!(approval);
         }
         let line = st.rpc("turn/start", params, Call::Turn);
         self.send(st, line)
@@ -940,8 +958,10 @@ fn tool_event(item: &Value) -> Option<Value> {
     match str_of(item, "type")? {
         "commandExecution" => {
             let cmd = unwrap_shell(str_of(item, "command").unwrap_or(""));
-            Some(json!({"kind": "tool", "name": "Bash", "summary": cut(&cmd, 160),
-                        "command": clip_tool_text(&cmd).0}))
+            Some(
+                json!({"kind": "tool", "name": "Bash", "summary": cut(&cmd, 160),
+                        "command": clip_tool_text(&cmd).0}),
+            )
         }
         "fileChange" => {
             let paths: Vec<&str> = item
@@ -1032,7 +1052,7 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                         }
                         out.push(ev);
                         if let Some((prompt, m, e)) = st.queued.take()
-                            && let Err(e) = p.start_turn(&mut st, &prompt, m, e)
+                            && let Err(e) = p.start_turn(&mut st, &prompt, m, e, None)
                         {
                             st.turn = false;
                             out.push(json!({"kind": "error", "message": e.to_string()}));
@@ -1376,10 +1396,12 @@ impl Adapter for CodexAdapter {
                 }
                 st.turn = true;
                 st.emit = Some(emit);
+                // the thread moved to another access ceiling: this turn and the next ones run under it
+                let access = (st.access != spec.access).then_some(spec.access);
                 st.access = spec.access;
                 let model = spec.model.clone().filter(|m| !m.is_empty());
                 let effort = spec.effort.clone().filter(|e| !e.is_empty());
-                if let Err(e) = p.start_turn(&mut st, &spec.prompt, model, effort) {
+                if let Err(e) = p.start_turn(&mut st, &spec.prompt, model, effort, access) {
                     st.turn = false;
                     return Err(e);
                 }

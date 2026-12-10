@@ -237,9 +237,15 @@ pub struct SendArgs {
     pub model: Option<String>,
     /// A new reasoning effort for the thread from this message on. None or empty: keep the record's.
     pub effort: Option<String>,
+    /// A new access ceiling for the thread from this message on. None or equal: keep the record's.
+    pub access: Option<Access>,
 }
 
 impl SendArgs {
+    pub fn access(mut self, a: Access) -> Self {
+        self.access = Some(a);
+        self
+    }
     pub fn model(mut self, m: &str) -> Self {
         self.model = Some(m.into());
         self
@@ -528,7 +534,12 @@ impl Engine {
 
     /// Each adapter's account usage windows, as the agent last reported them (`{}` when none yet).
     pub fn usage(&self) -> Value {
-        let list: Vec<(String, Arc<dyn Adapter>)> = self.reg().adapters.iter().map(|(n, a)| (n.clone(), a.clone())).collect();
+        let list: Vec<(String, Arc<dyn Adapter>)> = self
+            .reg()
+            .adapters
+            .iter()
+            .map(|(n, a)| (n.clone(), a.clone()))
+            .collect();
         let mut out = serde_json::Map::new();
         for (name, a) in list {
             out.insert(name, a.usage());
@@ -963,6 +974,20 @@ impl Engine {
         ))
     }
 
+    /// The access ceiling a send moves the thread to: only one that differs from the record's.
+    /// The agent must enforce it, and a child thread never goes wider than its parent.
+    fn access_switch(&self, rec: &Record, args: &SendArgs) -> Result<Option<Access>, EngineError> {
+        let Some(want) = args.access.filter(|a| *a != rec.access) else {
+            return Ok(None);
+        };
+        let parent = match rec.parent_thread_id.as_deref().filter(|p| !p.is_empty()) {
+            Some(p) => self.0.store.get(p).ok().flatten(),
+            None => None,
+        };
+        self.access(&rec.agent, Some(want), parent.as_ref())
+            .map(Some)
+    }
+
     fn reload(&self, tid: &str) -> Result<Record, EngineError> {
         self.thread(tid)
     }
@@ -1083,6 +1108,7 @@ impl Engine {
         }
         let caps = self.caps_for(&rec);
         let (model, effort) = self.switch(&rec, &args)?;
+        let access = self.access_switch(&rec, &args)?;
         // Waiting with no turn in flight: the requests come from background work after the turn
         // ended (a Claude subagent run in the background). A message starts the next turn.
         let between = rec.status == Status::Waiting
@@ -1121,7 +1147,15 @@ impl Engine {
         }
         if mode == Some(SendMode::Steer) {
             let sw = (model, effort);
-            return self.steer(&rec, a.as_ref(), text, opts, args.command_id.as_deref(), sw);
+            return self.steer(
+                &rec,
+                a.as_ref(),
+                text,
+                opts,
+                args.command_id.as_deref(),
+                sw,
+                access,
+            );
         }
         // Check and set in one locked step, so two quick sends never start two turns.
         let rec = {
@@ -1152,6 +1186,7 @@ impl Engine {
                 looping: cur.looping.is_some().then_some(None),
                 model: model.clone().map(Some),
                 effort: effort.clone().map(Some),
+                access,
                 ..Patch::default()
             };
             let cid = args.command_id.as_deref();
@@ -1189,6 +1224,9 @@ impl Engine {
         if let Some(e) = &effort {
             ev["effort"] = json!(e);
         }
+        if let Some(x) = access {
+            ev["access"] = json!(x);
+        }
         let _ = self.0.store.append(tid, ev);
         let spec = self.spec(&rec, text, opts);
         self.run(|s, e| a.send(s, e), spec)?;
@@ -1203,6 +1241,7 @@ impl Engine {
         opts: Map<String, Value>,
         command_id: Option<&str>,
         (model, effort): (Option<String>, Option<String>),
+        access: Option<Access>,
     ) -> Result<Record, EngineError> {
         let tid = &rec.id;
         if !self
@@ -1219,9 +1258,10 @@ impl Engine {
                 tid,
                 Patch {
                     last_user: Some(text.into()),
-                    // the running turn keeps its model; the next turn starts on the new one
+                    // the running turn keeps its model and access; the next turn starts on the new ones
                     model: model.clone().map(Some),
                     effort: effort.clone().map(Some),
+                    access,
                     ..Patch::default()
                 },
             )
@@ -1232,6 +1272,9 @@ impl Engine {
         }
         if let Some(e) = &effort {
             ev["effort"] = json!(e);
+        }
+        if let Some(x) = access {
+            ev["access"] = json!(x);
         }
         let _ = self.0.store.append(tid, ev);
         let mut spec = self.spec(rec, text, opts);
@@ -1926,7 +1969,13 @@ impl Engine {
             Status::Starting | Status::Running if quiet >= quiet_after => Some(Stall::Quiet),
             _ => None,
         };
-        let stalled_on = stalled.map(|_| if !seen.open_tools.is_empty() { "tool" } else { "model" });
+        let stalled_on = stalled.map(|_| {
+            if !seen.open_tools.is_empty() {
+                "tool"
+            } else {
+                "model"
+            }
+        });
         View {
             record: rec,
             last_event_at: iso(last_event),

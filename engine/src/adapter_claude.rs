@@ -288,6 +288,9 @@ struct ProcState {
     /// `set_model` or `apply_flag_settings` request of ours switched it to.
     model: Option<String>,
     effort: Option<String>,
+    /// The `--permission-mode` the child runs, then whatever a `set_permission_mode` request of
+    /// ours switched it to. None until a child starts.
+    mode: Option<String>,
     /// The model claude reported in its last `system/init` or `set_model` answer (the full id of
     /// an alias).
     seen_model: Option<String>,
@@ -328,16 +331,23 @@ impl ProcState {
         (model.filter(|_| !model_ok), effort.filter(|_| !effort_ok))
     }
 
-    /// A turn for `spec` asks for another model or effort than this child runs.
+    /// The permission mode a turn for `spec` needs, when it differs from the one this child runs
+    /// (the thread moved to another access ceiling, or a send narrowed it with `permission_mode`).
+    fn wants_mode(&self, spec: &RunSpec) -> Option<String> {
+        let want = permission_mode(spec).ok()?;
+        (self.mode.as_deref() != Some(want.as_str())).then_some(want)
+    }
+
+    /// A turn for `spec` asks for another model, effort or permission mode than this child runs.
     fn runs_other(&self, spec: &RunSpec) -> bool {
-        self.wants(spec) != (None, None)
+        self.wants(spec) != (None, None) || self.wants_mode(spec).is_some()
     }
 }
 
 /// One control request of ours in flight: what it switches and where its answer arrives.
 struct Pending {
     id: String,
-    /// `model` or `effort`.
+    /// `model`, `effort` or `mode`.
     what: &'static str,
     value: String,
     rx: Receiver<Result<Value, String>>,
@@ -367,6 +377,7 @@ impl Default for ProcState {
             access: Access::Supervised,
             model: None,
             effort: None,
+            mode: None,
             seen_model: None,
             switching: false,
             controls: HashMap::new(),
@@ -635,6 +646,7 @@ impl ClaudeAdapter {
             st.emit = Some(emit);
             st.model = spec.model.clone().filter(|m| !m.is_empty());
             st.effort = spec.effort.clone().filter(|e| !e.is_empty());
+            st.mode = Some(mode.clone());
             let init = json!({"type": "control_request", "request_id": proc.init_id,
                               "request": {"subtype": "initialize", "hooks": null}});
             let res = proc
@@ -672,6 +684,7 @@ impl ClaudeAdapter {
     /// answers. A request that cannot be written is left out, so the switch falls back.
     fn begin_switch(&self, p: &Proc, st: &mut ProcState, spec: &RunSpec) -> Vec<Pending> {
         let (model, effort) = st.wants(spec);
+        let mode = st.wants_mode(spec);
         let mut out = vec![];
         let mut send = |what: &'static str, value: String, request: Value| {
             let n = self.inner.seq.fetch_add(1, Ordering::SeqCst) + 1;
@@ -692,6 +705,10 @@ impl ClaudeAdapter {
         if let Some(e) = effort {
             let req = json!({"subtype": "apply_flag_settings", "settings": {"effortLevel": e}});
             send("effort", e, req);
+        }
+        if let Some(m) = mode {
+            let req = json!({"subtype": "set_permission_mode", "mode": m});
+            send("mode", m, req);
         }
         out
     }
@@ -720,11 +737,13 @@ impl ClaudeAdapter {
         }
         let mut st = lock(&p.st);
         for (what, value, v) in done {
-            if what == "model" {
-                st.seen_model = str_of(&v, "model").map(String::from);
-                st.model = Some(value);
-            } else {
-                st.effort = Some(value);
+            match what {
+                "model" => {
+                    st.seen_model = str_of(&v, "model").map(String::from);
+                    st.model = Some(value);
+                }
+                "mode" => st.mode = Some(value),
+                _ => st.effort = Some(value),
             }
         }
         why
@@ -2605,7 +2624,10 @@ fn strip_session_markers(cmd: &mut Command) {
 /// (often just `seven_day`), so a later event must not erase the five-hour window an earlier one gave.
 fn merge_usage(store: &mut Value, info: &Value) {
     let mut wins = store.get("unifiedWindows").cloned().unwrap_or(json!({}));
-    if let (Some(old), Some(new)) = (wins.as_object_mut(), info.get("unifiedWindows").and_then(Value::as_object)) {
+    if let (Some(old), Some(new)) = (
+        wins.as_object_mut(),
+        info.get("unifiedWindows").and_then(Value::as_object),
+    ) {
         for (k, w) in new {
             let mut w = w.clone();
             w["at"] = json!(iso(now()));
@@ -2621,8 +2643,14 @@ mod tests {
     #[test]
     fn usage_keeps_windows_across_events() {
         let mut u = json!({});
-        merge_usage(&mut u, &json!({"status": "allowed", "unifiedWindows": {"five_hour": {"utilization": 0.4, "resetsAt": 1.0e9, "status": "allowed"}}}));
-        merge_usage(&mut u, &json!({"status": "allowed", "unifiedWindows": {"seven_day": {"utilization": 0.27, "resetsAt": 2.0e9, "status": "allowed"}}}));
+        merge_usage(
+            &mut u,
+            &json!({"status": "allowed", "unifiedWindows": {"five_hour": {"utilization": 0.4, "resetsAt": 1.0e9, "status": "allowed"}}}),
+        );
+        merge_usage(
+            &mut u,
+            &json!({"status": "allowed", "unifiedWindows": {"seven_day": {"utilization": 0.27, "resetsAt": 2.0e9, "status": "allowed"}}}),
+        );
         let w = &u["unifiedWindows"];
         assert_eq!(w["five_hour"]["utilization"], 0.4);
         assert_eq!(w["seven_day"]["utilization"], 0.27);

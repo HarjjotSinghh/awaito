@@ -34,7 +34,7 @@
 //! - `FAKE_CLAUDE_SESSIONS=1` writes a session file per session under
 //!   `$CLAUDE_CONFIG_DIR/projects/<slug>/<id>.jsonl`. `--resume <id> --fork-session [--session-id
 //!   <new>]` copies it into the new id. `recall` replies with every earlier prompt of the session.
-//! - `set_model` and `apply_flag_settings` control requests are answered at any time, mid-turn
+//! - `set_model`, `apply_flag_settings` and `set_permission_mode` control requests are answered at any time, mid-turn
 //!   too, like claude 2.1.332: success, with the model reported as `claude-<model>-fake` from then
 //!   on. `FAKE_CLAUDE_SWITCH=error` refuses them (an error `control_response`); `=silent` never
 //!   answers (a CLI that predates them). Each is logged as `switch`.
@@ -250,7 +250,10 @@ impl Fake {
     fn switch(&mut self, v: &Value) -> bool {
         let sub = s(v, &["request", "subtype"]);
         if s(v, &["type"]) != Some("control_request")
-            || !matches!(sub, Some("set_model" | "apply_flag_settings"))
+            || !matches!(
+                sub,
+                Some("set_model" | "apply_flag_settings" | "set_permission_mode")
+            )
         {
             return false;
         }

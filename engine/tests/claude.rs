@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use awaito_engine::{
-    Adapter, Answer, AskTool, ClaudeAdapter, ClaudeConfig, Decision, Engine, EngineConfig, Record,
-    RequestType, SendArgs, SendMode, Source, StartArgs, Status,
+    Access, Adapter, Answer, AskTool, ClaudeAdapter, ClaudeConfig, Decision, Engine, EngineConfig,
+    Record, RequestType, SendArgs, SendMode, Source, StartArgs, Status,
 };
 use common::{Base, until};
 use serde_json::Value;
@@ -424,6 +424,7 @@ fn wire(c: &C) -> Vec<String> {
                     let val = r["model"]
                         .as_str()
                         .or_else(|| r["settings"]["effortLevel"].as_str())
+                        .or_else(|| r["mode"].as_str())
                         .unwrap_or("");
                     Some(format!("{}:{val}", r["subtype"].as_str()?))
                 }
@@ -492,6 +493,73 @@ fn test_model_change_switches_the_live_child() {
     assert_eq!(c.wait(&r.id).turns, 3);
     assert_eq!(c.argvs().len(), 1);
     assert_eq!(wire(&c).len(), 6, "no second switch: {:?}", wire(&c));
+}
+
+/// A reply that moves the thread to another access ceiling (the app's permission chip) switches
+/// the live child's permission mode in place with `set_permission_mode`, then sends the user line.
+#[test]
+fn test_access_change_switches_the_permission_mode() {
+    let c = C::new(None, None);
+    let r = on_opus(&c);
+    assert_eq!(r.access, Access::Supervised);
+    let sent = c
+        .eng
+        .send(&r.id, "again", SendArgs::default().access(Access::Full))
+        .unwrap();
+    assert_eq!(sent.access, Access::Full);
+    let r2 = c.wait(&r.id);
+    assert_eq!((r2.turns, r2.last_agent.as_str()), (2, "echo: again"));
+    assert_eq!(c.argvs().len(), 1, "the same child takes the turn");
+    assert_eq!(
+        wire(&c)[2..],
+        ["set_permission_mode:bypassPermissions", "user:again"]
+    );
+    let user = c
+        .events(&r.id)
+        .into_iter()
+        .rfind(|e| e["kind"] == "user")
+        .unwrap();
+    assert_eq!(user["access"].as_str(), Some("full"));
+    // the same access again, or none: nothing to switch
+    c.eng
+        .send(&r.id, "third", SendArgs::default().access(Access::Full))
+        .unwrap();
+    c.wait(&r.id);
+    c.eng.send(&r.id, "fourth", SendArgs::default()).unwrap();
+    assert_eq!(c.wait(&r.id).turns, 4);
+    assert_eq!(wire(&c).len(), 6, "no second switch: {:?}", wire(&c));
+    // an access the agent cannot enforce is refused before anything is sent
+    let e = c
+        .eng
+        .send(&r.id, "fifth", SendArgs::default().access(Access::Auto))
+        .unwrap_err();
+    assert!(e.to_string().contains("cannot enforce access"), "{e}");
+}
+
+/// A CLI that refuses `set_permission_mode`: the idle child is closed and the session resumes in a
+/// new child with the new `--permission-mode`.
+#[test]
+fn test_refused_access_switch_falls_back_to_a_new_child() {
+    let c = C::with_env(None, None, &[("FAKE_CLAUDE_SWITCH", "error")]);
+    let r = on_opus(&c);
+    c.eng
+        .send(
+            &r.id,
+            "again",
+            SendArgs::default().access(Access::AcceptEdits),
+        )
+        .unwrap();
+    let r2 = c.wait(&r.id);
+    assert_eq!((r2.turns, r2.last_agent.as_str()), (2, "echo: again"));
+    let argvs = c.argvs();
+    assert_eq!(argvs.len(), 2, "a new child for the new access");
+    assert_eq!(arg_after(&argvs[0], "--permission-mode"), Some("default"));
+    assert_eq!(
+        arg_after(&argvs[1], "--permission-mode"),
+        Some("acceptEdits")
+    );
+    assert_eq!(arg_after(&argvs[1], "--resume"), r.session.as_deref());
+    assert_eq!(c.get(&r.id).access, Access::AcceptEdits);
 }
 
 /// A model picked with a steer mid-turn is switched at once: the control requests go before the

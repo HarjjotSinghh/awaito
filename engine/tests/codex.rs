@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use awaito_engine::{
-    Adapter, Answer, CodexAdapter, CodexConfig, Decision, Engine, EngineConfig, InterruptLevel,
-    Record, SendArgs, SendMode, Source, StartArgs, Status, check_caps,
+    Access, Adapter, Answer, CodexAdapter, CodexConfig, Decision, Engine, EngineConfig,
+    InterruptLevel, Record, SendArgs, SendMode, Source, StartArgs, Status, check_caps,
 };
 use common::{Base, until};
 use serde_json::Value;
@@ -122,6 +122,25 @@ fn first_turn_opens_a_thread_and_finishes() {
     assert_eq!(c.calls("thread/start").len(), 1);
     assert_eq!(c.calls("turn/start").len(), 2);
     assert!(c.a.usage()["windows"].is_array());
+    assert!(
+        c.calls("turn/start")[1].get("sandboxPolicy").is_none(),
+        "same access: no override"
+    );
+    // a reply with another access ceiling overrides the sandbox and approvals from that turn on
+    let sent = c
+        .eng
+        .send(&r.id, "go wide", SendArgs::default().access(Access::Full))
+        .unwrap();
+    assert_eq!(sent.access, Access::Full);
+    c.wait(&r.id);
+    let turn = &c.calls("turn/start")[2];
+    assert_eq!(turn["sandboxPolicy"]["type"], "dangerFullAccess");
+    assert_eq!(turn["approvalPolicy"], "never");
+    c.eng
+        .send(&r.id, "again", SendArgs::default().access(Access::Full))
+        .unwrap();
+    c.wait(&r.id);
+    assert!(c.calls("turn/start")[3].get("sandboxPolicy").is_none());
 }
 
 #[test]

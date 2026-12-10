@@ -566,6 +566,7 @@ impl Daemon {
                     command_id: opt_str(p, "commandId")?.map(String::from),
                     model: opt_str(p, "model")?.map(String::from),
                     effort: opt_str(p, "effort")?.map(String::from),
+                    access: parse_named(p, "access", Access::parse, Access::names())?,
                 };
                 let rec = eng.send(req_str(p, "id")?, req_str(p, "text")?, args)?;
                 Ok(rec_json(self, rec))
@@ -1152,7 +1153,11 @@ pub fn codex_bin(flag: Option<&Path>, home: &Path) -> Option<PathBuf> {
     // so take the newest `codex --version`; on a tie or no answer, the first one found.
     let mut seen: Vec<PathBuf> = Vec::new();
     let mut best: Option<(Vec<u64>, PathBuf)> = None;
-    for p in dirs.into_iter().map(|d| d.join(name)).filter(|p| runnable(p)) {
+    for p in dirs
+        .into_iter()
+        .map(|d| d.join(name))
+        .filter(|p| runnable(p))
+    {
         let real = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
         if seen.contains(&real) {
             continue;
@@ -1176,13 +1181,20 @@ fn node_bin_dirs() -> Vec<PathBuf> {
     let mut out = Vec::new();
     for (root, tail) in [
         (h.join(".local/share/fnm/node-versions"), "installation/bin"),
-        (h.join("Library/Application Support/fnm/node-versions"), "installation/bin"),
+        (
+            h.join("Library/Application Support/fnm/node-versions"),
+            "installation/bin",
+        ),
         (h.join(".nvm/versions/node"), "bin"),
     ] {
         let mut vers: Vec<PathBuf> = fs::read_dir(&root)
             .map(|rd| rd.flatten().map(|e| e.path()).collect())
             .unwrap_or_default();
-        vers.sort_by_key(|p| std::cmp::Reverse(version_parts(&p.file_name().unwrap_or_default().to_string_lossy())));
+        vers.sort_by_key(|p| {
+            std::cmp::Reverse(version_parts(
+                &p.file_name().unwrap_or_default().to_string_lossy(),
+            ))
+        });
         out.extend(vers.into_iter().map(|v| v.join(tail)));
     }
     out.push(h.join(".volta/bin"));
@@ -1217,7 +1229,10 @@ fn tool_version(bin: &Path) -> Option<Vec<u64>> {
 
 /// PATH with `bin`'s folder in front.
 pub fn path_with(bin: &Path) -> String {
-    let mut parts: Vec<PathBuf> = bin.parent().map(|d| vec![d.to_path_buf()]).unwrap_or_default();
+    let mut parts: Vec<PathBuf> = bin
+        .parent()
+        .map(|d| vec![d.to_path_buf()])
+        .unwrap_or_default();
     if let Some(p) = std::env::var_os("PATH") {
         parts.extend(std::env::split_paths(&p));
     }

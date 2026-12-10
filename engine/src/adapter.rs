@@ -314,7 +314,10 @@ pub fn clip_tool_text(s: &str) -> (String, bool) {
     let head: String = s.chars().take(TOOL_TEXT_HEAD).collect();
     let tail: String = s.chars().skip(total - TOOL_TEXT_TAIL).collect();
     let gone = total - TOOL_TEXT_HEAD - TOOL_TEXT_TAIL;
-    (format!("{head}\n... {gone} characters left out ...\n{tail}"), true)
+    (
+        format!("{head}\n... {gone} characters left out ...\n{tail}"),
+        true,
+    )
 }
 
 /// The `text` (and `truncated`) fields of a `tool_result` event, for output that is not empty.
