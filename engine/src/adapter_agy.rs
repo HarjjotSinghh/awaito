@@ -883,6 +883,18 @@ fn request_event(params: &Value, rpc_id: &Value) -> (String, Ask, Value) {
     if let Some(c) = tool_command(&tc) {
         payload.insert("command".into(), json!(c));
     }
+    // the same `tool` and `input` fields Claude's asks carry, so clients show what will run
+    if let Some(n) = str_of(&tc, "name") {
+        payload.insert("tool".into(), json!(n));
+    }
+    let input = ["rawInput", "args"]
+        .iter()
+        .find_map(|k| tc.get(*k).filter(|x| !x.is_null()))
+        .cloned()
+        .or_else(|| str_of(&tc, "title").map(|t| json!(t)));
+    if let Some(i) = input {
+        payload.insert("input".into(), i);
+    }
     let ev = json!({"kind": "request", "id": rid, "type": "permission",
                     "response_capability": "live", "summary": approval_summary(&tc),
                     "payload": payload, "options": []});
@@ -920,6 +932,14 @@ fn answer_result(ask: &Ask, d: &Answer) -> Value {
         Some(id) => json!({"outcome": {"outcome": "selected", "optionId": id}}),
         None => json!({"outcome": {"outcome": "cancelled"}}),
     }
+}
+
+/// The reply that allows `ask` for the session, for a thread on full access. None when agy
+/// offered no allow option, so the ask goes to the user as usual.
+fn full_access_answer(ask: &Ask) -> Option<Value> {
+    let res = answer_result(ask, &Answer::new(Decision::AcceptForSession));
+    (res["outcome"]["outcome"] == "selected")
+        .then(|| json!({"jsonrpc": "2.0", "id": ask.rpc_id, "result": res}))
 }
 
 /// Map one stdout line to engine events. Returns the emitter to use and the events, so they are
@@ -1069,13 +1089,24 @@ fn on_line(p: &Proc, v: &Value) -> (Option<Emit>, Vec<Value>) {
             if m == "session/request_permission" {
                 let params = v.get("params").cloned().unwrap_or(json!({}));
                 out.extend(st.flush_text());
-                if let Some(tc) = params.get("toolCall")
-                    && let Some(tcid) = str_of(tc, "toolCallId")
-                    && st.tools.insert(tcid.to_string())
-                {
-                    out.push(tool_event(tc));
-                }
+                let mut tool = params.get("toolCall").and_then(|tc| {
+                    let tcid = str_of(tc, "toolCallId")?;
+                    st.tools.insert(tcid.to_string()).then(|| tool_event(tc))
+                });
                 let (rid, ask, ev) = request_event(&params, id);
+                // Full access: agy still asks for some tools (search_web in 1.5.28) even with
+                // --dangerously-skip-permissions, so the engine says yes itself and notes it.
+                if p.full
+                    && let Some(line) = full_access_answer(&ask)
+                    && p.write(&line.to_string()).is_ok()
+                {
+                    if let Some(t) = tool.as_mut() {
+                        t["autoAllowed"] = json!(true);
+                    }
+                    out.extend(tool);
+                    return (st.emit.clone(), out);
+                }
+                out.extend(tool);
                 st.clock.pause(&rid);
                 st.asks.insert(rid, ask);
                 out.push(ev);
@@ -1700,6 +1731,11 @@ mod tests {
         assert_eq!(req["type"], "permission");
         assert_eq!(req["summary"], "Run: echo hi > probe.txt");
         assert_eq!(req["payload"]["command"], "echo hi > probe.txt");
+        assert_eq!(req["payload"]["tool"], "run_command");
+        assert_eq!(
+            req["payload"]["input"]["CommandLine"],
+            "echo hi > probe.txt"
+        );
         let res = &evs[3];
         assert_eq!(res["error"], false);
         assert!(res["text"].as_str().unwrap().contains("exited with code 0"));
@@ -1708,6 +1744,120 @@ mod tests {
         assert_eq!(evs[6]["id"], "agy_1");
         assert_eq!(evs[7]["text"], "done");
         assert_eq!(evs[7]["usage"]["cache_read_input_tokens"], 29333);
+    }
+
+    fn permission(tc: Value, options: Value) -> Value {
+        json!({"jsonrpc": "2.0", "id": 7, "method": "session/request_permission",
+               "params": {"sessionId": SID, "toolCall": tc, "options": options}})
+    }
+
+    #[test]
+    fn full_access_answers_allow_for_the_session_itself() {
+        let ask = |opts: &[(&str, &str)]| Ask {
+            rpc_id: json!(7),
+            options: opts
+                .iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect(),
+        };
+        let line =
+            full_access_answer(&ask(&[("allow", "allow_once"), ("deny", "reject_once")])).unwrap();
+        assert_eq!(line["id"], 7);
+        assert_eq!(line["result"]["outcome"]["optionId"], "allow");
+        let line = full_access_answer(&ask(&[("once", "allow_once"), ("always", "allow_always")]))
+            .unwrap();
+        assert_eq!(line["result"]["outcome"]["optionId"], "always");
+        // nothing to allow with: the ask goes to the user
+        assert!(full_access_answer(&ask(&[("deny", "reject_once")])).is_none());
+        assert!(full_access_answer(&ask(&[])).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn full_access_allows_without_a_request() {
+        use std::io::Read;
+        use std::process::Stdio;
+        let mut cat = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut p = bare();
+        p.full = true;
+        *lock(&p.stdin) = cat.stdin.take();
+        let tc = json!({"toolCallId": "c1", "name": "search_web", "kind": "search",
+                        "rawInput": {"query": "rust"}});
+        let evs = logged(
+            on_line(
+                &p,
+                &permission(
+                    tc,
+                    json!([
+            {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+            {"optionId": "deny", "name": "Deny", "kind": "reject_once"}]),
+                ),
+            )
+            .1,
+        );
+        assert_eq!(kinds(&evs), ["tool"]);
+        assert_eq!(evs[0]["autoAllowed"], true);
+        assert!(lock(&p.st).asks.is_empty());
+        *lock(&p.stdin) = None;
+        let mut sent = String::new();
+        cat.stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut sent)
+            .unwrap();
+        let _ = cat.wait();
+        let v: Value = serde_json::from_str(sent.trim()).unwrap();
+        assert_eq!(v["id"], 7);
+        assert_eq!(v["result"]["outcome"]["optionId"], "allow");
+    }
+
+    #[test]
+    fn full_access_still_asks_when_the_answer_cannot_be_written() {
+        let mut p = bare();
+        p.full = true;
+        let tc = json!({"toolCallId": "c1", "name": "search_web", "kind": "search",
+                        "title": "\"rust\" on Web", "rawInput": {"query": "rust"}});
+        let evs = logged(
+            on_line(
+                &p,
+                &permission(
+                    tc,
+                    json!([
+            {"optionId": "allow", "name": "Allow", "kind": "allow_once"}]),
+                ),
+            )
+            .1,
+        );
+        assert_eq!(kinds(&evs), ["tool", "request"]);
+        assert!(evs[0].get("autoAllowed").is_none());
+        assert_eq!(evs[1]["payload"]["tool"], "search_web");
+        assert_eq!(evs[1]["payload"]["input"]["query"], "rust");
+        assert!(lock(&p.st).asks.contains_key("agy_7"));
+    }
+
+    #[test]
+    fn ask_input_falls_back_to_args_then_title() {
+        let p = bare();
+        let evs = logged(on_line(&p, &permission(
+            json!({"toolCallId": "c2", "name": "view_file", "args": {"AbsolutePath": "/a"}}),
+            json!([]))).1);
+        assert_eq!(evs[1]["payload"]["input"]["AbsolutePath"], "/a");
+        let evs = logged(
+            on_line(
+                &p,
+                &permission(
+                    json!({"toolCallId": "c3", "title": "Fetch page"}),
+                    json!([]),
+                ),
+            )
+            .1,
+        );
+        assert_eq!(evs[1]["payload"]["input"], "Fetch page");
+        assert!(evs[1]["payload"].get("tool").is_none());
     }
 
     #[test]
