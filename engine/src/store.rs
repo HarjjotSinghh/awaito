@@ -302,6 +302,12 @@ pub struct Record {
     /// at}`. Cleared when the next turn starts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub looping: Option<Value>,
+    /// Set when `Engine::set_project` changed the project folder: `{from, to, at, mode}` of the
+    /// last change, mode `native` (the session follows) or `transcript` (the session could not
+    /// follow; the next turn opens a new one with the conversation as text, and `session` names the
+    /// old session). Absent otherwise, so older records still write back byte for byte.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rehomed: Option<Value>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -356,6 +362,7 @@ impl Default for Record {
             context: None,
             compactions: None,
             looping: None,
+            rehomed: None,
             extra: Map::new(),
         }
     }
@@ -429,6 +436,10 @@ pub struct Patch {
     pub compactions: Option<Option<Value>>,
     #[serde(deserialize_with = "present")]
     pub looping: Option<Option<Value>>,
+    /// Only `Engine::set_project` changes the project; `from_json` refuses the key.
+    pub project: Option<Project>,
+    #[serde(deserialize_with = "present")]
+    pub rehomed: Option<Option<Value>>,
 }
 
 impl Patch {
@@ -502,7 +513,9 @@ impl Patch {
             retry,
             context,
             compactions,
-            looping
+            looping,
+            project,
+            rehomed
         );
     }
 }

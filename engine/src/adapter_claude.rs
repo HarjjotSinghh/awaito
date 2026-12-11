@@ -37,8 +37,8 @@ use serde_json::{Map, Value, json};
 
 use crate::adapter::{
     Adapter, AdapterError, Answer, Availability, Emit, Fork, ForkPoint, Interrupt, ModelCache,
-    Respond, RunSpec, SessionInfo, Sessions, Steer, Waiting, clip_tool_text, fork_cut, probe_json,
-    tool_result_fields,
+    Rehome, Respond, RunSpec, SessionInfo, Sessions, Steer, Waiting, clip_tool_text, fork_cut,
+    probe_json, tool_result_fields,
 };
 use crate::health;
 use crate::store::realpath;
@@ -2102,6 +2102,50 @@ impl Adapter for ClaudeAdapter {
         Some(self)
     }
 
+    /// Copy the session file into the new folder's slug, so the record's `sessionFile` names a file
+    /// that exists and grows. `--resume` would find the old file from any folder, but it appends
+    /// to the copy in the cwd's slug when there is one. Copy, never move: the old file stays as
+    /// the history before the move. An older copy there (the thread was in `to` before) is
+    /// replaced, since the newest file holds every turn. A failed copy keeps the old file.
+    fn rehome(
+        &self,
+        _thread_id: &str,
+        session: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<Rehome, AdapterError> {
+        // a fork that has not run yet resumes its source from any folder
+        if session.is_empty() || lock(&self.inner.forks).contains_key(session) {
+            return Ok(Rehome::default());
+        }
+        let root = self.inner.config_dir().join("projects");
+        let Some(src) = session_file(&root, session, from) else {
+            return Ok(Rehome {
+                lost: true,
+                ..Rehome::default()
+            });
+        };
+        let dir = root.join(slug(to));
+        let dst = dir.join(format!("{session}.jsonl"));
+        if dst == src {
+            return Ok(Rehome::default());
+        }
+        let tmp = dir.join(format!(".{session}.jsonl.awaito-tmp"));
+        let copied = fs::create_dir_all(&dir)
+            .and_then(|_| fs::copy(&src, &tmp))
+            .and_then(|_| fs::rename(&tmp, &dst));
+        let file = if copied.is_ok() {
+            dst
+        } else {
+            let _ = fs::remove_file(&tmp);
+            src
+        };
+        Ok(Rehome {
+            session_file: Some(file.to_string_lossy().into_owned()),
+            lost: false,
+        })
+    }
+
     /// A session file under `<config>/projects/<slug of dir>/` whose first prompt holds
     /// `first_prompt` (T3 Code may wrap it), newest first.
     fn find_session(&self, dirs: &[String], first_prompt: &str) -> Option<String> {
@@ -3180,6 +3224,61 @@ mod tests {
         assert_eq!(finished(&mut st, &r(3596))["usage"]["api_ms"], 1549);
         assert!(finished(&mut st, &r(0))["usage"].get("api_ms").is_none());
         assert_eq!(finished(&mut st, &r(4000))["usage"]["api_ms"], 404);
+    }
+
+    /// Edge 9 of a folder change: the session file is copied into the new folder's slug, the old
+    /// one stays, a later move back replaces the stale copy, and a missing file is `lost`.
+    #[test]
+    fn rehome_copies_the_session_file_into_the_new_folder() {
+        let base =
+            std::env::temp_dir().join(format!("awaito-rh-{}", uuid::Uuid::new_v4().simple()));
+        let (cfg_dir, a_dir, b_dir) = (base.join("cfg"), base.join("a"), base.join("b"));
+        for d in [&cfg_dir, &a_dir, &b_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let (a, b) = (
+            a_dir.to_string_lossy().into_owned(),
+            b_dir.to_string_lossy().into_owned(),
+        );
+        let ad = ClaudeAdapter::new(ClaudeConfig {
+            config_dir: Some(cfg_dir.clone()),
+            ..ClaudeConfig::default()
+        });
+        let root = cfg_dir.join("projects");
+        let in_a = root.join(slug(&a)).join("s1.jsonl");
+        let in_b = root.join(slug(&b)).join("s1.jsonl");
+        fs::create_dir_all(in_a.parent().unwrap()).unwrap();
+        fs::write(&in_a, "{\"n\":1}\n").unwrap();
+
+        let r = ad.rehome("thr-1", "s1", &a, &b).unwrap();
+        assert!(!r.lost);
+        assert_eq!(r.session_file.as_deref(), in_b.to_str());
+        assert_eq!(fs::read_to_string(&in_b).unwrap(), "{\"n\":1}\n");
+        assert!(in_a.is_file(), "copy, never move");
+
+        // turns in b grow the copy; moving back to a replaces a's stale file with it
+        fs::write(&in_b, "{\"n\":1}\n{\"n\":2}\n").unwrap();
+        let r = ad.rehome("thr-1", "s1", &b, &a).unwrap();
+        assert_eq!(r.session_file.as_deref(), in_a.to_str());
+        assert_eq!(fs::read_to_string(&in_a).unwrap(), "{\"n\":1}\n{\"n\":2}\n");
+        let leftovers: Vec<_> = fs::read_dir(in_a.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains("awaito-tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        // edge 19: no file anywhere is a lost session; an unsafe id is never a path
+        assert!(ad.rehome("thr-1", "gone", &a, &b).unwrap().lost);
+        assert!(ad.rehome("thr-1", "../x", &a, &b).unwrap().lost);
+        assert_eq!(ad.rehome("thr-1", "", &a, &b).unwrap(), Rehome::default());
+        // a fork that has not run yet needs nothing
+        lock(&ad.inner.forks).insert("s-new".into(), ("s1".into(), None));
+        assert_eq!(
+            ad.rehome("thr-1", "s-new", &a, &b).unwrap(),
+            Rehome::default()
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

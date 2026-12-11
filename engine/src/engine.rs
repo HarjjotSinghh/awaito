@@ -13,8 +13,8 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::adapter::{
-    Adapter, AdapterError, Answer, Availability, Branch, Emit, ForkPoint, RunSpec, SessionInfo,
-    Sessions,
+    Adapter, AdapterError, Answer, Availability, Branch, Emit, ForkPoint, Rehome, RunSpec,
+    SessionInfo, Sessions,
 };
 use crate::caps::{Capabilities, CapsError, ENGINE_OPTIONS, check_caps, refine_caps};
 use crate::health;
@@ -414,17 +414,28 @@ struct Fork<'a> {
 /// How much of a transcript fork's conversation its first turn gets, in characters.
 pub const FORK_CONTEXT_CHARS: usize = 60_000;
 
-/// A transcript fork waiting for its first turn: `forkedFrom.mode` is `transcript` and no agent
-/// session exists yet. That turn starts a fresh session with `fork_preamble` before the message.
+/// A transcript fork waiting for its first turn: `forkedFrom.mode` (or `rehomed.mode`, after a
+/// folder change the session could not follow) is `transcript` and no agent session exists yet.
+/// That turn starts a fresh session with `fork_preamble` before the message.
 pub fn transcript_pending(rec: &Record) -> bool {
-    rec.session.as_deref().is_none_or(str::is_empty)
-        && rec
-            .forked_from
-            .as_ref()
+    let mode = |v: &Option<Value>| {
+        v.as_ref()
             .and_then(|f| f.get("mode"))
             .and_then(Value::as_str)
             == Some("transcript")
+    };
+    rec.session.as_deref().is_none_or(str::is_empty)
+        && (mode(&rec.forked_from) || mode(&rec.rehomed))
 }
+
+/// The first lines of `fork_preamble`.
+const FORK_INTRO: &str = "This thread is a fork of an earlier conversation, which this session has \
+not seen. Here it is for context. Do not redo the work it describes; carry on from where it ends.\n\n";
+
+/// In place of `FORK_INTRO` when the thread changed folders and its session could not follow.
+const MOVE_INTRO: &str = "This conversation moved to another folder and its earlier session could \
+not come with it. Here it is for context. Do not redo the work it describes; carry on from where \
+it ends. Files it mentions may now be in this folder.\n\n";
 
 /// The context a transcript fork's first turn opens with: the conversation in `events` as plain
 /// text (user and agent messages, one line per tool call), newest turns kept within `cap`
@@ -497,11 +508,7 @@ pub fn fork_preamble(events: &[Value], cap: usize) -> String {
     }
     let dropped = turns.len() - kept.len();
     kept.reverse();
-    let mut out = String::from(
-        "This thread is a fork of an earlier conversation, which this session has not seen. \
-         Here it is for context. Do not redo the work it describes; carry on from where it ends.\n\n\
-         <conversation>\n",
-    );
+    let mut out = format!("{FORK_INTRO}<conversation>\n");
     if dropped > 0 {
         out.push_str(&format!(
             "[{dropped} older turn{} cut to keep this short]\n\n",
@@ -1436,7 +1443,18 @@ impl Engine {
         self.arm(tid);
         let preamble = if fresh {
             let events = self.0.store.events(tid, None, None).unwrap_or_default();
-            fork_preamble(&events, FORK_CONTEXT_CHARS)
+            let p = fork_preamble(&events, FORK_CONTEXT_CHARS);
+            let forked = rec
+                .forked_from
+                .as_ref()
+                .and_then(|f| f.get("mode"))
+                .and_then(Value::as_str)
+                == Some("transcript");
+            if forked {
+                p
+            } else {
+                p.replacen(FORK_INTRO, MOVE_INTRO, 1)
+            }
         } else {
             String::new()
         };
@@ -2042,6 +2060,125 @@ impl Engine {
             .store
             .append(tid, json!({"kind": "moved", "to": new.id, "agent": agent}));
         Ok((old, new))
+    }
+
+    /// Point thread `tid` at another project folder: `path` (absolute, an existing folder) and
+    /// `title` (default: the folder name). Only between turns: refused with `busy` while a turn
+    /// or background work runs, and for a read-only outside session. An idle agent process is
+    /// stopped, and the adapter makes the session resumable from the new folder
+    /// (`Adapter::rehome`), so the next turn runs there. When the session cannot follow, the next
+    /// turn starts a new session that opens with the conversation as text (`rehomed.mode`
+    /// `transcript`). The record gets the new `project` and `rehomed: {from, to, at, mode}`, the
+    /// log a `project_set` event. The folder it already has is a no-op that changes nothing; a
+    /// repeated `command_id` returns the thread as it is. The engine never touches files in either
+    /// folder.
+    pub fn set_project(
+        &self,
+        tid: &str,
+        path: &str,
+        title: Option<&str>,
+        command_id: Option<&str>,
+    ) -> Result<Record, EngineError> {
+        let rec = self.thread(tid)?;
+        let cid = command_id.filter(|c| !c.is_empty());
+        if cid.is_some_and(|c| rec.receipts.contains(c)) {
+            return Ok(rec);
+        }
+        if rec.read_only {
+            return Err(err(
+                ErrorCode::ReadOnly,
+                "this session runs outside Awaito; take it over first",
+            ));
+        }
+        let title = title.filter(|t| !t.is_empty());
+        let proj = crate::store::project_of(path, title).map_err(store_err)?;
+        if !std::path::Path::new(&proj.path).is_dir() {
+            return Err(bad_request(format!(
+                "project folder not found: {}",
+                proj.path
+            )));
+        }
+        let a = self.adapter_named(&rec.agent)?;
+        // one check-and-set with send, so a turn never starts halfway through a move
+        let _g = self.0.ev_mu.guard();
+        let cur = self.thread(tid)?;
+        let busy = || {
+            err(
+                ErrorCode::Busy,
+                format!(
+                    "{} is still working on this thread; change its folder when the turn ends",
+                    cur.agent
+                ),
+            )
+        };
+        if cur.status.is_busy() || cur.background_pending {
+            return Err(busy());
+        }
+        if proj.path == cur.project.path && title.is_none_or(|t| t == cur.project.title) {
+            return Ok(cur);
+        }
+        let free = [
+            Status::Idle,
+            Status::Stopped,
+            Status::Error,
+            Status::Interrupted,
+            Status::Paused,
+        ];
+        let set =
+            |patch: Patch| match self
+                .0
+                .store
+                .transition(tid, &free, &[], cid, "set_project", patch)
+            {
+                Ok(r) => Ok(r),
+                Err(StoreError::Duplicate(d)) => Ok(*d),
+                Err(_) => Err(busy()),
+            };
+        if proj.path == cur.project.path {
+            // a new title for the same folder: the session stays where it is
+            return set(Patch {
+                project: Some(proj),
+                ..Patch::default()
+            });
+        }
+        let session = cur.session.clone().filter(|s| !s.is_empty());
+        if a.is_running(tid) {
+            // an idle process keeps its folder; the next turn starts one in the new folder
+            a.stop(tid, session.as_deref()).map_err(adapter_err)?;
+        }
+        let moved = match &session {
+            Some(s) => a
+                .rehome(tid, s, &cur.project.path, &proj.path)
+                .map_err(adapter_err)?,
+            None => Rehome::default(),
+        };
+        // a session lost by an earlier move stays lost until a turn opens a new one
+        let earlier = cur
+            .rehomed
+            .as_ref()
+            .filter(|r| r.get("mode").and_then(Value::as_str) == Some("transcript"))
+            .filter(|_| session.is_none())
+            .map(|r| r.get("session").cloned().unwrap_or(Value::Null));
+        let lost = moved.lost || earlier.is_some();
+        let mode = if lost { "transcript" } else { "native" };
+        let mut rehomed = json!({"from": cur.project.path, "to": proj.path,
+                                 "at": iso(self.now()), "mode": mode});
+        if lost {
+            rehomed["session"] = earlier.unwrap_or_else(|| json!(session));
+        }
+        let to = proj.path.clone();
+        let rec = set(Patch {
+            project: Some(proj),
+            rehomed: Some(Some(rehomed)),
+            session_file: moved.session_file,
+            session: moved.lost.then_some(None),
+            ..Patch::default()
+        })?;
+        let _ = self.0.store.append(
+            tid,
+            json!({"kind": "project_set", "from": cur.project.path, "to": to, "mode": mode}),
+        );
+        Ok(rec)
     }
 
     /// Branch a new thread off `tid`: same agent, project, model, effort and access, title

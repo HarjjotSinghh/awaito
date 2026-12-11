@@ -14,11 +14,14 @@
 //! - `limitblock ...`: emits a blocked limit with a verified reset (`reset_at`), ends with stop_reason limit
 //! - `ask:<type> ...`: emits a live request (permission, question or auth) and waits for respond or stop
 //! - `askmsg ...`: asks a question in plain text (response_capability message) and ends the turn
+//! - `pwd ...`: text "cwd: <project folder>", the folder the turn runs in
 //!
 //! Turns run on a background thread unless the adapter is built with `sync: true`.
 //!
 //! Fork (`fork: checkpoint`) returns a new `fake-fork-<hex>` session and records the call; it
 //! refuses while a turn of the thread runs.
+//!
+//! Rehome (`set_project`) records the call; with `rehome_lost` set it reports the session lost.
 
 use std::collections::HashMap;
 use std::ops::Deref;
@@ -29,7 +32,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::adapter::{
-    Adapter, AdapterError, Answer, Availability, Emit, Fork, ForkPoint, Interrupt, Respond,
+    Adapter, AdapterError, Answer, Availability, Emit, Fork, ForkPoint, Interrupt, Rehome, Respond,
     RunSpec, SessionInfo, Sessions, Steer,
 };
 use crate::store::realpath;
@@ -98,10 +101,16 @@ pub enum Call {
         /// The engine's cut point, when the fork is not at the tip.
         at: Option<ForkPoint>,
     },
+    Rehome {
+        thread: String,
+        session: String,
+        from: String,
+        to: String,
+    },
 }
 
 impl Call {
-    /// The call's name: start, send, steer, stop, interrupt, respond, fork.
+    /// The call's name: start, send, steer, stop, interrupt, respond, fork, rehome.
     pub fn kind(&self) -> &'static str {
         match self {
             Call::Start { .. } => "start",
@@ -111,6 +120,7 @@ impl Call {
             Call::Interrupt { .. } => "interrupt",
             Call::Respond { .. } => "respond",
             Call::Fork { .. } => "fork",
+            Call::Rehome { .. } => "rehome",
         }
     }
 }
@@ -140,6 +150,8 @@ pub struct Fake {
     pub outside: Mutex<Vec<Value>>,
     /// Echoed in the session event when set.
     pub reported_caps: Mutex<Option<Value>>,
+    /// `rehome` reports the session lost (it cannot follow the thread to a new folder).
+    pub rehome_lost: Mutex<bool>,
     st: Mutex<State>,
 }
 
@@ -196,6 +208,7 @@ impl FakeAdapter {
                 calls: Mutex::new(vec![]),
                 outside: Mutex::new(vec![]),
                 reported_caps: Mutex::new(None),
+                rehome_lost: Mutex::new(false),
                 st: Mutex::new(State::default()),
             }),
         }
@@ -446,7 +459,11 @@ impl Fake {
             );
             return;
         }
-        let text = format!("echo: {p}");
+        let text = if word == "pwd" {
+            format!("cwd: {}", realpath(&spec.project_path))
+        } else {
+            format!("echo: {p}")
+        };
         emit(json!({"kind": "text", "text": text}));
         emit(
             json!({"kind": "finished", "ok": true, "text": text, "costUsd": 0.001, "stop_reason": "end_turn",
@@ -535,6 +552,25 @@ impl Adapter for FakeAdapter {
 
     fn forker(&self) -> Option<&dyn Fork> {
         Some(self)
+    }
+
+    fn rehome(
+        &self,
+        thread_id: &str,
+        session: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<Rehome, AdapterError> {
+        self.call(Call::Rehome {
+            thread: thread_id.into(),
+            session: session.into(),
+            from: from.into(),
+            to: to.into(),
+        });
+        Ok(Rehome {
+            session_file: None,
+            lost: *lock(&self.rehome_lost),
+        })
     }
 }
 

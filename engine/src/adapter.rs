@@ -180,6 +180,17 @@ pub(crate) fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     T::deserialize(d).map(Some)
 }
 
+/// What an adapter did when its thread's project folder changed (`Adapter::rehome`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Rehome {
+    /// The session file the record names from now on, for an agent that keeps its sessions in a
+    /// folder per project. None: the record keeps the one it has.
+    pub session_file: Option<String>,
+    /// The session cannot go on from the new folder (its file is gone). The engine then starts a
+    /// new session on the next turn, opened with the conversation as text.
+    pub lost: bool,
+}
+
 /// The contract every agent plugs into. All calls come from the engine.
 ///
 /// `start` and `send` register the turn (process, pipe) before they return, so `is_running` and
@@ -268,6 +279,21 @@ pub trait Adapter: Send + Sync {
     /// Needed when `sessions` is true.
     fn lister(&self) -> Option<&dyn Sessions> {
         None
+    }
+
+    /// The thread's project folder changes from `from` to `to` (`Engine::set_project`). No turn
+    /// runs and the engine has already stopped any idle process, so the next turn starts a new one
+    /// in `to` and resumes `session` there. An agent that files its sessions by folder makes the
+    /// session findable from `to` here. The default does nothing: the agent takes the folder on
+    /// resume (Codex `thread/resume` with `cwd`).
+    fn rehome(
+        &self,
+        _thread_id: &str,
+        _session: &str,
+        _from: &str,
+        _to: &str,
+    ) -> Result<Rehome, AdapterError> {
+        Ok(Rehome::default())
     }
 }
 

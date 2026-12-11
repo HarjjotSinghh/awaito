@@ -635,6 +635,16 @@ impl Daemon {
                 )?;
                 Ok(json!({"threadId": rec.id}))
             }
+            // the thread goes on in another project folder; between turns only (`busy` otherwise)
+            "set_project" => {
+                let rec = eng.set_project(
+                    req_str(p, "id")?,
+                    req_str(p, "path")?,
+                    opt_str(p, "title")?,
+                    opt_str(p, "commandId")?,
+                )?;
+                Ok(rec_json(self, rec))
+            }
             "sync" => {
                 let counts = eng.sync(opt_str(p, "agent")?, opt_str(p, "project")?)?;
                 Ok(json!({"counts": counts}))

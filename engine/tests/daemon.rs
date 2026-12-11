@@ -730,3 +730,53 @@ fn fork_answers_over_the_socket() {
         "not_found"
     );
 }
+
+#[test]
+fn set_project_answers_over_the_socket() {
+    let d = Daemon::new();
+    let mut c = d.conn();
+    let tid = d.start(&mut c, "one");
+    c.status_until(&tid, "idle");
+    let to = d.home.0.join("other");
+    std::fs::create_dir_all(&to).unwrap();
+    let to = to.to_string_lossy().into_owned();
+    let real = std::fs::canonicalize(&to)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let v = c.ok(
+        "set_project",
+        json!({"id": tid, "path": to, "title": "Other", "commandId": "m1"}),
+    );
+    assert_eq!(v["project"], json!({"path": real, "title": "Other"}));
+    assert_eq!(v["rehomed"]["mode"], "native");
+    // the same folder again: no change
+    let same = c.ok(
+        "set_project",
+        json!({"id": tid, "path": to, "title": "Other"}),
+    );
+    assert_eq!(same["rehomed"], v["rehomed"]);
+    // the next turn runs in the new folder
+    c.ok("send", json!({"id": tid, "text": "pwd"}));
+    let after = c.status_until(&tid, "idle");
+    assert_eq!(after["lastAgent"], json!(format!("cwd: {real}")));
+    // a running turn is busy
+    c.ok("send", json!({"id": tid, "text": "sleep:3 long"}));
+    assert_eq!(
+        c.err_code("set_project", json!({"id": tid, "path": d.home.proj()})),
+        "busy"
+    );
+    c.ok("stop", json!({"id": tid}));
+    assert_eq!(
+        c.err_code("set_project", json!({"id": tid, "path": "/no/such/folder"})),
+        "bad_request"
+    );
+    assert_eq!(c.err_code("set_project", json!({"id": tid})), "bad_request");
+    assert_eq!(
+        c.err_code(
+            "set_project",
+            json!({"id": "thr-000000000000", "path": d.home.proj()})
+        ),
+        "not_found"
+    );
+}
