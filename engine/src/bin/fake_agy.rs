@@ -134,6 +134,13 @@ fn main() {
         println!("claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)");
         return;
     }
+    let opencode = args.iter().any(|a| a == "--pure");
+    if opencode {
+        assert_eq!(
+            std::env::var("OPENCODE_PERMISSION").unwrap(),
+            r#"{"*":"ask"}"#
+        );
+    }
     log("argv", json!(args));
     let mut replay: Option<Replay> = None;
     let mut sid = SESSION.to_string();
@@ -171,7 +178,16 @@ fn main() {
                             continue;
                         }
                         sid = want;
-                        session_result(&sid, &cfg)
+                        if opencode {
+                            assert_eq!(m, "session/load");
+                            out(
+                                &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,
+                                "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"old history"}}}}),
+                            );
+                            json!({"configOptions":[]})
+                        } else {
+                            session_result(&sid, &cfg)
+                        }
                     }
                     "session/set_config_option" => {
                         let key = params["configId"].as_str().unwrap_or("").to_string();

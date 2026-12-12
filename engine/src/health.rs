@@ -120,7 +120,12 @@ fn status_kind(status: u64) -> Option<&'static str> {
 pub fn classify_text(msg: &str) -> &'static str {
     let m = msg.to_ascii_lowercase();
     let has = |ws: &[&str]| ws.iter().any(|w| m.contains(w));
-    if has(&["usage limit", "limit reached", "hit your limit"]) {
+    if has(&[
+        "usage limit",
+        "limit reached",
+        "hit your limit",
+        "individual quota reached",
+    ]) {
         "usage_limit"
     } else if has(&["429", "rate limit", "rate_limit", "too many requests"]) {
         "rate_limit"

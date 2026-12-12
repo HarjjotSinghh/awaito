@@ -26,7 +26,7 @@ pub use adapter::{
     Adapter, AdapterError, Answer, Availability, Branch, Emit, Fork, ForkPoint, Interrupt, Rehome,
     Respond, RunSpec, SessionInfo, Sessions, Steer, Waiting, fork_cut,
 };
-pub use adapter_agy::{AgyAdapter, AgyConfig};
+pub use adapter_agy::{AcpAdapter, AcpConfig, AgyAdapter, AgyConfig};
 pub use adapter_claude::{
     ASK_PROMPT, AskTool, ClaudeAdapter, ClaudeConfig, REPORT_PROMPT, appended_prompt,
 };

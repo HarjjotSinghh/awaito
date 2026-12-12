@@ -174,6 +174,27 @@ fn approval_waits_for_the_user_and_is_answered() {
 }
 
 #[test]
+fn approval_decline_is_sent_once_to_the_waiting_turn() {
+    let c = C::new();
+    let r = c.start("approve", StartArgs::default());
+    assert!(until(|| c.get(&r.id).status == Status::Waiting, 10.0));
+    let request = c.get(&r.id).requests[0].id.clone();
+    c.eng
+        .respond(
+            &r.id,
+            &request,
+            &Answer::new(Decision::Decline),
+            Source::Human,
+            None,
+        )
+        .unwrap();
+    assert_eq!(c.wait(&r.id).status, Status::Idle);
+    let replies = c.calls("answer");
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["result"]["decision"], "decline");
+}
+
+#[test]
 fn soft_interrupt_keeps_the_child() {
     let c = C::new();
     let r = c.start("count slowly to 300", StartArgs::default());
@@ -201,6 +222,21 @@ fn usage_limit_pauses_with_reason() {
     assert_eq!(limit.scope, "five_hour");
     assert_eq!(limit.info.as_ref().unwrap()["reason"], "usage_limit");
     assert!(r.resume_at.is_some());
+}
+
+#[test]
+fn separate_codex_homes_keep_identical_session_ids_apart() {
+    let first = C::new();
+    let second = C::new();
+    for (c, label) in [(&first, "first"), (&second, "second")] {
+        let r = c.start(label, StartArgs::default());
+        assert_eq!(c.wait(&r.id).session.as_deref(), Some(THREAD));
+    }
+    for (c, label) in [(&first, "first"), (&second, "second")] {
+        let path = c.b.root.path().join(format!("fake-turns/{THREAD}.jsonl"));
+        let row: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(row["prompt"], label);
+    }
 }
 
 #[test]

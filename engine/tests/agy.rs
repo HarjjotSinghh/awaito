@@ -23,6 +23,9 @@ struct C {
 
 impl C {
     fn new() -> C {
+        Self::with_provider(false)
+    }
+    fn with_provider(opencode: bool) -> C {
         let b = Base::new();
         let log = b.root.path().join("fake-agy.log");
         let cfg = AgyConfig {
@@ -31,7 +34,11 @@ impl C {
             stop_grace: 1.0,
             ..AgyConfig::default()
         };
-        let a = Arc::new(AgyAdapter::new(cfg));
+        let a = Arc::new(if opencode {
+            awaito_engine::AcpAdapter::opencode(cfg)
+        } else {
+            AgyAdapter::new(cfg)
+        });
         let config = EngineConfig {
             stop_grace: 2.0,
             ..EngineConfig::default()
@@ -42,7 +49,9 @@ impl C {
     }
 
     fn start(&self, prompt: &str, args: StartArgs) -> Record {
-        self.eng.start("agy", &self.b.proj, prompt, args).unwrap()
+        self.eng
+            .start(self.a.name(), &self.b.proj, prompt, args)
+            .unwrap()
     }
 
     fn get(&self, tid: &str) -> Record {
@@ -151,6 +160,31 @@ fn first_turn_opens_a_session_sets_model_and_finishes() {
     assert_eq!(argv.len(), 2);
     assert_eq!(argv[1][1], "--dangerously-skip-permissions");
     assert_eq!(c.calls("session/resume")[0]["sessionId"], SESSION);
+}
+
+#[test]
+fn folded_effort_survives_cold_resume() {
+    let c = C::new();
+    let model = "claude-sonnet-5-5-low";
+    let r = c.start("Reply with ok only.", StartArgs::default().model(model));
+    let r = c.wait(&r.id);
+    assert_eq!(r.status, Status::Idle);
+    assert_eq!(r.model.as_deref(), Some(model));
+    c.a.shutdown();
+    assert!(until(|| !c.a.is_running(&r.id), 10.0));
+    c.eng.send(&r.id, "again", SendArgs::default()).unwrap();
+    let r = c.wait(&r.id);
+    assert_eq!(r.status, Status::Idle);
+    assert_eq!(r.model.as_deref(), Some(model));
+    assert_eq!(c.calls("session/resume")[0]["sessionId"], SESSION);
+    let sets = c.calls("session/set_config_option");
+    assert_eq!(sets.len(), 4);
+    for pair in sets.chunks_exact(2) {
+        assert_eq!(pair[0]["configId"], "model");
+        assert_eq!(pair[0]["value"], "claude-sonnet-5-5");
+        assert_eq!(pair[1]["configId"], "thought_level");
+        assert_eq!(pair[1]["value"], "low");
+    }
 }
 
 #[test]
@@ -411,4 +445,90 @@ fn test_live_partial() {
     assert_eq!(finals_then, 0, "the partial came before its final event");
     assert!(count("text") >= 1);
     a.shutdown();
+}
+
+#[test]
+fn opencode_denies_then_reopens_without_replaying_history() {
+    let c = C::with_provider(true);
+    let caps = c.a.capabilities();
+    check_caps(&caps, Some(c.a.as_ref())).unwrap();
+    assert_eq!(caps["access"], serde_json::json!(["supervised"]));
+    assert!(
+        c.eng
+            .start(
+                "opencode",
+                &c.b.proj,
+                "no",
+                StartArgs::default().access(Access::Full)
+            )
+            .is_err()
+    );
+    assert!(c.fake_log().is_empty());
+    let r = c.start("approve", StartArgs::default().model("local/model-high"));
+    assert!(
+        until(|| c.get(&r.id).status == Status::Waiting, 8.0),
+        "{:?}",
+        c.events(&r.id)
+    );
+    let req = &c.get(&r.id).requests[0];
+    c.eng
+        .respond(
+            &r.id,
+            &req.id,
+            &Answer::new(Decision::Decline),
+            Source::Human,
+            None,
+        )
+        .unwrap();
+    let r = c.wait(&r.id);
+    assert_eq!(
+        c.calls("answer")[0]["result"]["outcome"]["optionId"],
+        "deny"
+    );
+    assert_eq!(c.calls("argv")[0], serde_json::json!(["acp", "--pure", "--print-logs", "--log-level", "ERROR"]));
+    assert_eq!(c.calls("session/set_config_option").len(), 1);
+    assert_eq!(
+        c.calls("session/set_config_option")[0]["value"],
+        "local/model-high"
+    );
+    assert_eq!(r.agent, "opencode");
+    assert!(c.events(&r.id).iter().any(|e| e["provider"] == "opencode"));
+    c.a.shutdown();
+    assert!(!c.a.is_running(&r.id));
+    c.eng.send(&r.id, "reply ok", SendArgs::default()).unwrap();
+    let r = c.wait(&r.id);
+    assert_eq!(r.last_agent, "ok");
+    assert_eq!(r.session.as_deref(), Some(SESSION));
+    assert_eq!(c.calls("session/load")[0]["sessionId"], SESSION);
+    assert_eq!(c.calls("session/new").len(), 1);
+    assert!(!format!("{:?}", c.events(&r.id)).contains("old history"));
+    c.a.shutdown();
+}
+
+#[test]
+fn opencode_approval_and_cancel() {
+    let c = C::with_provider(true);
+    let r = c.start("sleep 30", StartArgs::default());
+    assert!(until(|| c.get(&r.id).status == Status::Waiting, 8.0));
+    let rid = c.get(&r.id).requests[0].id.clone();
+    c.eng
+        .respond(
+            &r.id,
+            &rid,
+            &Answer::new(Decision::Accept),
+            Source::Human,
+            None,
+        )
+        .unwrap();
+    assert!(until(|| !c.calls("answer").is_empty(), 5.0));
+    assert_eq!(
+        c.calls("answer")[0]["result"]["outcome"]["optionId"],
+        "allow"
+    );
+    c.eng.interrupt(&r.id, InterruptLevel::Soft, None).unwrap();
+    assert_eq!(c.wait(&r.id).status, Status::Stopped);
+    assert_eq!(c.calls("session/cancel")[0]["sessionId"], SESSION);
+    assert!(c.events(&r.id).iter().any(|e| e["kind"] == "tool_result"));
+    c.a.shutdown();
+    assert!(!c.a.is_running(&r.id));
 }

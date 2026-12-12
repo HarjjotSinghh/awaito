@@ -1205,6 +1205,22 @@ fn fork_spec(
 }
 
 #[test]
+fn different_config_dirs_keep_same_project_sessions_separate() {
+    let first = C::with_env(None, None, &[("FAKE_CLAUDE_SESSIONS", "1")]);
+    let second = C::with_env(None, None, &[("FAKE_CLAUDE_SESSIONS", "1")]);
+    let r = first.start("remember FIRST");
+    let sid = first.wait(&r.id).session.unwrap();
+    // The same session ID in an empty config directory has no earlier messages.
+    let events = direct_turn(&second.a, fork_spec(&first.b.proj, &sid, "recall", None));
+    let reply = events.last().unwrap();
+    assert_eq!(reply["kind"], "finished");
+    assert_eq!(reply["ok"], true);
+    assert!(!reply["text"].as_str().unwrap().contains("FIRST"));
+    first.eng.send(&r.id, "recall", SendArgs::default()).unwrap();
+    assert_eq!(first.wait(&r.id).last_agent, "recall: remember FIRST");
+}
+
+#[test]
 fn test_fork_branches_from_the_tip() {
     let c = C::with_env(None, None, &[("FAKE_CLAUDE_SESSIONS", "1")]);
     assert_eq!(c.a.capabilities()["fork"], "checkpoint");

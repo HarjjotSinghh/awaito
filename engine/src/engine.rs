@@ -730,6 +730,33 @@ impl Engine {
         Ok(())
     }
 
+    /// Health and profile reload must never wait for external CLI version probes.
+    pub(crate) fn adapter_names(&self) -> Vec<String> {
+        self.reg().adapters.keys().cloned().collect()
+    }
+
+    pub(crate) fn remove_idle_profile(&self, name: &str) -> bool {
+        if !name.starts_with("acp-")
+            || self.store().all().iter().any(|r| {
+                r.agent == name
+                    && (r.status.is_busy()
+                        || r.background_pending
+                        || r.requests.iter().any(|q| q.state == "open"))
+            })
+        {
+            return false;
+        }
+        let old = {
+            let mut reg = self.0.reg.write().unwrap_or_else(|e| e.into_inner());
+            reg.caps.remove(name);
+            reg.adapters.remove(name)
+        };
+        if let Some(adapter) = old {
+            adapter.shutdown();
+        }
+        true
+    }
+
     /// The registered adapter by name.
     pub fn adapter(&self, name: &str) -> Option<Arc<dyn Adapter>> {
         self.reg().adapters.get(name).cloned()
@@ -800,6 +827,16 @@ impl Engine {
     /// never replayed. Open requests are closed as stale. Outside sessions are left to `sync`. Returns
     /// the thread ids fixed.
     pub fn reconcile(&self) -> Vec<String> {
+        self.reconcile_records(None)
+    }
+
+    /// A saved profile missed startup recovery. Its old process is gone.
+    /// Reload never queues a continuation or sends a decision.
+    pub(crate) fn reconcile_returning_profile(&self, adapter: &Arc<dyn Adapter>) {
+        self.reconcile_records(Some(adapter));
+    }
+
+    fn reconcile_records(&self, returning: Option<&Arc<dyn Adapter>>) -> Vec<String> {
         let note = if self.0.clean_start {
             RESTART_NOTE
         } else {
@@ -808,18 +845,37 @@ impl Engine {
         let mut fixed = vec![];
         let now = self.now();
         for rec in self.0.store.all() {
-            let Some(a) = self.adapter(&rec.agent) else {
-                continue;
-            };
-            let pending = lock(&self.0.mu).pending.get(&rec.id).copied().unwrap_or(0);
-            if rec.read_only || !rec.status.is_busy() || pending > 0 || a.is_running(&rec.id) {
+            if rec.read_only || !rec.status.is_busy() {
                 continue;
             }
-            // read before the patch below closes its requests and moves updatedAt
-            let fit = self.fit_to_continue(&rec, now);
+            let adapter = match returning {
+                Some(a) => (a.name() == rec.agent).then(|| a.clone()),
+                None => self.adapter(&rec.agent),
+            };
+            let Some(a) = adapter else { continue };
+            let pending = lock(&self.0.mu).pending.get(&rec.id).copied().unwrap_or(0);
+            if pending > 0 || a.is_running(&rec.id) {
+                continue;
+            }
             let _g = self.0.ev_mu.guard();
+            // A timeout or stop may have settled an ask during the scan.
+            let Ok(rec) = self.thread(&rec.id) else {
+                continue;
+            };
+            if rec.read_only || !rec.status.is_busy() || rec.agent != a.name() {
+                continue;
+            }
+            let fit = returning.is_none() && self.fit_to_continue(&rec, now);
+            // Persist the closed requests with the status, even if the daemon
+            // exits before it appends the audit events.
+            let (keep, stale): (Vec<_>, Vec<_>) = rec
+                .requests
+                .iter()
+                .cloned()
+                .partition(|r| r.response_capability == ResponseCapability::Message);
             let patch = Patch {
                 status: Some(Status::Interrupted),
+                requests: Some(keep),
                 activity: Some(String::new()),
                 error: Some(note.into()),
                 last_error: Some(Some(json!({"kind": "session_ended", "message": note,
@@ -835,13 +891,10 @@ impl Engine {
             {
                 continue; // changed under us: someone else owns it now
             }
-            if let Some(keep) = self.close_requests(&rec.id, &rec, "restart") {
-                let _ = self.0.store.update(
+            for r in stale {
+                let _ = self.0.store.append(
                     &rec.id,
-                    Patch {
-                        requests: Some(keep),
-                        ..Patch::default()
-                    },
+                    json!({"kind": "request_stale", "id": r.id, "reason": "restart"}),
                 );
             }
             let _ = self

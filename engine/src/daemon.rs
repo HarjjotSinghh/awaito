@@ -273,6 +273,7 @@ pub struct Daemon {
     pub feed: Arc<Feed>,
     pub home: PathBuf,
     pub socket: PathBuf,
+    profiles: Mutex<Option<PathBuf>>,
     pub life: Lifecycle,
     stop: AtomicBool,
     stop_reason: Mutex<Option<String>>,
@@ -313,6 +314,7 @@ impl Daemon {
             feed,
             home,
             socket,
+            profiles: Mutex::new(None),
             life,
             stop: AtomicBool::new(false),
             stop_reason: Mutex::new(None),
@@ -499,8 +501,31 @@ impl Daemon {
                 "pid": std::process::id(), "epoch": eng.epoch(), "home": self.home.display().to_string(),
                 "socket": self.socket.display().to_string(), "cleanStart": eng.clean_start(),
                 "uptime": ((now() - self.started) * 10.0).round() / 10.0,
-                "adapters": eng.agents().into_iter().map(|a| a.name).collect::<Vec<_>>(),
+                "adapters": eng.adapter_names(),
             })),
+            "profiles_reload" => {
+                let guard = self.profiles.lock().unwrap_or_else(|e| e.into_inner());
+                let file = guard
+                    .as_ref()
+                    .ok_or_else(|| RpcError::new("disabled", "No profile file configured"))?;
+                let adapters = saved_profiles(file)?;
+                let names: Vec<_> = adapters.iter().map(|a| a.name().to_owned()).collect();
+                for a in adapters {
+                    if eng.adapter(a.name()).is_none() {
+                        // Reloads are serialized. Recover this profile before a new
+                        // send can see it, leaving already registered peers alone.
+                        eng.reconcile_returning_profile(&a);
+                        eng.register(a)
+                            .map_err(|_| RpcError::new("profile", "Invalid agent capabilities"))?;
+                    }
+                }
+                for name in eng.adapter_names() {
+                    if name.starts_with("acp-") && !names.contains(&name) {
+                        eng.remove_idle_profile(&name);
+                    }
+                }
+                Ok(json!({"names": names}))
+            }
             "agents" => Ok(json!({"agents": eng.agents()})),
             "usage" => Ok(json!({"agents": eng.usage()})),
             // the models one agent can run (the CLI's own list), for the app's model picker
@@ -942,24 +967,30 @@ pub struct Options {
     pub no_ask: bool,
     pub fake: bool,
     pub no_claude: bool,
+    pub claude_accounts: bool,
     pub t3: Option<PathBuf>,
     pub no_t3: bool,
     pub codex: Option<PathBuf>,
     pub no_codex: bool,
     pub agy: Option<PathBuf>,
     pub no_agy: bool,
+    pub opencode: Option<PathBuf>,
+    pub profiles: Option<PathBuf>,
     /// Seconds between ticks.
     pub tick: f64,
     pub life: Lifecycle,
 }
 
-pub const USAGE: &str = "usage: awaito-engined [--home DIR] [--claude PATH] [--no-claude] [--fake] [--tick SECS]
+pub const USAGE: &str = "usage: awaito-engined [--home DIR] [--claude PATH] [--claude-accounts] [--no-claude] [--fake] [--tick SECS]
                       [--idle-exit SECS] [--parent-pid PID] [--parent-grace SECS]
                       [--mcp-server PATH] [--no-ask] [--t3 PATH] [--no-t3]
-                      [--codex PATH] [--no-codex] [--agy PATH] [--no-agy]
+                      [--codex PATH] [--no-codex] [--agy PATH] [--no-agy] [--opencode PATH] [--acp-profiles FILE]
+
+  --acp-profiles FILE  register tested local provider profiles from this file
 
   --home DIR           Awaito home (default: $AWAITO_HOME, else ~/.awaito); the socket is DIR/engine.sock
   --claude PATH        the claude executable (default: $AWAITO_CLAUDE, else \"claude\" in DIR/config.json, else PATH)
+  --claude-accounts    also register installed Work and Personal launchers
   --no-claude          do not register the Claude adapter
   --mcp-server PATH    core/mcp_server.py, added to every Claude thread so it can ask through awaito_ask
                        (default: $AWAITO_MCP_SERVER, else core/mcp_server.py above this binary)
@@ -973,6 +1004,7 @@ pub const USAGE: &str = "usage: awaito-engined [--home DIR] [--claude PATH] [--n
   --agy PATH           the Antigravity agy executable (default: $AWAITO_AGY, else \"agy\" in DIR/config.json, else
                        PATH); the Antigravity adapter is registered only when it is an executable file
   --no-agy             do not register the Antigravity adapter
+  --opencode PATH      opt in to OpenCode ACP with an absolute executable path
   --fake               register the fake adapter as \"fake\" (tests)
   --tick SECS          seconds between engine ticks (default 2)
   --idle-exit SECS     exit after this long with no live thread, connection or request (default 600, 0 = never)
@@ -1023,11 +1055,14 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             }
             "--fake" => o.fake = true,
             "--no-claude" => o.no_claude = true,
+            "--claude-accounts" => o.claude_accounts = true,
             "--t3" => o.t3 = Some(PathBuf::from(val("--t3")?)),
             "--no-t3" => o.no_t3 = true,
             "--codex" => o.codex = Some(PathBuf::from(val("--codex")?)),
             "--no-codex" => o.no_codex = true,
             "--agy" => o.agy = Some(PathBuf::from(val("--agy")?)),
+            "--acp-profiles" => o.profiles = Some(PathBuf::from(val("--acp-profiles")?)),
+            "--opencode" => o.opencode = Some(PathBuf::from(val("--opencode")?)),
             "--no-agy" => o.no_agy = true,
             "-h" | "--help" => return Err(String::new()),
             other => return Err(format!("unknown argument: {other}")),
@@ -1309,7 +1344,129 @@ pub fn path_with(bin: &Path) -> String {
         .unwrap_or_default()
 }
 
+// Account launchers validate the login and remove inherited credential overrides.
+// Keep their original file names: both can be symlinks to the same dispatcher.
+fn claude_accounts(home: &Path, cfg: &ClaudeConfig) -> Vec<Arc<dyn Adapter>> {
+    let mut adapters: Vec<Arc<dyn Adapter>> = Vec::new();
+    let Ok(data) = std::fs::read(home.join(".config/claude-accounts/accounts.json")) else {
+        return adapters;
+    };
+    let Ok(registry) = serde_json::from_slice::<Value>(&data) else {
+        return adapters;
+    };
+    let mut roots = std::collections::HashSet::new();
+    for account in ["personal", "work"] {
+        let Some(dir) = registry["accounts"][account]["dir"].as_str() else {
+            continue;
+        };
+        let root = match dir.strip_prefix("~/") {
+            Some(relative) => home.join(relative),
+            None => PathBuf::from(dir),
+        };
+        let id = format!("claude-{account}");
+        let bin = home.join(".local/bin").join(&id);
+        if !root.is_absolute() || !root.is_dir() {
+            continue;
+        }
+        let Ok(canonical) = root.canonicalize() else { continue };
+        // Two labels for one login would make the billing identity ambiguous.
+        if !roots.insert(canonical) {
+            return Vec::new();
+        }
+        if !runnable(&bin) {
+            continue;
+        }
+        adapters.push(Arc::new(ClaudeAdapter::named(&id, ClaudeConfig {
+            bin,
+            config_dir: Some(root),
+            ..cfg.clone()
+        })));
+    }
+    adapters
+}
+
 /// An executable file (off unix: any file).
+// The desktop app supplies the profile file at daemon launch. RPC callers cannot
+// pass an executable, flags or an alternate path. Only audited modes can run.
+fn saved_profiles(file: &Path) -> Result<Vec<Arc<dyn Adapter>>, RpcError> {
+    let bad = || RpcError::new("profile", "Cannot read saved ACP profiles");
+    let bytes = match std::fs::read(file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        other => other.map_err(|_| bad())?,
+    };
+    let doc: Value = serde_json::from_slice(&bytes).map_err(|_| bad())?;
+    let mut out: Vec<Arc<dyn Adapter>> = Vec::new();
+    let mut ids = std::collections::HashSet::new();
+    for p in doc["profiles"].as_array().ok_or_else(bad)? {
+        let (Some(id), Some(path)) = (p["id"].as_str(), p["path"].as_str()) else {
+            continue;
+        };
+        // Validate the full list before registration. Otherwise the picker can
+        // display a different account from the first adapter registered for it.
+        if !ids.insert(id) {
+            return Err(RpcError::new("profile", "Duplicate ACP profile ID"));
+        }
+        let bin = PathBuf::from(path);
+        if !id
+            .strip_prefix("acp-")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            || !crate::store::is_agent_name(id)
+            || !bin.is_absolute()
+            || !runnable(&bin)
+        {
+            continue;
+        }
+        let cfg = AgyConfig {
+            env: vec![("PATH".to_string(), path_with(&bin))],
+            bin,
+            ..Default::default()
+        };
+        match p["provider"].as_str() {
+            Some("opencode") if p["args"] == json!(["acp", "--pure"]) => out.push(Arc::new(
+                crate::AcpAdapter::named_opencode(id, cfg).lightweight(p["lightweight"] == true),
+            )),
+            Some("grok-build")
+                if p["args"] == json!(["--permission-mode", "default", "agent", "stdio"]) =>
+            {
+                out.push(Arc::new(crate::AcpAdapter::grok(id, cfg)))
+            }
+            Some("amp-acp") if p["args"] == json!([]) => {
+                out.push(Arc::new(crate::AcpAdapter::amp(id, cfg)))
+            }
+            Some("fx")
+                if p["args"] == json!(["acp", "--permission-mode", "ask"])
+                    && p["resume"] == true =>
+            {
+                out.push(Arc::new(crate::AcpAdapter::fx(id, cfg)))
+            }
+            Some("kiro")
+                if p["args"]
+                    == json!([
+                        "acp",
+                        "--agent-engine",
+                        "v3",
+                        "--workspace-trust",
+                        "untrusted"
+                    ])
+                    && p["resume"] == true =>
+            {
+                out.push(Arc::new(crate::AcpAdapter::kiro(id, cfg)))
+            }
+            Some("pi-acp") if p["args"] == json!([]) => {
+                out.push(Arc::new(crate::AcpAdapter::pi(id, cfg)))
+            }
+            Some("muse-code") if p["args"] == json!(["acp"]) => {
+                out.push(Arc::new(crate::AcpAdapter::muse(id, cfg)))
+            }
+            Some("antigravity-acp") if p["args"] == json!(["acp"]) => {
+                out.push(Arc::new(AgyAdapter::named(id, cfg)))
+            }
+            _ => continue,
+        }
+    }
+    Ok(out)
+}
+
 fn runnable(p: &Path) -> bool {
     let Ok(meta) = fs::metadata(p) else {
         return false;
@@ -1440,6 +1597,11 @@ pub fn main(args: &[String]) -> i32 {
             ask,
             ..ClaudeConfig::default()
         };
+        if o.claude_accounts {
+            if let Some(home) = std::env::var_os("HOME") {
+                adapters.extend(claude_accounts(Path::new(&home), &cfg));
+            }
+        }
         adapters.push(Arc::new(ClaudeAdapter::new(cfg)));
     }
     if !o.no_t3 {
@@ -1468,6 +1630,18 @@ pub fn main(args: &[String]) -> i32 {
             None => log("codex not found: the Codex adapter is not registered"),
         }
     }
+    if let Some(bin) = o.opencode {
+        if !bin.is_absolute() || !runnable(&bin) {
+            eprintln!("--opencode requires an absolute executable path");
+            return 2;
+        }
+        let cfg = crate::AcpConfig {
+            env: vec![("PATH".to_string(), path_with(&bin))],
+            bin,
+            ..Default::default()
+        };
+        adapters.push(Arc::new(crate::AcpAdapter::opencode(cfg)));
+    }
     if !o.no_agy {
         match agy_bin(o.agy.as_deref(), &home) {
             Some(bin) => {
@@ -1490,6 +1664,12 @@ pub fn main(args: &[String]) -> i32 {
         auto_continue: true,
         ..EngineConfig::default()
     };
+    if let Some(file) = &o.profiles {
+        match saved_profiles(file) {
+            Ok(saved) => adapters.extend(saved),
+            Err(_) => log("Skipping unreadable ACP profiles"),
+        }
+    }
     let engine = match Engine::with_config(store, adapters, config) {
         Ok(e) => e,
         Err(e) => {
@@ -1510,6 +1690,7 @@ pub fn main(args: &[String]) -> i32 {
     };
     let life = o.life;
     let d = Arc::new(Daemon::with_lifecycle(engine, feed, home, life));
+    *d.profiles.lock().unwrap_or_else(|e| e.into_inner()) = o.profiles;
     let parent = life
         .parent_pid
         .map_or("none".to_string(), |p| p.to_string());
@@ -1579,6 +1760,23 @@ mod codex_pick_tests {
         assert_eq!(version_parts("codex-cli 0.154.0-alpha.1"), vec![0, 154, 0]);
         assert!(version_parts("codex-cli 0.172.0") > version_parts("codex-cli 0.154.0"));
         assert!(version_parts("").is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn kiro_requires_reload_and_untrusted_workspace() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut row = json!({"id":"acp-3", "provider":"kiro", "path":"/bin/sh",
+            "args":["acp","--agent-engine","v3","--workspace-trust","untrusted"]});
+        let count = |row: &Value| {
+            std::fs::write(file.path(), json!({"profiles":[row]}).to_string()).unwrap();
+            saved_profiles(file.path()).unwrap().len()
+        };
+        assert_eq!(count(&row), 0);
+        row["resume"] = json!(true);
+        assert_eq!(count(&row), 1);
+        row["args"][4] = json!("trusted");
+        assert_eq!(count(&row), 0);
     }
 
     #[test]

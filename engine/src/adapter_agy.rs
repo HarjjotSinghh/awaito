@@ -1,8 +1,14 @@
-//! The Antigravity adapter: `agy acp`, the Agent Client Protocol (JSON-RPC 2.0 over stdio, one
+//! Shared ACP transport. The original Antigravity profile uses `agy acp`, the Agent Client Protocol (JSON-RPC 2.0 over stdio, one
 //! JSON object per line). Wire traffic recorded from agy 1.5.28 is in
 //! `tests/fixtures/agy/1.5.28`.
 //!
-//! One `agy acp` child per running thread. The child gets `initialize`, then `session/new` (a first
+//! OpenCode runs `opencode acp --pure` with supervised permissions. It uses opaque model
+//! IDs and session/load, whose response may omit the ID. No Antigravity modes or effort.
+//!
+//! Grok Build runs with explicit default permissions. Muse Code must confirm
+//! promptUnmatched on every turn. Both use session/load and one-time approvals.
+//!
+//! One ACP child per running thread. The child gets `initialize`, then `session/new` (a first
 //! turn) or `session/resume` (a thread whose child has exited; `session/load` when resume fails),
 //! then the `session/set_config_option` calls the turn needs (model, thinking level, mode), one at a
 //! time, then `session/prompt`. Lines the adapter writes before the `initialize` reply wait in an
@@ -196,6 +202,7 @@ impl ModelClock {
 
 #[derive(Default)]
 struct ProcState {
+    profile: AcpProfile,
     /// `initialize` answered: lines are written at once instead of queued.
     ready: bool,
     outbox: Vec<String>,
@@ -228,6 +235,9 @@ struct ProcState {
     asks: HashMap<String, Ask>,
     /// The message being streamed (`messageId`) and its text so far.
     msg_id: Option<String>,
+    // OpenCode streams automatic summaries and continuations as ordinary messages.
+    replies_since_tool: HashSet<String>,
+    forced_shutdown: bool,
     buf: String,
     /// The thought being streamed: consecutive `agent_thought_chunk` text, one `thinking` event
     /// when anything else (message, tool call, plan, turn end) arrives.
@@ -236,11 +246,25 @@ struct ProcState {
     text: Option<String>,
     /// Tool calls already reported, and the ones whose result was sent.
     tools: HashSet<String>,
+    // Native Muse permission requests contain only a toolCallId.
+    muse_inputs: HashMap<String, Value>,
+    requested_model: Option<String>,
+    requested_effort: Option<String>,
+    requested_mode: Option<String>,
     tools_done: HashSet<String>,
     ctx_used: u64,
     ctx_window: Option<u64>,
     error: Option<String>,
     clock: ModelClock,
+}
+
+fn fx_model(value: &str) -> Option<(&str, &str)> {
+    let (backend, model) = value.split_once(':')?;
+    (!backend.is_empty()
+        && !model.is_empty()
+        && !backend.starts_with('-')
+        && !model.starts_with('-'))
+    .then_some((backend, model))
 }
 
 impl ProcState {
@@ -280,9 +304,20 @@ impl ProcState {
 
     /// Read agy's `configOptions` (from a session reply or a `config_option_update`).
     fn take_config(&mut self, opts: &Value) {
+        if self.profile == AcpProfile::Fx {
+            let current = |key: &str| {
+                opts.as_array()?.iter().find(|o| o["id"] == key)?["currentValue"].as_str()
+            };
+            self.cur_model = current("provider")
+                .zip(current("model"))
+                .map(|(b, m)| format!("{b}:{m}"));
+            self.cur_mode = current("mode").map(String::from);
+            return;
+        }
         for o in opts.as_array().into_iter().flatten() {
             let cur = str_of(o, "currentValue").map(String::from);
             match str_of(o, "id") {
+                Some("amp-model") if self.profile == AcpProfile::Amp => self.cur_model = cur,
                 Some("model") => self.cur_model = cur,
                 Some("thought_level") => self.cur_effort = cur,
                 Some("mode") => self.cur_mode = cur,
@@ -306,16 +341,54 @@ impl ProcState {
                 ));
             }
         };
-        // the model first: a model change can reset the thinking level
-        let (model, effort, mode) = (t.model.clone(), t.effort.clone(), t.mode.map(String::from));
+        // Keep the picker ID intact for the persisted session event. Only ACP needs
+        // the base model and thinking level as separate settings.
+        let (model, effort) = match t.model {
+            Some(id) if self.profile == AcpProfile::Antigravity => {
+                let (base, level) = split_model(&id, t.effort.as_deref());
+                (Some(base), level)
+            }
+            other => (other, t.effort),
+        };
+        let mode = t.mode.map(String::from);
         let (cm, ce, cmo) = (
             self.cur_model.clone(),
             self.cur_effort.clone(),
             self.cur_mode.clone(),
         );
-        set("model", &model, &cm);
-        set("thought_level", &effort, &ce);
-        set("mode", &mode, &cmo);
+        self.requested_model = model.clone();
+        self.requested_effort = effort.clone();
+        self.requested_mode = mode.clone();
+        if self.profile == AcpProfile::Fx {
+            if let Some((backend, id)) = model.as_deref().and_then(fx_model) {
+                if cm.as_deref().and_then(fx_model).map(|pair| pair.0) != Some(backend) {
+                    set("provider", &Some(backend.into()), &None);
+                }
+                if cm != model {
+                    set("model", &Some(id.into()), &None);
+                }
+            }
+            set("mode", &Some("ask".into()), &None);
+        } else if self.profile == AcpProfile::Amp {
+            set("execution-environment", &Some("local".into()), &None);
+            set("permission", &Some("default".into()), &None);
+            set("amp-model", &model, &cm);
+        } else {
+            set("model", &model, &cm);
+        }
+        // Changing models can reset even a previously matching thinking level.
+        let same_model = model.is_none() || model == cm;
+        set(
+            "thought_level",
+            &effort,
+            if same_model { &ce } else { &None },
+        );
+        if self.profile == AcpProfile::Muse {
+            // A new session may default to allowAll. Confirm after any model change.
+            set("mode", &Some("promptUnmatched".into()), &None);
+        } else {
+            set("mode", &mode, &cmo);
+        }
         self.steps.push_back((
             "session/prompt".into(),
             json!({"sessionId": sid, "prompt": [{"type": "text", "text": t.prompt}]}),
@@ -349,6 +422,24 @@ impl ProcState {
             }
         }
         let reason = result.and_then(|r| str_of(r, "stopReason"));
+        // agy can send the quota banner as ordinary streamed text and then end_turn.
+        // Match only its standalone warning, never a discussion of limits or a cancellation.
+        if self.profile == AcpProfile::Antigravity
+            && err.is_none()
+            && self.error.is_none()
+            && matches!(reason, Some("end_turn") | None)
+            && let Some(text) = self.text.as_deref()
+            && let Some(warning) = text.strip_prefix('⚠')
+            && warning
+                .trim_start_matches('\u{fe0f}')
+                .trim_start()
+                .starts_with("Individual quota reached.")
+        {
+            self.error = Some(text.to_owned());
+            if out.last().is_some_and(|ev| ev["kind"] == "text") {
+                out.pop();
+            }
+        }
         match (err, reason) {
             (None, Some("cancelled")) => {
                 ev["ok"] = json!(false);
@@ -359,7 +450,7 @@ impl ProcState {
                     "interrupted"
                 });
             }
-            (None, Some("end_turn" | "max_tokens") | None) if err.is_none() => {
+            (None, Some("end_turn" | "max_tokens") | None) if self.error.is_none() => {
                 ev["ok"] = json!(true);
                 ev["stop_reason"] = json!("end_turn");
                 if let Some(t) = &self.text {
@@ -379,10 +470,27 @@ impl ProcState {
                     .map(String::from)
                     .or_else(|| self.error.clone())
                     .unwrap_or_else(|| match reason {
-                        Some("refusal") => "agy refused to continue the turn".to_string(),
-                        Some(r) => format!("agy turn ended {r}"),
-                        None => "agy turn failed".to_string(),
+                        Some("refusal") => "ACP agent refused to continue the turn".to_string(),
+                        Some(r) => format!("ACP agent turn ended {r}"),
+                        None => "ACP agent turn failed".to_string(),
                     });
+                // Plugin discovery is not proof that the account can use --model.
+                // Never replay a chargeable prompt or silently change an explicit model.
+                let msg = if self.profile == AcpProfile::Amp
+                    && self.requested_model.as_deref().is_some_and(|m| m != "default")
+                {
+                    if msg.contains("The --model flag is not enabled for your account") {
+                        "This Amp account cannot select a model. Choose default in a new Amp thread.".into()
+                    } else if msg.contains("Failed to create thread-actors thread: 400")
+                        && msg.contains("invalid_union")
+                    {
+                        "Amp rejected the thread settings. Choose default in a new Amp thread.".into()
+                    } else {
+                        msg
+                    }
+                } else {
+                    msg
+                };
                 let blocked = health::classify_text(&msg) == "usage_limit";
                 if blocked {
                     out.push(
@@ -415,7 +523,10 @@ impl ProcState {
         self.queued = None;
         self.text = None;
         self.error = None;
+        self.replies_since_tool.clear();
         self.tools.clear();
+        self.muse_inputs.clear();
+        self.requested_model = None;
         self.tools_done.clear();
         out
     }
@@ -432,6 +543,7 @@ struct Proc {
     st: Mutex<ProcState>,
     stderr: Mutex<VecDeque<String>>,
     exited: Flag,
+    guard_dir: Option<tempfile::TempDir>,
 }
 
 impl Proc {
@@ -439,13 +551,13 @@ impl Proc {
     fn write(&self, line: &str) -> Result<(), AdapterError> {
         let mut g = lock(&self.stdin);
         let Some(w) = g.as_mut() else {
-            return Err(AdapterError::failed("agy's stdin is closed"));
+            return Err(AdapterError::failed("ACP agent's stdin is closed"));
         };
         let res = w
             .write_all(line.as_bytes())
             .and_then(|_| w.write_all(b"\n"))
             .and_then(|_| w.flush());
-        res.map_err(|e| AdapterError::failed(format!("cannot write to agy: {e}")))
+        res.map_err(|e| AdapterError::failed(format!("cannot write to ACP agent: {e}")))
     }
 
     /// Write now, or hold until `initialize` is answered.
@@ -464,6 +576,39 @@ impl Proc {
             return Ok(());
         };
         if call == Call::Prompt {
+            if st.profile == AcpProfile::Pi
+                && !self
+                    .guard_dir
+                    .as_ref()
+                    .is_some_and(|d| d.path().join("ready").is_file())
+            {
+                return Err(AdapterError::failed(
+                    "Pi did not load its approval extension. Update pi and pi-acp.",
+                ));
+            }
+            if st.profile == AcpProfile::Fx
+                && (st.cur_mode.as_deref() != Some("ask")
+                    || st.requested_model.as_deref().and_then(fx_model).is_none())
+            {
+                return Err(AdapterError::failed(
+                    "fx did not confirm Ask first and a model",
+                ));
+            }
+            if st.profile == AcpProfile::Muse && st.cur_mode.as_deref() != Some("promptUnmatched") {
+                return Err(AdapterError::failed("Muse did not confirm Ask first"));
+            }
+            // A later config reply can reset a previously confirmed selection.
+            if st.profile == AcpProfile::Antigravity
+                && ((st.requested_effort.is_some() && st.requested_effort != st.cur_effort)
+                    || (st.requested_mode.is_some() && st.requested_mode != st.cur_mode))
+            {
+                return Err(AdapterError::failed("Antigravity changed effort or access"));
+            }
+            if st.requested_model.is_some() && st.requested_model != st.cur_model {
+                return Err(AdapterError::failed(
+                    "ACP model selection was not confirmed",
+                ));
+            }
             st.clock.start();
         }
         let line = st.rpc(&method, params, call);
@@ -539,21 +684,132 @@ struct Shared {
     models: Arc<ModelCache>,
 }
 
-/// The Antigravity adapter. Cheap to share: clones of the inner state go to reader threads.
-pub struct AgyAdapter {
+/// Provider-specific launch and session behavior on the shared ACP transport.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum AcpProfile {
+    #[default]
+    Antigravity,
+    OpenCode,
+    Grok,
+    Muse,
+    Pi,
+    Amp,
+    Fx,
+    Kiro,
+}
+
+impl AcpProfile {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Antigravity => "agy",
+            Self::OpenCode => "opencode",
+            Self::Grok => "grok-build",
+            Self::Muse => "muse-code",
+            Self::Pi => "pi-acp",
+            Self::Amp => "amp-acp",
+            Self::Fx => "fx",
+            Self::Kiro => "kiro",
+        }
+    }
+}
+
+pub struct AcpAdapter {
     name: String,
+    profile: AcpProfile,
+    lightweight: bool,
     inner: Arc<Shared>,
 }
 
-impl AgyAdapter {
-    pub fn new(cfg: AgyConfig) -> Self {
-        AgyAdapter::named("agy", cfg)
+pub type AgyAdapter = AcpAdapter;
+pub type AcpConfig = AgyConfig;
+
+/// Keep the private extension alive for the entire probe or session.
+#[cfg(unix)]
+pub fn prepare_pi(cmd: &mut Command) -> Result<tempfile::TempDir, AdapterError> {
+    use std::os::unix::fs::PermissionsExt;
+    let prepare = || -> std::io::Result<tempfile::TempDir> {
+        let d = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        std::fs::write(d.path().join("guard.ts"), include_str!("pi_guard.ts"))?;
+        let wrapper = d.path().join("launch");
+        std::fs::write(
+            &wrapper,
+            r#"#!/bin/sh
+exec pi --no-extensions --no-builtin-tools --extension "$STAVELL_PI_EXTENSION" "$@"
+"#,
+        )?;
+        std::fs::set_permissions(wrapper, std::fs::Permissions::from_mode(0o700))?;
+        Ok(d)
+    };
+    let d = prepare().map_err(|_| AdapterError::failed("Cannot prepare Pi approval extension"))?;
+    cmd.env("PI_ACP_PI_COMMAND", d.path().join("launch"))
+        .env("STAVELL_PI_EXTENSION", d.path().join("guard.ts"))
+        .env("STAVELL_PI_READY", d.path().join("ready"));
+    Ok(d)
+}
+
+/// OpenCode filters denied tools out of its model request. Keep the wildcard
+/// first so the explicit built-ins stay supervised. Never mutate CLI settings.
+pub fn opencode_permissions(lightweight: bool) -> &'static str {
+    if lightweight {
+        r#"{"*":"deny","read":"ask","edit":"ask","bash":"ask","glob":"ask","grep":"ask","list":"ask","webfetch":"ask","websearch":"ask","todowrite":"ask","task":"ask","question":"ask","external_directory":"ask"}"#
+    } else {
+        r#"{"*":"ask"}"#
+    }
+}
+
+impl AcpAdapter {
+    pub fn new(cfg: AcpConfig) -> Self {
+        Self::named("agy", cfg)
     }
 
-    /// The same adapter under another name (tests register several).
-    pub fn named(name: &str, cfg: AgyConfig) -> Self {
-        AgyAdapter {
+    pub fn named(name: &str, cfg: AcpConfig) -> Self {
+        Self::with_profile(name, AcpProfile::Antigravity, cfg)
+    }
+
+    pub fn opencode(cfg: AcpConfig) -> Self {
+        Self::with_profile("opencode", AcpProfile::OpenCode, cfg)
+    }
+
+    pub fn named_opencode(name: &str, cfg: AcpConfig) -> Self {
+        Self::with_profile(name, AcpProfile::OpenCode, cfg)
+    }
+
+    pub(crate) fn lightweight(mut self, enabled: bool) -> Self {
+        self.lightweight = enabled;
+        self
+    }
+
+    pub(crate) fn grok(name: &str, cfg: AcpConfig) -> Self {
+        Self::with_profile(name, AcpProfile::Grok, cfg)
+    }
+
+    pub(crate) fn amp(name: &str, cfg: AcpConfig) -> Self {
+        Self::with_profile(name, AcpProfile::Amp, cfg)
+    }
+
+    pub(crate) fn fx(name: &str, cfg: AcpConfig) -> Self {
+        Self::with_profile(name, AcpProfile::Fx, cfg)
+    }
+
+    pub(crate) fn kiro(name: &str, cfg: AcpConfig) -> Self {
+        Self::with_profile(name, AcpProfile::Kiro, cfg)
+    }
+
+    pub(crate) fn pi(name: &str, cfg: AcpConfig) -> Self {
+        Self::with_profile(name, AcpProfile::Pi, cfg)
+    }
+
+    pub(crate) fn muse(name: &str, cfg: AcpConfig) -> Self {
+        Self::with_profile(name, AcpProfile::Muse, cfg)
+    }
+
+    fn with_profile(name: &str, profile: AcpProfile, cfg: AcpConfig) -> Self {
+        Self {
             name: name.into(),
+            profile,
+            lightweight: false,
             inner: Arc::new(Shared {
                 cfg,
                 procs: Mutex::new(HashMap::new()),
@@ -563,25 +819,33 @@ impl AgyAdapter {
         }
     }
 
+    fn validate(&self, spec: &RunSpec) -> Result<(), AdapterError> {
+        if (self.profile == AcpProfile::OpenCode || self.name.starts_with("acp-"))
+            && (spec.access != Access::Supervised
+                || spec.effort.as_ref().is_some_and(|e| !e.is_empty()))
+        {
+            return Err(AdapterError::failed(
+                "This ACP profile requires supervised access and no effort override",
+            ));
+        }
+        Ok(())
+    }
+
     fn proc(&self, tid: &str) -> Option<Arc<Proc>> {
         lock(&self.inner.procs).get(tid).cloned()
     }
 
-    /// The turn `spec` asks for: model split from its effort, and the mode for its access.
-    fn turn_of(spec: &RunSpec) -> Turn {
-        let effort = spec.effort.as_deref().filter(|e| !e.is_empty());
-        let (model, effort) = match spec.model.as_deref().filter(|m| !m.is_empty()) {
-            Some(m) => {
-                let (m, e) = split_model(m, effort);
-                (Some(m), e)
-            }
-            None => (None, effort.map(String::from)),
-        };
+    fn turn_of(&self, spec: &RunSpec) -> Turn {
+        let agy = self.profile == AcpProfile::Antigravity;
         Turn {
             prompt: spec.prompt.clone(),
-            model,
-            effort,
-            mode: mode_for(spec.access),
+            // An omitted Amp selection must clear a persisted bridge override.
+            // Record the same choice in the session event and the config request.
+            model: spec.model.clone().filter(|m| !m.is_empty()).or_else(|| {
+                (self.profile == AcpProfile::Amp).then(|| "default".to_owned())
+            }),
+            effort: spec.effort.clone().filter(|e| agy && !e.is_empty()),
+            mode: if agy { mode_for(spec.access) } else { None },
         }
     }
 
@@ -591,19 +855,83 @@ impl AgyAdapter {
         let cfg = &self.inner.cfg;
         let session = spec.session.as_deref().filter(|s| !s.is_empty());
         if resume && session.is_none() {
-            return Err(AdapterError::failed("no agy session to resume"));
+            return Err(AdapterError::failed("no ACP agent session to resume"));
         }
         let mut params = json!({"cwd": spec.project_path, "mcpServers": []});
         let opener = match session {
             Some(s) if resume => {
                 params["sessionId"] = json!(s);
-                ("session/resume".to_string(), params)
+                (
+                    if self.profile != AcpProfile::Antigravity {
+                        "session/load"
+                    } else {
+                        "session/resume"
+                    }
+                    .to_string(),
+                    params,
+                )
             }
             _ => ("session/new".to_string(), params),
         };
         let full = spec.access == Access::Full;
         let mut cmd = Command::new(&cfg.bin);
-        cmd.arg("acp");
+        let mut guard_dir = None;
+        if self.profile == AcpProfile::Pi {
+            #[cfg(not(unix))]
+            return Err(AdapterError::failed("Pi supervision requires Unix"));
+            #[cfg(unix)]
+            {
+                let d = prepare_pi(&mut cmd)?;
+                guard_dir = Some(d);
+            }
+        } else if self.profile == AcpProfile::Amp {
+            #[cfg(not(unix))]
+            return Err(AdapterError::failed("Amp supervision requires Unix"));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let d = tempfile::Builder::new()
+                    .permissions(std::fs::Permissions::from_mode(0o700))
+                    .tempdir_in("/tmp")
+                    .map_err(|_| AdapterError::failed("Cannot prepare Amp approvals"))?;
+                cmd = Command::new("node");
+                cmd.args(["--input-type=commonjs", "-e", include_str!("amp_guard.cjs")])
+                    .arg(&cfg.bin)
+                    .arg(d.path());
+                guard_dir = Some(d);
+            }
+        } else if self.profile == AcpProfile::Fx {
+            let (backend, model) = spec
+                .model
+                .as_deref()
+                .and_then(fx_model)
+                .ok_or_else(|| AdapterError::failed("Choose an fx provider and model"))?;
+            cmd.args([
+                "acp",
+                "--permission-mode",
+                "ask",
+                "--provider",
+                backend,
+                "--model",
+                model,
+            ]);
+        } else if self.profile == AcpProfile::Kiro {
+            cmd.args([
+                "acp",
+                "--agent-engine",
+                "v3",
+                "--workspace-trust",
+                "untrusted",
+            ]);
+        } else if self.profile == AcpProfile::Grok {
+            cmd.args(["--permission-mode", "default", "agent", "stdio"]);
+        } else {
+            cmd.arg("acp");
+        }
+        if self.profile == AcpProfile::OpenCode {
+            // A hard free-tier rejection can leave session/prompt pending forever.
+            cmd.args(["--pure", "--print-logs", "--log-level", "ERROR"]);
+        }
         if full {
             cmd.arg("--dangerously-skip-permissions");
         }
@@ -613,6 +941,18 @@ impl AgyAdapter {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if self.profile == AcpProfile::OpenCode {
+            // Standard sends the complete MCP and skill catalog every turn. When that
+            // alone exceeds the compaction threshold, summarizing cannot shrink it.
+            // OpenCode otherwise auto-continues even after a complete answer.
+            if !self.lightweight {
+                cmd.env("OPENCODE_DISABLE_AUTOCOMPACT", "1");
+            }
+            cmd.env(
+                "OPENCODE_PERMISSION",
+                opencode_permissions(self.lightweight),
+            );
+        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -625,7 +965,7 @@ impl AgyAdapter {
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
             let _ = child.kill();
-            return Err(AdapterError::failed("agy started without pipes"));
+            return Err(AdapterError::failed("ACP agent started without pipes"));
         };
         let proc = Arc::new(Proc {
             pid: child.id(),
@@ -635,18 +975,24 @@ impl AgyAdapter {
             st: Mutex::new(ProcState::default()),
             stderr: Mutex::new(VecDeque::new()),
             exited: Flag::default(),
+            guard_dir,
         });
         {
             let mut st = lock(&proc.st);
             st.turn = true;
             st.emit = Some(emit);
             st.cwd = spec.project_path.clone();
+            st.profile = self.profile;
+            if resume {
+                st.session = session.map(str::to_owned);
+            }
+            st.loading = opener.0 == "session/load";
             st.opener = Some(opener);
-            st.queued = Some(Self::turn_of(spec));
+            st.queued = Some(self.turn_of(spec));
             let init = st.rpc(
                 "initialize",
                 json!({"protocolVersion": 1,
-                       "clientCapabilities": {"fs": {"readTextFile": false,
+                       "clientCapabilities": {"session": {"notices": {}}, "fs": {"readTextFile": false,
                                                      "writeTextFile": false},
                                               "terminal": false},
                        "clientInfo": {"name": "awaito", "title": "Awaito",
@@ -666,8 +1012,20 @@ impl AgyAdapter {
         let (p2, sh2) = (proc.clone(), Arc::downgrade(&self.inner));
         thread::spawn(move || read_stdout(p2, sh2, tid, stdout));
         let p3 = proc.clone();
+        let opencode = self.profile == AcpProfile::OpenCode;
         thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if opencode {
+                    if let Some((emit, events)) = opencode_limit(&p3, &line) {
+                        shutdown_turn(&p3);
+                        if let Some(emit) = emit {
+                            for event in events {
+                                emit(event);
+                            }
+                        }
+                    }
+                    continue; // Never retain OpenCode diagnostics or forward raw logs.
+                }
                 let mut g = lock(&p3.stderr);
                 g.push_back(cut(&line, 200));
                 if g.len() > 5 {
@@ -689,6 +1047,53 @@ impl AgyAdapter {
     }
 }
 
+// Only accept a terminal primary-model error for this child's active session.
+// In particular, don't interrupt for a title generation error or a transient 429.
+fn opencode_limit(p: &Proc, line: &str) -> Option<(Option<Emit>, Vec<Value>)> {
+    let (fields, error) = line.split_once(" error.error=")?;
+    if !fields.starts_with("timestamp=")
+        || !fields.contains(" level=ERROR ")
+        || !fields.contains(r#" message="stream error" "#)
+        || !fields.contains(" small=false ")
+        || !fields.ends_with(" mode=primary")
+        || !error.starts_with(r#""AI_APICallError: Free usage limit reached."#)
+    {
+        return None;
+    }
+    let sid = fields
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("session.id="))?;
+    let mut st = lock(&p.st);
+    if st.profile != AcpProfile::OpenCode
+        || st.session.as_deref() != Some(sid)
+        || !st.turn
+        || st.stopping
+        || st.interrupting
+        || st.loading
+        || !st.calls.values().any(|call| *call == Call::Prompt)
+    {
+        return None;
+    }
+    st.forced_shutdown = true;
+    st.stopping = true;
+    let mut events = p.cancel(&mut st);
+    st.error = Some(
+        "OpenCode free usage limit reached. Choose a different model or try again later.".into(),
+    );
+    events.extend(st.finished(None, None));
+    Some((st.emit.clone(), events))
+}
+
+fn shutdown_turn(p: &Arc<Proc>) {
+    p.close_stdin();
+    let child = p.clone();
+    thread::spawn(move || {
+        if !child.exited.wait(2.0) {
+            child.kill();
+        }
+    });
+}
+
 /// The reader thread: one per child, until stdout closes.
 fn read_stdout(p: Arc<Proc>, sh: Weak<Shared>, tid: String, stdout: std::process::ChildStdout) {
     for line in BufReader::new(stdout).lines() {
@@ -697,6 +1102,9 @@ fn read_stdout(p: Arc<Proc>, sh: Weak<Shared>, tid: String, stdout: std::process
             continue; // not a protocol line
         };
         let (emit, events) = on_line(&p, &v);
+        if events.iter().any(|e| e["kind"] == "finished") && lock(&p.st).forced_shutdown {
+            shutdown_turn(&p);
+        }
         if let Some(emit) = emit {
             for ev in events {
                 emit(ev);
@@ -733,12 +1141,11 @@ fn read_stdout(p: Arc<Proc>, sh: Weak<Shared>, tid: String, stdout: std::process
                                 "stop_reason": if st.stopping { "stopped" } else { "interrupted" }}));
             } else {
                 let code = code.map_or_else(|| "?".to_string(), |c| c.to_string());
-                let mut msg = st
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| format!("agy exited (code {code}) before the turn ended"));
+                let mut msg = st.error.clone().unwrap_or_else(|| {
+                    format!("ACP agent exited (code {code}) before the turn ended")
+                });
                 let tail = p.stderr_tail();
-                if st.error.is_none() && !tail.is_empty() {
+                if st.profile == AcpProfile::Antigravity && st.error.is_none() && !tail.is_empty() {
                     msg.push_str(": ");
                     msg.push_str(&tail);
                 }
@@ -855,11 +1262,10 @@ fn approval_summary(tc: &Value) -> String {
 }
 
 /// The `request` event for a `session/request_permission`, and what to keep to answer it.
-fn request_event(params: &Value, rpc_id: &Value) -> (String, Ask, Value) {
-    let rid = match rpc_id {
-        Value::String(s) => format!("agy_{s}"),
-        other => format!("agy_{other}"),
-    };
+fn request_event(provider: &str, params: &Value, rpc_id: &Value) -> (String, Ask, Value) {
+    // JSON-RPC ids belong to this connection. A resumed peer may start at
+    // 1 again, while a client still holds the previous approval dialog.
+    let rid = format!("{provider}_{}", uuid::Uuid::new_v4().simple());
     let tc = params.get("toolCall").cloned().unwrap_or(json!({}));
     let options: Vec<(String, String)> = params
         .get("options")
@@ -954,6 +1360,24 @@ fn on_line(p: &Proc, v: &Value) -> (Option<Emit>, Vec<Value>) {
     let mut out = vec![];
     let method = str_of(v, "method");
     let id = v.get("id").filter(|i| !i.is_null());
+    // Loaded history and late requests from an earlier session must never
+    // appear as actionable work on the current turn.
+    if matches!(method, Some("session/update" | "session/request_permission"))
+        && (!st.turn
+            || (st.interrupting && method == Some("session/request_permission"))
+            || !st.calls.values().any(|call| *call == Call::Prompt)
+            || st.stopping
+            || st.loading
+            || st.session.is_none()
+            || str_of(&v["params"], "sessionId") != st.session.as_deref())
+    {
+        if let Some(id) = id {
+            let cancelled =
+                json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"cancelled"}}});
+            let _ = p.write(&cancelled.to_string());
+        }
+        return (st.emit.clone(), out);
+    }
     match (method, id) {
         // a reply to one of our requests
         (None, Some(id)) => {
@@ -965,6 +1389,22 @@ fn on_line(p: &Proc, v: &Value) -> (Option<Emit>, Vec<Value>) {
             let result = v.get("result");
             match call {
                 Call::Init => {
+                    if err.is_some()
+                        || result.and_then(|r| r["protocolVersion"].as_u64()) != Some(1)
+                        || ((st.loading || matches!(st.profile, AcpProfile::Fx | AcpProfile::Kiro))
+                            && result.is_none_or(|r| r["agentCapabilities"]["loadSession"] != true))
+                    {
+                        st.error = Some(
+                            if st.loading {
+                                "ACP session loading unavailable"
+                            } else {
+                                "ACP initialization failed"
+                            }
+                            .into(),
+                        );
+                        p.close_stdin();
+                        return (st.emit.clone(), st.finished(None, err));
+                    }
                     st.ready = true;
                     st.version = result
                         .and_then(|r| r.get("agentInfo"))
@@ -994,7 +1434,8 @@ fn on_line(p: &Proc, v: &Value) -> (Option<Emit>, Vec<Value>) {
                                 st.rpc("session/load", params, Call::Open("session/load".into()));
                             let _ = p.send(&mut st, line);
                         } else {
-                            st.error = Some(format!("agy could not open the session: {msg}"));
+                            p.close_stdin();
+                            st.error = Some(format!("ACP agent could not open the session: {msg}"));
                             if st.turn {
                                 st.turn = false;
                                 st.queued = None;
@@ -1010,16 +1451,26 @@ fn on_line(p: &Proc, v: &Value) -> (Option<Emit>, Vec<Value>) {
                     } else {
                         st.loading = false;
                         let r = result.cloned().unwrap_or(json!({}));
-                        if let Some(sid) = str_of(&r, "sessionId") {
+                        let returned = str_of(&r, "sessionId").filter(|id| !id.is_empty());
+                        if (m == "session/new" && returned.is_none())
+                            || (m != "session/new"
+                                && r.get("sessionId").is_some()
+                                && (returned.is_none() || returned != st.session.as_deref()))
+                        {
+                            st.error = Some("Invalid ACP session identity".into());
+                            p.close_stdin();
+                            return (st.emit.clone(), st.finished(None, None));
+                        }
+                        if let Some(sid) = returned {
                             st.session = Some(sid.to_string());
                         }
                         if let Some(o) = r.get("configOptions") {
                             st.take_config(o);
                         }
                         let sid = st.session.clone().unwrap_or_default();
-                        let mut ev = json!({"kind": "session", "session": sid, "provider": "agy"});
+                        let mut ev = json!({"kind": "session", "session": sid, "provider": st.profile.key()});
                         if let Some(ver) = &st.version {
-                            ev["provider_version"] = json!(format!("agy {ver}"));
+                            ev["provider_version"] = json!(format!("{} {ver}", st.profile.key()));
                         }
                         let model = st
                             .queued
@@ -1050,19 +1501,22 @@ fn on_line(p: &Proc, v: &Value) -> (Option<Emit>, Vec<Value>) {
                     if let Some(e) = err {
                         let msg = str_of(e, "message").unwrap_or("refused");
                         if st.turn {
-                            st.error = Some(format!("agy refused {key} {value}: {msg}"));
+                            st.error = Some(format!("ACP agent refused {key} {value}: {msg}"));
                             out.extend(st.finished(None, None));
                         }
                     } else {
-                        match result.and_then(|r| r.get("configOptions")) {
-                            Some(o) => st.take_config(o),
-                            None => match key.as_str() {
-                                "model" => st.cur_model = Some(value),
-                                "thought_level" => st.cur_effort = Some(value),
-                                "mode" => st.cur_mode = Some(value),
-                                _ => {}
-                            },
+                        // An empty acknowledgement cannot establish which model will be billed.
+                        let options = &v["result"]["configOptions"];
+                        let confirmed = options.as_array().is_some_and(|opts| {
+                            let mut matching = opts.iter().filter(|o| o["id"] == key);
+                            matching.next().is_some_and(|o| o["currentValue"] == value)
+                                && matching.next().is_none()
+                        });
+                        if !confirmed {
+                            st.error = Some(format!("ACP agent did not confirm {key} {value}"));
+                            return (st.emit.clone(), st.finished(None, None));
                         }
+                        st.take_config(options);
                         if st.turn
                             && !st.interrupting
                             && let Err(e) = p.next_step(&mut st)
@@ -1087,13 +1541,58 @@ fn on_line(p: &Proc, v: &Value) -> (Option<Emit>, Vec<Value>) {
         // a request from the agent
         (Some(m), Some(id)) => {
             if m == "session/request_permission" {
-                let params = v.get("params").cloned().unwrap_or(json!({}));
+                let mut params = v.get("params").cloned().unwrap_or(json!({}));
+                if st.profile == AcpProfile::Pi {
+                    let tc = &mut params["toolCall"];
+                    let input = tc["rawInput"]["message"]
+                        .as_str()
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        .filter(Value::is_object);
+                    if tc["rawInput"]["method"] != "confirm" || input.is_none() {
+                        let _ = p.write(&json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"cancelled"}}}).to_string());
+                        return (st.emit.clone(), out);
+                    }
+                    tc["rawInput"] = input.unwrap();
+                }
+                if st.profile == AcpProfile::Muse {
+                    let context = str_of(&params["toolCall"], "toolCallId")
+                        .and_then(|tcid| st.muse_inputs.remove(tcid));
+                    let Some(tc) =
+                        context.filter(|_| st.cur_mode.as_deref() == Some("promptUnmatched"))
+                    else {
+                        let cancelled = json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"cancelled"}}});
+                        let _ = p.write(&cancelled.to_string());
+                        return (st.emit.clone(), out);
+                    };
+                    params["toolCall"] = tc;
+                }
                 out.extend(st.flush_text());
                 let mut tool = params.get("toolCall").and_then(|tc| {
                     let tcid = str_of(tc, "toolCallId")?;
                     st.tools.insert(tcid.to_string()).then(|| tool_event(tc))
                 });
-                let (rid, ask, ev) = request_event(&params, id);
+                let (rid, mut ask, mut ev) = request_event(st.profile.key(), &params, id);
+                if matches!(
+                    st.profile,
+                    AcpProfile::Grok
+                        | AcpProfile::Muse
+                        | AcpProfile::Pi
+                        | AcpProfile::Amp
+                        | AcpProfile::Fx
+                        | AcpProfile::Kiro
+                ) {
+                    // allow_always may persist beyond this session. Never promote a one-off decision.
+                    ask.options
+                        .retain(|(_, kind)| matches!(kind.as_str(), "allow_once" | "reject_once"));
+                    ev["payload"]["onceOnly"] = json!(true);
+                    if !ask.options.iter().any(|(_, kind)| kind == "allow_once")
+                        || ev["payload"]["input"].is_null()
+                    {
+                        let cancelled = json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"cancelled"}}});
+                        let _ = p.write(&cancelled.to_string());
+                        return (st.emit.clone(), out);
+                    }
+                }
                 // Full access: agy still asks for some tools (search_web in 1.5.28) even with
                 // --dangerously-skip-permissions, so the engine says yes itself and notes it.
                 if p.full
@@ -1105,6 +1604,9 @@ fn on_line(p: &Proc, v: &Value) -> (Option<Emit>, Vec<Value>) {
                     }
                     out.extend(tool);
                     return (st.emit.clone(), out);
+                }
+                if tool.is_some() {
+                    st.replies_since_tool.clear();
                 }
                 out.extend(tool);
                 st.clock.pause(&rid);
@@ -1127,6 +1629,7 @@ fn on_line(p: &Proc, v: &Value) -> (Option<Emit>, Vec<Value>) {
             // anything with content closes a thought; usage, title, config and command lists
             // do not split one
             let passive = [
+                "notice",
                 "agent_thought_chunk",
                 "usage_update",
                 "session_info_update",
@@ -1138,6 +1641,15 @@ fn on_line(p: &Proc, v: &Value) -> (Option<Emit>, Vec<Value>) {
                 out.extend(st.flush_thought());
             }
             match kind {
+                "notice" => {
+                    // Operational notices must never enter the reply buffer or loop counter.
+                    let title = str_of(&u, "title").unwrap_or("").trim();
+                    let body = str_of(&u, "message").unwrap_or("").trim();
+                    if !title.is_empty() || !body.is_empty() {
+                        out.push(json!({"kind":"notice", "severity":str_of(&u,"severity").unwrap_or("info"),
+                            "title":title, "message":body}));
+                    }
+                }
                 "agent_thought_chunk" => {
                     out.extend(st.flush_message());
                     if let Some(t) = u.get("content").and_then(|c| str_of(c, "text")) {
@@ -1147,6 +1659,21 @@ fn on_line(p: &Proc, v: &Value) -> (Option<Emit>, Vec<Value>) {
                 }
                 "agent_message_chunk" => {
                     let mid = str_of(&u, "messageId").map(String::from);
+                    // Count identities, never chunks or thoughts. Two full
+                    // answer/summary pairs are allowed before the fifth reply.
+                    if st.profile == AcpProfile::OpenCode
+                        && !st.interrupting
+                        && let Some(id) = mid.as_ref().filter(|id| !id.is_empty())
+                        && st.replies_since_tool.insert(id.clone())
+                        && st.replies_since_tool.len() >= 5
+                    {
+                        st.forced_shutdown = true;
+                        st.stopping = true;
+                        out.extend(p.cancel(&mut st));
+                        st.error = Some("OpenCode sent five replies without a tool call. Stopped a possible loop. Try a lightweight profile or a model with more context.".into());
+                        out.extend(st.finished(None, None));
+                        return (st.emit.clone(), out);
+                    }
                     if mid.is_some() && st.msg_id.is_some() && mid != st.msg_id {
                         out.extend(st.flush_text());
                     }
@@ -1163,7 +1690,17 @@ fn on_line(p: &Proc, v: &Value) -> (Option<Emit>, Vec<Value>) {
                         return (st.emit.clone(), out);
                     };
                     let status = str_of(&u, "status").unwrap_or("");
+                    if st.profile == AcpProfile::Muse {
+                        if matches!(status, "completed" | "failed") {
+                            st.muse_inputs.remove(&tcid);
+                        } else if u["rawInput"].as_object().is_some_and(|i| !i.is_empty())
+                            && !st.tools_done.contains(&tcid)
+                        {
+                            st.muse_inputs.insert(tcid.clone(), u.clone());
+                        }
+                    }
                     if st.tools.insert(tcid.clone()) {
+                        st.replies_since_tool.clear();
                         out.extend(st.flush_text());
                         out.push(tool_event(&u));
                     }
@@ -1205,13 +1742,13 @@ fn on_line(p: &Proc, v: &Value) -> (Option<Emit>, Vec<Value>) {
     (st.emit.clone(), out)
 }
 
-impl Adapter for AgyAdapter {
+impl Adapter for AcpAdapter {
     fn name(&self) -> &str {
         &self.name
     }
 
     fn capabilities(&self) -> Value {
-        json!({
+        let mut caps = json!({
             "version": 1,
             "send_modes": [],
             "interrupt": ["soft", "hard"],
@@ -1230,10 +1767,16 @@ impl Adapter for AgyAdapter {
             "efforts": EFFORTS,
             "options": [],
             "access": ["supervised", "accept-edits", "auto", "full"],
-        })
+        });
+        if self.profile == AcpProfile::OpenCode || self.name.starts_with("acp-") {
+            caps["access"] = json!(["supervised"]);
+            caps["efforts"] = json!([]);
+            caps["models"] = json!([]);
+        }
+        caps
     }
 
-    /// `agy --version`, cached for 30 s. No model call.
+    /// Executable version, cached for 30 s. No model call.
     fn available(&self) -> Result<Availability, AdapterError> {
         if let Some((at, a)) = lock(&self.inner.avail).as_ref()
             && at.elapsed() < Duration::from_secs(30)
@@ -1255,7 +1798,7 @@ impl Adapter for AgyAdapter {
             Ok(o) => Availability {
                 ok: false,
                 version: String::new(),
-                reason: format!("agy --version failed ({})", o.status),
+                reason: format!("ACP agent --version failed ({})", o.status),
             },
             Err(e) => Availability {
                 ok: false,
@@ -1268,6 +1811,7 @@ impl Adapter for AgyAdapter {
     }
 
     fn start(&self, spec: RunSpec, emit: Emit) -> Result<(), AdapterError> {
+        self.validate(&spec)?;
         if let Some(old) = self.proc(&spec.thread_id) {
             self.reap(&old);
         }
@@ -1277,15 +1821,16 @@ impl Adapter for AgyAdapter {
     /// The next turn on the live child (model, effort and mode may change per turn), or a new
     /// child that reopens the session. A move into or out of `full` needs a new child.
     fn send(&self, spec: RunSpec, emit: Emit) -> Result<(), AdapterError> {
+        self.validate(&spec)?;
         if let Some(p) = self.proc(&spec.thread_id) {
             if p.alive() && p.full == (spec.access == Access::Full) {
                 let mut st = lock(&p.st);
                 if st.turn {
-                    return Err(AdapterError::failed("agy is still running a turn"));
+                    return Err(AdapterError::failed("ACP agent is still running a turn"));
                 }
                 st.turn = true;
                 st.emit = Some(emit);
-                st.plan(Self::turn_of(&spec));
+                st.plan(self.turn_of(&spec));
                 if let Err(e) = p.next_step(&mut st) {
                     st.turn = false;
                     st.steps.clear();
@@ -1329,6 +1874,9 @@ impl Adapter for AgyAdapter {
 
     /// The models `agy models` lists, effort variants folded into one model each. No model call.
     fn models(&self) -> Vec<Value> {
+        if self.profile != AcpProfile::Antigravity {
+            return vec![];
+        }
         let cfg = self.inner.cfg.clone();
         self.inner.models.get(move || agy_models(&cfg))
     }
@@ -1352,6 +1900,16 @@ impl Adapter for AgyAdapter {
                 p.kill();
             }
         }
+        // An inherited pipe can outlive its owner. Reap a killed child here
+        // instead of depending on EOF in the stdout reader during shutdown.
+        for p in &procs {
+            if !p.exited.is_set()
+                && let Some(child) = lock(&p.child).as_mut()
+                && child.wait().is_ok()
+            {
+                p.exited.set();
+            }
+        }
     }
 
     fn interrupter(&self) -> Option<&dyn Interrupt> {
@@ -1363,7 +1921,7 @@ impl Adapter for AgyAdapter {
     }
 }
 
-impl Interrupt for AgyAdapter {
+impl Interrupt for AcpAdapter {
     fn interrupt(&self, thread_id: &str, level: InterruptLevel) -> Result<bool, AdapterError> {
         if level == InterruptLevel::Hard {
             return self.stop(thread_id, None);
@@ -1392,7 +1950,7 @@ impl Interrupt for AgyAdapter {
     }
 }
 
-impl Respond for AgyAdapter {
+impl Respond for AcpAdapter {
     /// Answer an open permission prompt. False when agy no longer waits on it.
     fn respond(
         &self,
@@ -1548,7 +2106,251 @@ mod tests {
             st: M::new(st),
             stderr: M::new(VecDeque::new()),
             exited: Flag::default(),
+            guard_dir: None,
         }
+    }
+
+    #[test]
+    fn amp_reports_model_rejections_without_replaying_the_prompt() {
+        for (model, message, hint) in [
+            ("vendor/a", "The --model flag is not enabled for your account.", true),
+            ("vendor/a", "Failed to create thread-actors thread: 400 invalid_union", true),
+            ("default", "Failed to create thread-actors thread: 400 invalid_union", false),
+            ("vendor/a", "Network unavailable", false),
+        ] {
+            let p = bare();
+            {
+                let mut st = lock(&p.st);
+                st.profile = AcpProfile::Amp;
+                st.requested_model = Some(model.into());
+            }
+            let (_, events) = on_line(
+                &p,
+                &json!({"id":1,"error":{"code":-32603,"message":message}}),
+            );
+            let result = events.last().unwrap();
+            assert_eq!(result["ok"], false);
+            if hint {
+                assert!(result["error"].as_str().unwrap().contains("Choose default"));
+            } else {
+                assert_eq!(result["error"], message);
+            }
+            let st = lock(&p.st);
+            assert!(!st.turn && st.steps.is_empty() && st.calls.is_empty());
+        }
+    }
+
+    #[test]
+    fn grok_stops_if_the_agent_confirms_a_different_model() {
+        let p = bare();
+        {
+            let mut st = lock(&p.st);
+            st.profile = AcpProfile::Grok;
+            st.calls
+                .insert(2, Call::Config("model".into(), "grok-4.6".into()));
+        }
+        let (_, events) = on_line(
+            &p,
+            &json!({"id":2,"result":{"configOptions":[
+                {"id":"model","currentValue":"grok-4.7"}
+            ]}}),
+        );
+        let result = events.last().unwrap();
+        assert_eq!(result["ok"], false);
+        assert!(
+            result
+                .to_string()
+                .contains("did not confirm model grok-4.6")
+        );
+        assert!(!lock(&p.st).turn);
+    }
+
+    #[test]
+    fn muse_requires_explicit_mode_confirmation_before_each_prompt() {
+        let p = bare();
+        {
+            let mut st = lock(&p.st);
+            st.profile = AcpProfile::Muse;
+            st.cur_mode = Some("promptUnmatched".into());
+            st.plan(Turn::default());
+            let (_, params, call) = st.steps.pop_front().unwrap();
+            assert_eq!(params["configId"], "mode");
+            assert_eq!(params["value"], "promptUnmatched");
+            st.calls.insert(2, call);
+        }
+        let (_, events) = on_line(&p, &json!({"id":2,"result":{}}));
+        assert_eq!(events.last().unwrap()["ok"], false);
+        assert!(lock(&p.st).steps.is_empty());
+    }
+
+    #[test]
+    fn muse_pairs_only_current_tool_input_and_offers_single_use() {
+        let p = bare();
+        {
+            let mut st = lock(&p.st);
+            st.profile = AcpProfile::Muse;
+            st.cur_mode = Some("promptUnmatched".into());
+        }
+        let ask = |id| {
+            on_line(
+                &p,
+                &json!({"id":id,"method":"session/request_permission","params":{
+            "sessionId":SID,"toolCall":{"toolCallId":"t"},"options":[
+                {"kind":"allow_always","optionId":"always"},{"kind":"allow_once","optionId":"once"},
+                {"kind":"reject_once","optionId":"deny"}]}}),
+            )
+            .1
+        };
+        assert!(ask(2).is_empty());
+        let tool = |sid| {
+            on_line(
+                &p,
+                &json!({"method":"session/update","params":{"sessionId":sid,
+            "update":{"sessionUpdate":"tool_call","toolCallId":"t","rawInput":{"command":"printf test"}}}}),
+            )
+        };
+        tool("other");
+        assert!(ask(3).is_empty());
+        tool(SID);
+        let events = ask(4);
+        let payload = &events.last().unwrap()["payload"];
+        assert_eq!(payload["command"], "printf test");
+        assert_eq!(payload["onceOnly"], true);
+        assert_eq!(lock(&p.st).asks.values().next().unwrap().options.len(), 2);
+        assert!(ask(5).is_empty());
+    }
+
+    #[test]
+    fn opencode_limit_is_scoped_and_finishes_once() {
+        let p = bare();
+        let line = format!(
+            r#"timestamp=now level=ERROR run=abc message="stream error" providerID=opencode modelID=big-pickle session.id={SID} small=false agent=build mode=primary error.error="AI_APICallError: Free usage limit reached. PRIVATE""#
+        );
+        assert!(opencode_limit(&p, &line).is_none());
+        lock(&p.st).profile = AcpProfile::OpenCode;
+        for unrelated in [
+            line.replace(SID, "other"),
+            line.replace("small=false", "small=true"),
+            line.replace("Free usage limit reached.", "Retry later."),
+        ] {
+            assert!(opencode_limit(&p, &unrelated).is_none());
+        }
+        let (_, events) = opencode_limit(&p, &line).unwrap();
+        assert_eq!(events.last().unwrap()["errorInfo"]["kind"], "usage_limit");
+        assert!(!format!("{events:?}").contains("PRIVATE"));
+        assert!(opencode_limit(&p, &line).is_none());
+        assert!(
+            on_line(&p, &json!({"id":1,"result":{"stopReason":"cancelled"}}))
+                .1
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn notices_are_separate_from_streaming_replies() {
+        let p = bare();
+        let update = |u: Value| {
+            on_line(
+                &p,
+                &json!({"method":"session/update",
+            "params":{"sessionId":SID,"update":u}}),
+            )
+            .1
+        };
+        update(json!({"sessionUpdate":"agent_message_chunk","content":{"text":"hello"}}));
+        let events = update(
+            json!({"sessionUpdate":"notice","title":"skill discovery warning",
+            "message":"unavailable","severity":"warning"}),
+        );
+        assert_eq!(
+            events,
+            vec![json!({"kind":"notice","title":"skill discovery warning",
+            "message":"unavailable","severity":"warning"})]
+        );
+        assert!(update(json!({"sessionUpdate":"notice"})).is_empty());
+        assert_eq!(lock(&p.st).buf, "hello");
+    }
+
+    #[test]
+    fn opencode_loop_guard_counts_distinct_replies_between_tools() {
+        let p = bare();
+        lock(&p.st).profile = AcpProfile::OpenCode;
+        let update = |u: Value| {
+            on_line(
+                &p,
+                &json!({"method":"session/update",
+            "params":{"sessionId":SID,"update":u}}),
+            )
+            .1
+        };
+        let reply = |id: usize| {
+            update(json!({"sessionUpdate":"agent_message_chunk",
+            "messageId":id.to_string(),"content":{"type":"text","text":"ok"}}))
+        };
+        for i in 0..12 {
+            reply(i / 3);
+        }
+        update(json!({"sessionUpdate":"tool_call","toolCallId":"t","title":"read"}));
+        for i in 4..8 {
+            reply(i);
+        }
+        assert!(lock(&p.st).turn);
+        let events = reply(8);
+        let end = events.last().unwrap();
+        assert_eq!(end["kind"], "finished");
+        assert_eq!(end["ok"], false);
+        assert!(end["error"].as_str().unwrap().contains("possible loop"));
+        assert!(reply(9).is_empty());
+        assert!(
+            on_line(&p, &json!({"id":1,"result":{"stopReason":"cancelled"}}))
+                .1
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn opencode_rejects_missing_or_wrong_session() {
+        for (call, result) in [
+            (
+                Call::Init,
+                json!({"protocolVersion":1, "agentCapabilities":{}}),
+            ),
+            (
+                Call::Open("session/load".into()),
+                json!({"sessionId":"different"}),
+            ),
+            (Call::Open("session/new".into()), json!({})),
+        ] {
+            let p = bare();
+            {
+                let mut st = lock(&p.st);
+                st.profile = AcpProfile::OpenCode;
+                st.loading = true;
+                st.calls.insert(1, call);
+            }
+            let (_, events) = on_line(&p, &json!({"id":1,"result":result}));
+            assert_eq!(kinds(&events), ["finished"]);
+            assert_eq!(events[0]["ok"], false);
+            assert!(!lock(&p.st).turn);
+        }
+    }
+
+    #[test]
+    fn opencode_ignores_foreign_requests_and_text() {
+        let p = bare();
+        lock(&p.st).profile = AcpProfile::OpenCode;
+        let (_, events) = on_line(
+            &p,
+            &json!({"method":"session/request_permission", "id":4,"params":{"sessionId":"other"}}),
+        );
+        assert!(events.is_empty());
+        assert!(lock(&p.st).asks.is_empty());
+        let (_, events) = on_line(
+            &p,
+            &json!({"method":"session/update","params":{"sessionId":"other",
+            "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"old"}}}}),
+        );
+        assert!(events.is_empty());
     }
 
     /// Replay a fixture; `{"fake": "result"}` is the prompt reply (id 1), other fake markers are
@@ -1563,7 +2365,12 @@ mod tests {
             } else if v.get("fake").is_some() {
                 continue;
             }
-            evs.extend(logged(on_line(&p, &v).1));
+            let events = logged(on_line(&p, &v).1);
+            for req in events.iter().filter(|e| e["kind"] == "request") {
+                let rid = req["id"].as_str().unwrap();
+                assert_eq!(lock(&p.st).asks[rid].rpc_id, v["id"]);
+            }
+            evs.extend(events);
         }
         (evs, p)
     }
@@ -1727,7 +2534,9 @@ mod tests {
         assert_eq!(tool["command"], "echo hi > probe.txt");
         assert_eq!(tool["id"], "call_2535218187725144348");
         let req = &evs[2];
-        assert_eq!(req["id"], "agy_1");
+        let rid = req["id"].as_str().unwrap();
+        let nonce = rid.strip_prefix("agy_").unwrap();
+        assert_eq!(uuid::Uuid::parse_str(nonce).unwrap().get_version_num(), 4);
         assert_eq!(req["type"], "permission");
         assert_eq!(req["summary"], "Run: echo hi > probe.txt");
         assert_eq!(req["payload"]["command"], "echo hi > probe.txt");
@@ -1741,9 +2550,20 @@ mod tests {
         assert!(res["text"].as_str().unwrap().contains("exited with code 0"));
         assert_eq!(evs[5]["text"], "done");
         // the replay never answered: the turn's end closes the ask
-        assert_eq!(evs[6]["id"], "agy_1");
+        assert_eq!(evs[6]["id"], rid);
         assert_eq!(evs[7]["text"], "done");
         assert_eq!(evs[7]["usage"]["cache_read_input_tokens"], 29333);
+    }
+
+    #[test]
+    fn reused_rpc_ids_only_identify_the_wire_reply() {
+        for wire in [json!(1), json!("1"), json!(2)] {
+            let (old, _, _) = request_event("agy", &json!({}), &wire);
+            let (new, ask, event) = request_event("agy", &json!({}), &wire);
+            assert_ne!(old, new);
+            assert_eq!(event["id"], new);
+            assert_eq!(ask.rpc_id, wire);
+        }
     }
 
     fn permission(tc: Value, options: Value) -> Value {
@@ -1836,7 +2656,8 @@ mod tests {
         assert!(evs[0].get("autoAllowed").is_none());
         assert_eq!(evs[1]["payload"]["tool"], "search_web");
         assert_eq!(evs[1]["payload"]["input"]["query"], "rust");
-        assert!(lock(&p.st).asks.contains_key("agy_7"));
+        let rid = evs[1]["id"].as_str().unwrap();
+        assert_eq!(lock(&p.st).asks[rid].rpc_id, json!(7));
     }
 
     #[test]
@@ -1871,9 +2692,11 @@ mod tests {
         assert_eq!(f["stopped"], true);
         assert_eq!(f["stop_reason"], "interrupted");
         // the ask the replay left open is closed with the turn
+        let req = evs.iter().find(|e| e["kind"] == "request").unwrap();
+        let rid = req["id"].as_str().unwrap();
         assert!(
             evs.iter()
-                .any(|e| e["kind"] == "request_closed" && e["id"] == "agy_2")
+                .any(|e| e["kind"] == "request_closed" && e["id"] == rid)
         );
     }
 
@@ -1902,6 +2725,51 @@ mod tests {
         assert_eq!(evs[0]["verified"], false);
         assert_eq!(evs[1]["stop_reason"], "limit");
         assert_eq!(evs[1]["errorInfo"]["kind"], "usage_limit");
+    }
+
+    #[test]
+    fn agy_quota_banner_is_a_limit_even_with_a_successful_end_turn() {
+        let banner = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 30h16m23s.";
+        for (profile, text, reason, expected) in [
+            (AcpProfile::Antigravity, banner, "end_turn", "limit"),
+            (
+                AcpProfile::Antigravity,
+                "⚠️ Individual quota reached.",
+                "end_turn",
+                "limit",
+            ),
+            (
+                AcpProfile::Antigravity,
+                "The warning says ⚠ Individual quota reached.",
+                "end_turn",
+                "end_turn",
+            ),
+            (AcpProfile::Antigravity, banner, "cancelled", "interrupted"),
+            (AcpProfile::OpenCode, banner, "end_turn", "end_turn"),
+        ] {
+            let p = bare();
+            lock(&p.st).profile = profile;
+            for part in [
+                text.chars().take(5).collect::<String>(),
+                text.chars().skip(5).collect(),
+            ] {
+                on_line(
+                    &p,
+                    &json!({"method":"session/update","params":{"sessionId":SID,"update":{
+                    "sessionUpdate":"agent_message_chunk","content":{"type":"text","text":part}}}}),
+                );
+            }
+            let events = on_line(&p, &json!({"id":1,"result":{"stopReason":reason}})).1;
+            let finish = events.last().unwrap();
+            assert_eq!(finish["stop_reason"], expected);
+            if expected == "limit" {
+                assert_eq!(kinds(&events), ["limit", "finished"]);
+                assert_eq!(finish["errorInfo"]["kind"], "usage_limit");
+                assert_eq!(finish["error"], text);
+                assert_eq!(finish["ok"], false);
+                assert_eq!(events[0]["verified"], false);
+            }
+        }
     }
 
     #[test]
@@ -2008,6 +2876,53 @@ mod tests {
         assert_eq!(steps[1].1["value"], "accept-edits");
         assert_eq!(steps[2].0, "session/prompt");
         assert_eq!(steps[2].1["prompt"][0]["text"], "hi");
+    }
+
+    #[test]
+    fn model_change_reapplies_matching_effort_before_prompt() {
+        let mut st = ProcState {
+            profile: AcpProfile::Antigravity,
+            session: Some(SID.into()),
+            cur_model: Some("gemini-4-neon".into()),
+            cur_effort: Some("low".into()),
+            ..ProcState::default()
+        };
+        st.plan(Turn {
+            model: Some("claude-sonnet-5-5-low".into()),
+            ..Turn::default()
+        });
+        assert_eq!(st.steps[0].1["value"], "claude-sonnet-5-5");
+        assert_eq!(st.steps[1].1["configId"], "thought_level");
+        assert_eq!(st.steps[1].1["value"], "low");
+        assert_eq!(st.steps[2].0, "session/prompt");
+    }
+
+    #[test]
+    fn fx_switches_backend_before_model_and_reasserts_ask() {
+        let mut st = ProcState {
+            profile: AcpProfile::Fx,
+            session: Some(SID.into()),
+            ..ProcState::default()
+        };
+        st.take_config(&json!([
+            {"id":"model","currentValue":"shared"},
+            {"id":"provider","currentValue":"codex"},
+            {"id":"mode","currentValue":"ask"}
+        ]));
+        assert_eq!(st.cur_model.as_deref(), Some("codex:shared"));
+        st.plan(Turn {
+            prompt: "hi".into(),
+            model: Some("gateway:shared".into()),
+            effort: None,
+            mode: None,
+        });
+        assert_eq!(st.steps[0].1["value"], "gateway");
+        assert_eq!(st.steps[1].1["value"], "shared");
+        assert_eq!(st.steps[2].1["value"], "ask");
+        assert_eq!(st.steps[3].0, "session/prompt");
+        st.take_config(&json!([{"id":"model","currentValue":"shared"}]));
+        assert!(st.cur_model.is_none() && st.cur_mode.is_none());
+        assert!(fx_model("shared").is_none());
     }
 
     #[test]
