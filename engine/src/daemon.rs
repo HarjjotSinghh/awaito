@@ -1425,6 +1425,9 @@ fn saved_profiles(file: &Path) -> Result<Vec<Arc<dyn Adapter>>, RpcError> {
             Some("opencode") if p["args"] == json!(["acp", "--pure"]) => out.push(Arc::new(
                 crate::AcpAdapter::named_opencode(id, cfg).lightweight(p["lightweight"] == true),
             )),
+            Some("gemini") if p["args"] == json!(["--acp"]) && p["resume"] == true => {
+                out.push(Arc::new(crate::AcpAdapter::gemini(id, cfg)))
+            }
             Some("grok-build")
                 if p["args"] == json!(["--permission-mode", "default", "agent", "stdio"]) =>
             {

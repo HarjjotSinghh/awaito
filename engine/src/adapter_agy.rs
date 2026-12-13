@@ -373,7 +373,7 @@ impl ProcState {
             set("execution-environment", &Some("local".into()), &None);
             set("permission", &Some("default".into()), &None);
             set("amp-model", &model, &cm);
-        } else {
+        } else if self.profile != AcpProfile::Gemini {
             set("model", &model, &cm);
         }
         // Changing models can reset even a previously matching thinking level.
@@ -594,6 +594,9 @@ impl Proc {
                     "fx did not confirm Ask first and a model",
                 ));
             }
+            if st.profile == AcpProfile::Gemini && st.cur_mode.as_deref() != Some("default") {
+                return Err(AdapterError::failed("Gemini did not confirm default permissions"));
+            }
             if st.profile == AcpProfile::Muse && st.cur_mode.as_deref() != Some("promptUnmatched") {
                 return Err(AdapterError::failed("Muse did not confirm Ask first"));
             }
@@ -691,6 +694,7 @@ enum AcpProfile {
     Antigravity,
     OpenCode,
     Grok,
+    Gemini,
     Muse,
     Pi,
     Amp,
@@ -703,6 +707,7 @@ impl AcpProfile {
         match self {
             Self::Antigravity => "agy",
             Self::OpenCode => "opencode",
+            Self::Gemini => "gemini",
             Self::Grok => "grok-build",
             Self::Muse => "muse-code",
             Self::Pi => "pi-acp",
@@ -779,6 +784,10 @@ impl AcpAdapter {
     pub(crate) fn lightweight(mut self, enabled: bool) -> Self {
         self.lightweight = enabled;
         self
+    }
+
+    pub(crate) fn gemini(name: &str, cfg: AcpConfig) -> Self {
+        Self::with_profile(name, AcpProfile::Gemini, cfg)
     }
 
     pub(crate) fn grok(name: &str, cfg: AcpConfig) -> Self {
@@ -923,6 +932,11 @@ impl AcpAdapter {
                 "--workspace-trust",
                 "untrusted",
             ]);
+        } else if self.profile == AcpProfile::Gemini {
+            cmd.args(["--acp", "--approval-mode", "default"]);
+            if let Some(model) = spec.model.as_deref().filter(|m| !m.is_empty()) {
+                cmd.arg(format!("--model={model}"));
+            }
         } else if self.profile == AcpProfile::Grok {
             cmd.args(["--permission-mode", "default", "agent", "stdio"]);
         } else {
@@ -1391,7 +1405,7 @@ fn on_line(p: &Proc, v: &Value) -> (Option<Emit>, Vec<Value>) {
                 Call::Init => {
                     if err.is_some()
                         || result.and_then(|r| r["protocolVersion"].as_u64()) != Some(1)
-                        || ((st.loading || matches!(st.profile, AcpProfile::Fx | AcpProfile::Kiro))
+                        || ((st.loading || matches!(st.profile, AcpProfile::Fx | AcpProfile::Kiro | AcpProfile::Gemini))
                             && result.is_none_or(|r| r["agentCapabilities"]["loadSession"] != true))
                     {
                         st.error = Some(
@@ -1466,6 +1480,12 @@ fn on_line(p: &Proc, v: &Value) -> (Option<Emit>, Vec<Value>) {
                         }
                         if let Some(o) = r.get("configOptions") {
                             st.take_config(o);
+                        }
+                        if st.profile == AcpProfile::Gemini {
+                            // Gemini reports legacy ACP modes/models. Require explicit
+                            // confirmation on both creation and reload, before sending text.
+                            st.cur_mode = str_of(&r["modes"], "currentModeId").map(String::from);
+                            st.cur_model = str_of(&r["models"], "currentModelId").map(String::from);
                         }
                         let sid = st.session.clone().unwrap_or_default();
                         let mut ev = json!({"kind": "session", "session": sid, "provider": st.profile.key()});
@@ -1575,6 +1595,7 @@ fn on_line(p: &Proc, v: &Value) -> (Option<Emit>, Vec<Value>) {
                 if matches!(
                     st.profile,
                     AcpProfile::Grok
+                        | AcpProfile::Gemini
                         | AcpProfile::Muse
                         | AcpProfile::Pi
                         | AcpProfile::Amp
