@@ -1074,6 +1074,7 @@ fn unwrap_shell(cmd: &str) -> String {
 
 fn scoped_action(name: &str) -> Option<&'static str> {
     match name {
+        "workflow" => Some("Start this workflow?"),
         "delegate" => Some("Start delegated workers?"),
         "steer" => Some("Send this clarification to the running worker?"),
         "schedule" => Some("Change this thread's schedule?"),
@@ -2797,7 +2798,7 @@ mod tests {
             invalid[key] = val;
             assert!(request_event(method, &invalid, &json!(9)).is_none());
         }
-        for action in ["schedule", "snooze", "restore", "steer"] {
+        for action in ["schedule", "snooze", "restore", "steer", "workflow"] {
             form["_meta"]["tool_name"] = json!(action);
             let (_, ask, ev) = request_event(method, &form, &json!(9)).unwrap();
             assert_eq!(ev["payload"]["tool"], format!("mcp__stavell__{action}"));
