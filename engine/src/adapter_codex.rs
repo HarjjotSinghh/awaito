@@ -270,7 +270,7 @@ pub fn usage_limit_event(limits: &Value, message: &str) -> Value {
 struct Ask {
     /// The JSON-RPC id, echoed back in the answer (a number or a string).
     rpc_id: Value,
-    delegation: bool,
+    stavell_once: bool,
     question: bool,
     /// `requestUserInput`: the question ids, in order.
     qids: Vec<String>,
@@ -290,7 +290,7 @@ enum Call {
 struct ProcState {
     expected_account: Option<String>,
     stavell_bound: bool,
-    delegation_items: HashMap<String, String>,
+    stavell_items: HashMap<String, String>,
     /// `initialize` answered: lines are written at once instead of queued.
     ready: bool,
     outbox: Vec<String>,
@@ -1072,6 +1072,16 @@ fn unwrap_shell(cmd: &str) -> String {
     cmd.to_string()
 }
 
+fn scoped_action(name: &str) -> Option<&'static str> {
+    match name {
+        "delegate" => Some("Start delegated workers?"),
+        "schedule" => Some("Change this thread's schedule?"),
+        "snooze" => Some("Snooze this thread?"),
+        "restore" => Some("Restore this thread?"),
+        _ => None,
+    }
+}
+
 /// The `request` event for a server request, and what to keep to answer it. None for a request
 /// Awaito does not answer.
 fn request_event(method: &str, params: &Value, rpc_id: &Value) -> Option<(String, Ask, Value)> {
@@ -1087,18 +1097,22 @@ fn request_event(method: &str, params: &Value, rpc_id: &Value) -> Option<(String
                 && params["mode"] == "form"
                 && params["requestedSchema"] == json!({"type":"object","properties":{}})
                 && params["_meta"]["codex_approval_kind"] == "mcp_tool_call"
-                && params["_meta"]["tool_name"] == "delegate"
+                && params["_meta"]["tool_name"]
+                    .as_str()
+                    .and_then(scoped_action)
+                    .is_some()
                 && params["_meta"]["tool_params"].is_object() =>
         {
+            let name = params["_meta"]["tool_name"].as_str()?;
             let ev = json!({"kind":"request","id":rid,"type":"permission",
-                "response_capability":"live","summary":"Start delegated workers?",
-                "payload":{"method":method,"tool":"mcp__stavell__delegate","onceOnly":true,
+                "response_capability":"live","summary":scoped_action(name)? ,
+                "payload":{"method":method,"tool":format!("mcp__stavell__{name}"),"onceOnly":true,
                     "input":params["_meta"]["tool_params"]},"options":[]});
             Some((
                 rid,
                 Ask {
                     rpc_id: rpc_id.clone(),
-                    delegation: true,
+                    stavell_once: true,
                     question: false,
                     qids: vec![],
                 },
@@ -1119,7 +1133,7 @@ fn request_event(method: &str, params: &Value, rpc_id: &Value) -> Option<(String
                             "payload": payload, "options": []});
             let ask = Ask {
                 rpc_id: rpc_id.clone(),
-                delegation: false,
+                stavell_once: false,
                 question: false,
                 qids: vec![],
             };
@@ -1160,7 +1174,7 @@ fn request_event(method: &str, params: &Value, rpc_id: &Value) -> Option<(String
                             "options": options});
             let ask = Ask {
                 rpc_id: rpc_id.clone(),
-                delegation: false,
+                stavell_once: false,
                 question: true,
                 qids,
             };
@@ -1172,7 +1186,7 @@ fn request_event(method: &str, params: &Value, rpc_id: &Value) -> Option<(String
 
 /// The JSON-RPC result that answers `ask` with `d`.
 fn answer_result(ask: &Ask, d: &Answer) -> Value {
-    if ask.delegation {
+    if ask.stavell_once {
         return match d.decision {
             Decision::Accept => json!({"action":"accept","content":{}}),
             Decision::Cancel => json!({"action":"cancel"}),
@@ -1362,14 +1376,17 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
         }
         // a request from the server
         (Some(m), Some(id)) => match request_event(m, v.get("params").unwrap_or(&json!({})), id)
-            .filter(|(_, ask, _)| !ask.delegation || st.stavell_bound)
+            .filter(|(_, ask, _)| !ask.stavell_once || st.stavell_bound)
         {
             Some((rid, ask, mut ev)) => {
-                if ask.delegation {
+                if ask.stavell_once {
                     // Elicitation does not include itemId. Correlate the tool and
                     // decision using the same argument signature as item/started.
-                    let sig = health::signature("mcp__stavell__delegate", &ev["payload"]["input"]);
-                    if let Some(id) = st.delegation_items.remove(&sig) {
+                    let sig = health::signature(
+                        ev["payload"]["tool"].as_str().unwrap_or_default(),
+                        &ev["payload"]["input"],
+                    );
+                    if let Some(id) = st.stavell_items.remove(&sig) {
                         ev["payload"]["itemId"] = json!(id);
                     }
                 }
@@ -1415,11 +1432,14 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                             .unwrap_or(&Value::Null);
                         let name = str_of(&ev, "name").unwrap_or("tool").to_string();
                         let sig = health::signature(&name, input);
-                        if name == "mcp__stavell__delegate"
+                        if name
+                            .strip_prefix("mcp__stavell__")
+                            .and_then(scoped_action)
+                            .is_some()
                             && st.stavell_bound
                             && let Some(id) = str_of(item, "id")
                         {
-                            st.delegation_items.insert(sig.clone(), id.into());
+                            st.stavell_items.insert(sig.clone(), id.into());
                         }
                         ev["sig"] = json!(sig);
                         out.push(ev);
@@ -1445,7 +1465,7 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                     let item = params.get("item").cloned().unwrap_or(json!({}));
                     if let Some(id) = str_of(&item, "id") {
                         st.clock.resume(id);
-                        st.delegation_items.retain(|_, item| item != id);
+                        st.stavell_items.retain(|_, item| item != id);
                         if st.partial.as_ref().is_some_and(|p| p.item == id) {
                             st.partial = None; // the final event below takes over
                         }
@@ -2776,6 +2796,16 @@ mod tests {
             invalid[key] = val;
             assert!(request_event(method, &invalid, &json!(9)).is_none());
         }
+        for action in ["schedule", "snooze", "restore"] {
+            form["_meta"]["tool_name"] = json!(action);
+            let (_, ask, ev) = request_event(method, &form, &json!(9)).unwrap();
+            assert_eq!(ev["payload"]["tool"], format!("mcp__stavell__{action}"));
+            assert_eq!(ev["payload"]["onceOnly"], true);
+            assert_eq!(
+                answer_result(&ask, &Answer::new(Decision::AcceptForSession)),
+                json!({"action":"decline"})
+            );
+        }
         form["_meta"]["tool_name"] = json!("other");
         assert!(request_event(method, &form, &json!(9)).is_none());
     }
@@ -2784,7 +2814,7 @@ mod tests {
     fn answers_have_the_wire_shape() {
         let perm = Ask {
             rpc_id: json!(0),
-            delegation: false,
+            stavell_once: false,
             question: false,
             qids: vec![],
         };
@@ -2798,7 +2828,7 @@ mod tests {
         );
         let q = Ask {
             rpc_id: json!(7),
-            delegation: false,
+            stavell_once: false,
             question: true,
             qids: vec!["q1".into()],
         };
