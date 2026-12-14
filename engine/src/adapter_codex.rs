@@ -270,6 +270,7 @@ pub fn usage_limit_event(limits: &Value, message: &str) -> Value {
 struct Ask {
     /// The JSON-RPC id, echoed back in the answer (a number or a string).
     rpc_id: Value,
+    delegation: bool,
     question: bool,
     /// `requestUserInput`: the question ids, in order.
     qids: Vec<String>,
@@ -288,6 +289,8 @@ enum Call {
 #[derive(Default)]
 struct ProcState {
     expected_account: Option<String>,
+    stavell_bound: bool,
+    delegation_items: HashMap<String, String>,
     /// `initialize` answered: lines are written at once instead of queued.
     ready: bool,
     outbox: Vec<String>,
@@ -903,6 +906,7 @@ impl CodexAdapter {
             st.turn = true;
             st.emit = Some(emit);
             st.access = spec.access;
+            st.stavell_bound = scope["servers"]["stavell"].is_object();
             st.expected_account = scope["account"].as_str().map(String::from);
             st.opener = Some(opener);
             st.queued = Some((spec.prompt.clone(), model, effort));
@@ -1076,6 +1080,31 @@ fn request_event(method: &str, params: &Value, rpc_id: &Value) -> Option<(String
         other => format!("codex_{other}"),
     };
     match method {
+        // Only the empty confirmation form for Stavell's scoped tool. Never
+        // infer consent for other MCP requests, URL challenges or data forms.
+        "mcpServer/elicitation/request"
+            if params["serverName"] == "stavell"
+                && params["mode"] == "form"
+                && params["requestedSchema"] == json!({"type":"object","properties":{}})
+                && params["_meta"]["codex_approval_kind"] == "mcp_tool_call"
+                && params["_meta"]["tool_name"] == "delegate"
+                && params["_meta"]["tool_params"].is_object() =>
+        {
+            let ev = json!({"kind":"request","id":rid,"type":"permission",
+                "response_capability":"live","summary":"Start delegated workers?",
+                "payload":{"method":method,"tool":"mcp__stavell__delegate","onceOnly":true,
+                    "input":params["_meta"]["tool_params"]},"options":[]});
+            Some((
+                rid,
+                Ask {
+                    rpc_id: rpc_id.clone(),
+                    delegation: true,
+                    question: false,
+                    qids: vec![],
+                },
+                ev,
+            ))
+        }
         "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
             let mut payload = Map::new();
             payload.insert("method".into(), json!(method));
@@ -1090,6 +1119,7 @@ fn request_event(method: &str, params: &Value, rpc_id: &Value) -> Option<(String
                             "payload": payload, "options": []});
             let ask = Ask {
                 rpc_id: rpc_id.clone(),
+                delegation: false,
                 question: false,
                 qids: vec![],
             };
@@ -1130,6 +1160,7 @@ fn request_event(method: &str, params: &Value, rpc_id: &Value) -> Option<(String
                             "options": options});
             let ask = Ask {
                 rpc_id: rpc_id.clone(),
+                delegation: false,
                 question: true,
                 qids,
             };
@@ -1141,6 +1172,13 @@ fn request_event(method: &str, params: &Value, rpc_id: &Value) -> Option<(String
 
 /// The JSON-RPC result that answers `ask` with `d`.
 fn answer_result(ask: &Ask, d: &Answer) -> Value {
+    if ask.delegation {
+        return match d.decision {
+            Decision::Accept => json!({"action":"accept","content":{}}),
+            Decision::Cancel => json!({"action":"cancel"}),
+            _ => json!({"action":"decline"}),
+        };
+    }
     if ask.question {
         let text = match d.decision {
             Decision::ChooseOption => d.option.clone(),
@@ -1323,8 +1361,18 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
             }
         }
         // a request from the server
-        (Some(m), Some(id)) => match request_event(m, v.get("params").unwrap_or(&json!({})), id) {
-            Some((rid, ask, ev)) => {
+        (Some(m), Some(id)) => match request_event(m, v.get("params").unwrap_or(&json!({})), id)
+            .filter(|(_, ask, _)| !ask.delegation || st.stavell_bound)
+        {
+            Some((rid, ask, mut ev)) => {
+                if ask.delegation {
+                    // Elicitation does not include itemId. Correlate the tool and
+                    // decision using the same argument signature as item/started.
+                    let sig = health::signature("mcp__stavell__delegate", &ev["payload"]["input"]);
+                    if let Some(id) = st.delegation_items.remove(&sig) {
+                        ev["payload"]["itemId"] = json!(id);
+                    }
+                }
                 st.clock.pause(&rid);
                 st.asks.insert(rid, ask);
                 out.push(ev);
@@ -1366,7 +1414,14 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                             .find_map(|k| item.get(*k))
                             .unwrap_or(&Value::Null);
                         let name = str_of(&ev, "name").unwrap_or("tool").to_string();
-                        ev["sig"] = json!(health::signature(&name, input));
+                        let sig = health::signature(&name, input);
+                        if name == "mcp__stavell__delegate"
+                            && st.stavell_bound
+                            && let Some(id) = str_of(item, "id")
+                        {
+                            st.delegation_items.insert(sig.clone(), id.into());
+                        }
+                        ev["sig"] = json!(sig);
                         out.push(ev);
                     }
                 }
@@ -1390,6 +1445,7 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                     let item = params.get("item").cloned().unwrap_or(json!({}));
                     if let Some(id) = str_of(&item, "id") {
                         st.clock.resume(id);
+                        st.delegation_items.retain(|_, item| item != id);
                         if st.partial.as_ref().is_some_and(|p| p.item == id) {
                             st.partial = None; // the final event below takes over
                         }
@@ -2691,9 +2747,44 @@ mod tests {
     }
 
     #[test]
+    fn delegation_requires_a_one_time_decision() {
+        let method = "mcpServer/elicitation/request";
+        let mut form = json!({"serverName":"stavell","mode":"form",
+          "requestedSchema":{"properties":{},"type":"object"},
+          "_meta":{"codex_approval_kind":"mcp_tool_call","tool_name":"delegate",
+          "tool_params":{"request":"test","workers":[{"project":"demo"}]}}});
+        let (_, ask, ev) = request_event(method, &form, &json!(9)).unwrap();
+        assert_eq!(ev["type"], "permission");
+        assert_eq!(ev["payload"]["onceOnly"], true);
+        assert_eq!(ev["payload"]["input"], form["_meta"]["tool_params"]);
+        assert_eq!(
+            answer_result(&ask, &Answer::new(Decision::Accept)),
+            json!({"action":"accept","content":{}})
+        );
+        for d in [Decision::Decline, Decision::AcceptForSession] {
+            assert_eq!(
+                answer_result(&ask, &Answer::new(d)),
+                json!({"action":"decline"})
+            );
+        }
+        for (key, val) in [
+            ("mode", json!("url")),
+            ("serverName", json!("other")),
+            ("requestedSchema", json!({"properties":{"input":{}}})),
+        ] {
+            let mut invalid = form.clone();
+            invalid[key] = val;
+            assert!(request_event(method, &invalid, &json!(9)).is_none());
+        }
+        form["_meta"]["tool_name"] = json!("other");
+        assert!(request_event(method, &form, &json!(9)).is_none());
+    }
+
+    #[test]
     fn answers_have_the_wire_shape() {
         let perm = Ask {
             rpc_id: json!(0),
+            delegation: false,
             question: false,
             qids: vec![],
         };
@@ -2707,6 +2798,7 @@ mod tests {
         );
         let q = Ask {
             rpc_id: json!(7),
+            delegation: false,
             question: true,
             qids: vec!["q1".into()],
         };
