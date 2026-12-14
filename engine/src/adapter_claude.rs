@@ -2973,7 +2973,9 @@ fn claude_model_list(raw: &[Value]) -> Vec<Value> {
                 .filter(|v| !v.is_empty() && *v != "default")?;
             let more = m["overflow"].as_bool().unwrap_or(false);
             Some(json!({
+                // Keep the picker alias and expose the exact model for scoped launches.
                 "id": id,
+                "resolvedModel": m["resolvedModel"].as_str(),
                 "name": m["displayName"].as_str().unwrap_or(id),
                 "description": m["description"].as_str().unwrap_or(""),
                 "efforts": m.get("supportedEffortLevels").cloned().unwrap_or_else(|| json!([])),
@@ -3337,6 +3339,7 @@ mod tests {
         let l = claude_model_list(&raw);
         assert_eq!(l.len(), 3);
         assert_eq!(l[0]["id"], "opus");
+        assert_eq!(l[0]["resolvedModel"], "claude-opus-5-5");
         assert_eq!(l[0]["default"], true);
         assert_eq!(l[0]["fast"], true);
         assert_eq!(l[0]["efforts"], json!(["low", "high"]));
