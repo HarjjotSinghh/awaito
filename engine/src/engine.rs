@@ -1518,6 +1518,16 @@ impl Engine {
             String::new()
         };
         let mut ev = json!({"kind": "user", "text": text});
+        // The transcript may arrive before the desktop's worker snapshot.
+        // Keep the run ID for display only. Never expose other command IDs.
+        if let Some(run) = args
+            .command_id
+            .as_deref()
+            .and_then(|id| id.strip_prefix("wake-"))
+            .filter(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            ev["workerRun"] = json!(run);
+        }
         if let Some(m) = mode {
             ev["mode"] = json!(m);
         }

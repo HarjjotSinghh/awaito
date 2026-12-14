@@ -147,6 +147,29 @@ fn test_start_runs_a_turn() {
 }
 
 #[test]
+fn only_worker_wakes_mark_the_transcript_with_a_run() {
+    let t = T::new();
+    let r = t.start("one", StartArgs::default());
+    let run = "a".repeat(64);
+    for id in ["wake-short".to_owned(), format!("wake-{run}")] {
+        t.eng
+            .send(&r.id, "same text", SendArgs::default().command_id(&id))
+            .unwrap();
+        assert!(t.eng.wait(&r.id, 5.0));
+    }
+    let messages: Vec<_> = t
+        .store()
+        .events(&r.id, None, None)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e["kind"] == "user")
+        .collect();
+    assert_eq!(messages.len(), 3);
+    assert!(messages[1].get("workerRun").is_none());
+    assert_eq!(messages[2]["workerRun"], run);
+}
+
+#[test]
 fn test_send_continues_the_same_session() {
     let t = T::new();
     let r = t.start("one", StartArgs::default());
