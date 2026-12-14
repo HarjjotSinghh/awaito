@@ -1301,6 +1301,11 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
         (Some(m), None) => {
             let params = v.get("params").cloned().unwrap_or(json!({}));
             match m {
+                "turn/plan/updated" => {
+                    if let Some(tasks) = crate::task_plan::snapshot(&params["plan"]) {
+                        out.push(json!({"kind":"plan","tasks":tasks}));
+                    }
+                }
                 "turn/started" => {
                     if let Some(t) = params.get("turn").and_then(|t| str_of(t, "id")) {
                         st.turn_id = Some(t.to_string());
@@ -1377,6 +1382,9 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                                              "digest": format!("{:016x}", health::fnv(&body))});
                         // the output itself, for the step's expanded card
                         let shown = str_of(&item, "aggregatedOutput")
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| str_of(&item["error"], "message"))
+                            .or_else(|| str_of(&item, "result"))
                             .map(String::from)
                             .or_else(|| str_of(&item, "error").map(String::from))
                             .or_else(|| {
@@ -1391,7 +1399,25 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                                     })
                             })
                             .unwrap_or_default();
-                        tool_result_fields(&mut res, &shown);
+                        if shown.trim().is_empty() && item["type"] == "fileChange" {
+                            let changes = item["changes"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|change| {
+                                    str_of(change, "diff").map(|diff| {
+                                        format!(
+                                            "{}\n{diff}",
+                                            str_of(change, "path").unwrap_or_default()
+                                        )
+                                    })
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            tool_result_fields(&mut res, &changes);
+                        } else {
+                            tool_result_fields(&mut res, &shown);
+                        }
                         out.push(res);
                     }
                     out.extend(codex_compaction_item(&mut st, &item));
@@ -2179,6 +2205,27 @@ mod tests {
             .lines()
             .filter_map(|l| serde_json::from_str(l).ok())
             .collect()
+    }
+
+    #[test]
+    fn plan_notifications_and_edit_output() {
+        let (p, sh) = bare();
+        let plan = on_line(
+            &p,
+            &sh,
+            &json!({"method":"turn/plan/updated",
+            "params":{"plan":[{"step":"Check changes","status":"inProgress"}]}}),
+        )
+        .1;
+        assert_eq!(plan[0]["tasks"][0]["status"], "running");
+        let events = on_line(
+            &p,
+            &sh,
+            &json!({"method":"item/completed","params":{
+            "item":{"type":"fileChange","id":"c","changes":[{"path":"test","diff":"+hello"}]}}}),
+        )
+        .1;
+        assert_eq!(events[0]["text"], "test\n+hello");
     }
 
     /// A proc with no child: writes go nowhere (stdin None), so only events are checked.

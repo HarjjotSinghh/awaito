@@ -252,6 +252,9 @@ struct ProcState {
     requested_effort: Option<String>,
     requested_mode: Option<String>,
     tools_done: HashSet<String>,
+    plan_calls: HashSet<String>,
+    // ACP often sends a diff or text before an otherwise empty completion.
+    tool_previews: HashMap<String, Value>,
     ctx_used: u64,
     ctx_window: Option<u64>,
     error: Option<String>,
@@ -528,6 +531,8 @@ impl ProcState {
         self.muse_inputs.clear();
         self.requested_model = None;
         self.tools_done.clear();
+        self.plan_calls.clear();
+        self.tool_previews.clear();
         out
     }
 }
@@ -1197,6 +1202,12 @@ fn read_stdout(p: Arc<Proc>, sh: Weak<Shared>, tid: String, stdout: std::process
 
 /// The engine tool name for an ACP tool kind (Claude Code's names, which the clients know).
 fn tool_name(tc: &Value) -> String {
+    for name in [str_of(tc, "name"), str_of(tc, "title")].into_iter().flatten() {
+        let name = name.strip_prefix("Run ").unwrap_or(name);
+        if crate::task_plan::is_plan(name) || name == "manage_task" {
+            return name.to_owned();
+        }
+    }
     match str_of(tc, "kind").unwrap_or("") {
         "execute" => "Bash".into(),
         "edit" | "delete" | "move" => "Edit".into(),
@@ -1230,9 +1241,99 @@ fn tool_event(tc: &Value) -> Value {
         ev["summary"] = json!(cut(&c, 160));
         ev["command"] = json!(clip_tool_text(&c).0);
     }
-    let input = tc.get("rawInput").unwrap_or(&Value::Null);
+    let input = tc
+        .get("rawInput")
+        .filter(|v| !v.is_null())
+        .unwrap_or(&tc["args"]);
+    if crate::task_plan::is_plan(&name)
+        && let Some(tasks) = crate::task_plan::from_input(input)
+    {
+        ev["tasks"] = tasks;
+    }
+    if name == "manage_task" {
+        let description = [
+            "TaskName",
+            "task_name",
+            "title",
+            "name",
+            "TaskStatus",
+            "task_status",
+            "description",
+        ]
+        .iter()
+        .filter_map(|k| str_of(input, k))
+        .filter(|v| !v.trim().is_empty())
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" · ");
+        if !description.is_empty() {
+            ev["summary"] = json!(cut(&description, 320));
+        }
+    }
     ev["sig"] = json!(health::signature(&name, input));
     ev
+}
+
+// ACP content is a list of blocks. Only display explicit output fields, never
+// the entire response object (it can contain binary content and internal data).
+fn display_output(tc: &Value) -> String {
+    fn blocks(items: &Value) -> String {
+        items
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| {
+                if c["type"] == "diff" {
+                    if let Some(patch) = str_of(c, "patch").or_else(|| str_of(&c["patch"], "text")) {
+                        return Some(patch.to_owned());
+                    }
+                    let mut lines = Vec::new();
+                    for (key, sign) in [("oldText", "-"), ("newText", "+")] {
+                        if let Some(text) = str_of(c, key) {
+                            lines.extend(text.lines().map(|line| format!("{sign} {line}")));
+                        }
+                    }
+                    return Some(lines.join("\n"));
+                }
+                str_of(&c["content"], "text")
+                    .or_else(|| str_of(c, "text"))
+                    .map(String::from)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    let content = blocks(&tc["content"]);
+    if !content.trim().is_empty() {
+        return content;
+    }
+    let raw = &tc["rawOutput"];
+    let streams = ["stdout", "stderr"]
+        .iter()
+        .filter_map(|k| str_of(raw, k))
+        .filter(|s| !s.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !streams.is_empty() {
+        return streams;
+    }
+    let result = blocks(&raw["content"]);
+    if !result.trim().is_empty() {
+        return result;
+    }
+    [
+        raw.as_str(),
+        str_of(raw, "output"),
+        str_of(raw, "text"),
+        str_of(raw, "result"),
+        str_of(raw, "error"),
+        str_of(&raw["error"], "message"),
+        str_of(raw, "message"),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|v| !v.trim().is_empty())
+    .unwrap_or_default()
+    .to_owned()
 }
 
 /// The `tool_result` event for a tool call that ended.
@@ -1244,18 +1345,7 @@ fn tool_result(tc: &Value) -> Value {
             .get("exit_code")
             .and_then(Value::as_i64)
             .is_some_and(|c| c != 0);
-    let shown: String = tc
-        .get("content")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|c| c.get("content").and_then(|b| str_of(b, "text")))
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .filter(|s| !s.is_empty())
-        .or_else(|| str_of(raw, "output").map(String::from))
-        .unwrap_or_default();
+    let shown = display_output(tc);
     let body = format!("{shown}|{raw}|{}", str_of(tc, "status").unwrap_or(""));
     let mut ev = json!({"kind": "tool_result", "id": id, "error": failed,
                         "digest": format!("{:016x}", health::fnv(&body))});
@@ -1706,6 +1796,12 @@ fn on_line(p: &Proc, v: &Value) -> (Option<Emit>, Vec<Value>) {
                         out.extend(partial("text", &st.buf));
                     }
                 }
+                "plan" => {
+                    if let Some(tasks) = crate::task_plan::snapshot(&u["entries"]) {
+                        out.extend(st.flush_text());
+                        out.push(json!({"kind":"plan", "tasks":tasks}));
+                    }
+                }
                 "tool_call" | "tool_call_update" => {
                     let Some(tcid) = str_of(&u, "toolCallId").map(String::from) else {
                         return (st.emit.clone(), out);
@@ -1720,16 +1816,41 @@ fn on_line(p: &Proc, v: &Value) -> (Option<Emit>, Vec<Value>) {
                             st.muse_inputs.insert(tcid.clone(), u.clone());
                         }
                     }
+                    if st.tools_done.contains(&tcid) {
+                        return (st.emit.clone(), out);
+                    }
+                    if crate::task_plan::is_plan(&tool_name(&u)) {
+                        st.plan_calls.insert(tcid.clone());
+                    }
                     if st.tools.insert(tcid.clone()) {
                         st.replies_since_tool.clear();
                         out.extend(st.flush_text());
                         out.push(tool_event(&u));
+                    } else if st.plan_calls.contains(&tcid)
+                        && let Some(tasks) = crate::task_plan::from_input(&u["rawInput"])
+                    {
+                        out.push(json!({"kind":"plan","toolId":tcid,"tasks":tasks}));
+                    }
+                    if !matches!(status, "completed" | "failed") && !st.plan_calls.contains(&tcid) {
+                        let mut preview = json!({});
+                        tool_result_fields(&mut preview, &display_output(&u));
+                        if preview["text"].is_string() {
+                            st.tool_previews.insert(tcid.clone(), preview);
+                        }
                     }
                     match status {
                         "completed" | "failed" => {
                             st.clock.resume(&tcid);
+                            st.plan_calls.remove(&tcid);
+                            let preview = st.tool_previews.remove(&tcid);
                             if st.tools_done.insert(tcid) {
-                                out.push(tool_result(&u));
+                                let mut result = tool_result(&u);
+                                if result["text"].is_null()
+                                    && let Some(Value::Object(fields)) = preview
+                                {
+                                    result.as_object_mut().unwrap().extend(fields);
+                                }
+                                out.push(result);
                             }
                         }
                         _ => st.clock.pause(&tcid),
@@ -1755,7 +1876,7 @@ fn on_line(p: &Proc, v: &Value) -> (Option<Emit>, Vec<Value>) {
                 "current_mode_update" => {
                     st.cur_mode = str_of(&u, "currentModeId").map(String::from);
                 }
-                _ => {} // plans, titles, commands: nothing for the record
+                _ => {} // titles and commands: nothing for the record
             }
         }
         _ => {}
@@ -2106,6 +2227,53 @@ mod tests {
             .lines()
             .filter_map(|l| serde_json::from_str(l).ok())
             .collect()
+    }
+
+    #[test]
+    fn task_steps_and_results() {
+        let p = bare();
+        let update = |u: Value| {
+            on_line(
+                &p,
+                &json!({"method":"session/update",
+            "params":{"sessionId":SID,"update":u}}),
+            )
+            .1
+        };
+        let start = update(
+            json!({"sessionUpdate":"tool_call","title":"Run update_steps",
+            "kind":"other","toolCallId":"a","rawInput":{"steps":[{"title":"One","status":"done"}]}}),
+        );
+        assert_eq!(start[0]["tasks"][0]["status"], "completed");
+        let next = update(json!({"sessionUpdate":"tool_call_update","toolCallId":"a",
+            "rawInput":{"steps":[{"title":"Two","status":"in_progress"}]}}));
+        assert_eq!(next[0]["tasks"][0]["status"], "running");
+        assert_eq!(next[0]["toolId"], "a");
+        let end = update(
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed"}),
+        );
+        assert_eq!(end.len(), 1);
+        assert_eq!(end[0]["kind"], "tool_result");
+        let plan = update(
+            json!({"sessionUpdate":"plan","entries":[{"content":"Three","status":"pending"}]}),
+        );
+        assert_eq!(plan[0]["tasks"][0]["text"], "Three");
+        update(
+            json!({"sessionUpdate":"tool_call","toolCallId":"b","kind":"edit",
+            "content":[{"type":"diff","oldText":"a","newText":"b"}]}),
+        );
+        let edit = update(
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"b","status":"completed"}),
+        );
+        assert_eq!(edit[0]["text"], "- a\n+ b");
+        assert_eq!(
+            display_output(&json!({"rawOutput":{"stdout":"a","stderr":"b"}})),
+            "a\nb"
+        );
+        assert_eq!(
+            display_output(&json!({"rawOutput":{"secret":"hidden"}})),
+            ""
+        );
     }
 
     /// A proc with no child: writes go nowhere (stdin None), so only events are checked. One

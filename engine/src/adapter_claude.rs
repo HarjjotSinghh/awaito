@@ -1181,6 +1181,11 @@ fn on_line(
                         let input = block.get("input").unwrap_or(&Value::Null);
                         let mut ev = json!({"kind": "tool", "name": name,
                                             "summary": tool_summary(name, input)});
+                        if crate::task_plan::is_plan(name)
+                            && let Some(tasks) = crate::task_plan::from_input(input)
+                        {
+                            ev["tasks"] = tasks;
+                        }
                         // the whole command (the summary is cut at 160 characters)
                         if let Some(c) = str_of(input, "command").filter(|c| !c.is_empty()) {
                             ev["command"] = json!(clip_tool_text(c).0);

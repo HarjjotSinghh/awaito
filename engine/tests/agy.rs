@@ -86,6 +86,21 @@ impl C {
 }
 
 #[test]
+fn stores_late_task_inputs_and_native_plan_updates() {
+    let c = C::new();
+    let r = c.wait(&c.start("show task progress", StartArgs::default()).id);
+    let events = c.events(&r.id);
+    let plans: Vec<_> = events.iter().filter(|e| e["kind"] == "plan").collect();
+    assert_eq!(plans.len(), 2);
+    assert_eq!(plans[0]["toolId"], "tasks");
+    assert_eq!(plans[0]["tasks"][0]["text"], "Verify");
+    assert_eq!(plans[0]["tasks"][0]["status"], "running");
+    assert_eq!(plans[1]["tasks"][0]["status"], "completed");
+    assert!(plans[0]["seq"].as_u64().unwrap() < plans[1]["seq"].as_u64().unwrap());
+    assert!(events.iter().any(|e| e["kind"] == "tool_result" && e["id"] == "tasks"));
+}
+
+#[test]
 fn capabilities_pass_check_caps() {
     let c = C::new();
     let dyn_a: &dyn Adapter = c.a.as_ref();
