@@ -276,6 +276,7 @@ struct ProcState {
     /// Outside a turn a change is sent as a `background` event, so the thread leaves "working"
     /// when the last background task ends, and never stays pending once claude is gone.
     bg_told: bool,
+    scoped: bool,
     /// When the last stdout line came.
     last_line: Instant,
     interrupting: bool,
@@ -377,6 +378,7 @@ impl Default for ProcState {
             tasks: HashSet::new(),
             subs: HashMap::new(),
             bg_told: false,
+            scoped: false,
             last_line: Instant::now(),
             interrupting: false,
             stopping: false,
@@ -627,6 +629,9 @@ impl ClaudeAdapter {
                 json!({"showThinkingSummaries": true})
             ));
         }
+        if let Some(path) = crate::adapter::host(spec)?["claudeConfig"].as_str() {
+            cmd.arg(format!("--mcp-config={path}"));
+        }
         if let Some(ask) = &cfg.ask {
             cmd.args(ask.args(&spec.thread_id));
         }
@@ -671,6 +676,7 @@ impl ClaudeAdapter {
             st.turn = true;
             st.access = spec.access;
             st.emit = Some(emit);
+            st.scoped = !crate::adapter::host(spec)?.is_null();
             st.model = spec.model.clone().filter(|m| !m.is_empty());
             st.effort = spec.effort.clone().filter(|e| !e.is_empty());
             st.mode = Some(mode.clone());
@@ -1968,6 +1974,17 @@ impl Adapter for ClaudeAdapter {
                 let mut st = lock(&p.st);
                 if st.turn {
                     return Err(AdapterError::failed("claude is still running a turn"));
+                }
+                if !crate::adapter::host(&spec)?.is_null() || st.scoped {
+                    if bg_pending(&st) {
+                        return Err(AdapterError::failed(
+                            "Wait for background work before attaching tools",
+                        ));
+                    }
+                    st.stopping = true;
+                    drop(st);
+                    self.reap(&p);
+                    return self.spawn(&spec, emit, true);
                 }
                 if st.runs_other(&spec) {
                     let pending = self.begin_switch(&p, &mut st, &spec);

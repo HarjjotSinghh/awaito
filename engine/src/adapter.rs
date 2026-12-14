@@ -17,6 +17,25 @@ use serde_json::{Map, Value, json};
 
 use crate::types::{Access, Decision, InterruptLevel, RequestType};
 
+/// Optional host policy for one desktop daemon. No wire parameter can supply
+/// these options. The hook runs after the engine has allocated a thread ID.
+pub struct ProviderPolicy {
+    pub scope: Box<dyn Fn(&crate::store::Record) -> Option<Value> + Send + Sync>,
+    pub matches_account: fn(&str, &Value) -> bool,
+}
+pub static PROVIDER_POLICY: std::sync::OnceLock<ProviderPolicy> = std::sync::OnceLock::new();
+pub(crate) const HOST: &str = "__desktop_provider";
+
+pub(crate) fn host(spec: &RunSpec) -> Result<&Value, AdapterError> {
+    let scope = spec.options.get(HOST).unwrap_or(&Value::Null);
+    if scope["denied"] == true {
+        return Err(AdapterError::failed(
+            "Desktop provider binding is no longer valid",
+        ));
+    }
+    Ok(scope)
+}
+
 /// Called by the adapter, from any thread, once per event.
 pub type Emit = Arc<dyn Fn(Value) + Send + Sync>;
 

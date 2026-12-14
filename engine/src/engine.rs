@@ -1199,7 +1199,13 @@ impl Engine {
         Ok(())
     }
 
-    fn spec(&self, rec: &Record, prompt: &str, options: Map<String, Value>) -> RunSpec {
+    fn spec(&self, rec: &Record, prompt: &str, mut options: Map<String, Value>) -> RunSpec {
+        options.remove(crate::adapter::HOST);
+        if let Some(host) = crate::adapter::PROVIDER_POLICY.get()
+            && let Some(scope) = (host.scope)(rec)
+        {
+            options.insert(crate::adapter::HOST.into(), scope);
+        }
         RunSpec {
             thread_id: rec.id.clone(),
             project_path: rec.project.path.clone(),

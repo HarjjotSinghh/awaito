@@ -279,6 +279,7 @@ struct Ask {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Call {
     Init,
+    Account,
     Thread,
     Turn,
     Other,
@@ -286,6 +287,7 @@ enum Call {
 
 #[derive(Default)]
 struct ProcState {
+    expected_account: Option<String>,
     /// `initialize` answered: lines are written at once instead of queued.
     ready: bool,
     outbox: Vec<String>,
@@ -542,6 +544,7 @@ struct Proc {
     st: Mutex<ProcState>,
     stderr: Mutex<VecDeque<String>>,
     exited: Flag,
+    first_turn: Flag,
     /// `CodexConfig.reasoning_summary`, sent with every `turn/start`.
     summary: Option<String>,
 }
@@ -843,6 +846,10 @@ impl CodexAdapter {
         if let Some(m) = &model {
             params["model"] = json!(m);
         }
+        let scope = crate::adapter::host(&spec)?;
+        if let Some(servers) = scope.get("servers") {
+            params["config"] = json!({"mcp_servers": servers});
+        }
         let opener = match session {
             // a fork's first turn: codex branches the source thread in this child, then runs it
             Some(s) if resume && parse_fork_session(s).is_some() => {
@@ -888,6 +895,7 @@ impl CodexAdapter {
             st: Mutex::new(ProcState::default()),
             stderr: Mutex::new(VecDeque::new()),
             exited: Flag::default(),
+            first_turn: Flag::default(),
             summary: cfg.reasoning_summary.clone(),
         });
         {
@@ -895,6 +903,7 @@ impl CodexAdapter {
             st.turn = true;
             st.emit = Some(emit);
             st.access = spec.access;
+            st.expected_account = scope["account"].as_str().map(String::from);
             st.opener = Some(opener);
             st.queued = Some((spec.prompt.clone(), model, effort));
             let init = st.rpc(
@@ -1007,6 +1016,7 @@ fn read_stdout(p: Arc<Proc>, sh: Weak<Shared>, tid: String, stdout: std::process
         (st.emit.clone(), evs)
     };
     p.close_stdin();
+    p.first_turn.set();
     p.exited.set();
     if let Some(sh) = sh.upgrade() {
         let mut procs = lock(&sh.procs);
@@ -1210,9 +1220,36 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                 .unwrap_or(Call::Other);
             let err = v.get("error").filter(|e| !e.is_null());
             match call {
-                Call::Init => {
+                Call::Init if st.expected_account.is_some() => {
+                    let check =
+                        st.rpc("account/read", json!({"refreshToken":false}), Call::Account);
+                    if p.write(&json!({"method":"initialized"}).to_string())
+                        .is_err()
+                        || p.write(&check).is_err()
+                    {
+                        p.close_stdin();
+                    }
+                }
+                Call::Init | Call::Account => {
+                    let mut lines = vec![];
+                    if call == Call::Account {
+                        let verified = st.expected_account.as_deref().is_some_and(|expected| {
+                            crate::adapter::PROVIDER_POLICY.get().is_some_and(|policy| {
+                                (policy.matches_account)(expected, &v["result"]["account"])
+                            })
+                        });
+                        if !verified {
+                            st.error =
+                                Some("Codex account mismatch. Check the desktop grant.".into());
+                            st.queued = None;
+                            st.opener = None;
+                            p.close_stdin();
+                            return (st.emit.clone(), out);
+                        }
+                    } else {
+                        lines.push(json!({"method":"initialized"}).to_string());
+                    }
                     st.ready = true;
-                    let mut lines = vec![json!({"method": "initialized"}).to_string()];
                     if let Some((m, params)) = st.opener.take() {
                         lines.push(st.rpc(&m, params, Call::Thread));
                     }
@@ -1263,6 +1300,7 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                     }
                 }
                 Call::Turn => {
+                    p.first_turn.set();
                     if let Some(e) = err {
                         let msg = str_of(e, "message").unwrap_or("turn/start failed");
                         if st.turn {
@@ -1304,6 +1342,7 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                 "turn/started" => {
                     if let Some(t) = params.get("turn").and_then(|t| str_of(t, "id")) {
                         st.turn_id = Some(t.to_string());
+                        p.first_turn.set();
                     }
                     st.clock.start();
                 }
@@ -1617,6 +1656,12 @@ impl Adapter for CodexAdapter {
                 if st.turn {
                     return Err(AdapterError::failed("codex is still running a turn"));
                 }
+                // Reopen scoped sessions so account/read runs before each new turn.
+                if !crate::adapter::host(&spec)?.is_null() || st.expected_account.is_some() {
+                    drop(st);
+                    self.reap(&p);
+                    return self.spawn(&spec, emit, true);
+                }
                 st.turn = true;
                 st.emit = Some(emit);
                 // the thread moved to another access ceiling: this turn and the next ones run under it
@@ -1874,6 +1919,13 @@ impl Steer for CodexAdapter {
             .filter(|p| p.alive())
             .ok_or_else(|| AdapterError::failed("no running codex turn to steer"))?;
         let mut st = lock(&p.st);
+        // Each scoped turn gets a new child. A steer can arrive while it
+        // verifies the account. Wait for this child's ID without holding st.
+        if st.turn && st.turn_id.is_none() && st.expected_account.is_some() {
+            drop(st);
+            p.first_turn.wait(10.0);
+            st = lock(&p.st);
+        }
         let (Some(tid), Some(turn), true) = (st.thread.clone(), st.turn_id.clone(), st.turn) else {
             return Err(AdapterError::failed("no running codex turn to steer"));
         };
@@ -2195,6 +2247,7 @@ mod tests {
             }),
             stderr: M::new(VecDeque::new()),
             exited: Flag::default(),
+            first_turn: Flag::default(),
             summary: CodexConfig::default().reasoning_summary,
         };
         let sh = Shared {
@@ -2207,6 +2260,35 @@ mod tests {
             models: Arc::default(),
         };
         (p, sh)
+    }
+
+    #[test]
+    fn scoped_turn_ready_only_when_the_provider_answers() {
+        let (p, sh) = bare();
+        assert!(!p.first_turn.is_set());
+        on_line(
+            &p,
+            &sh,
+            &json!({"method":"turn/started","params":{"turn":{"id":"new"}}}),
+        );
+        assert!(p.first_turn.is_set());
+        assert_eq!(lock(&p.st).turn_id.as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn unverified_account_drops_the_pending_prompt() {
+        let (p, sh) = bare();
+        {
+            let mut st = lock(&p.st);
+            st.expected_account = Some("pinned".into());
+            st.calls.insert(1, Call::Account);
+            st.queued = Some(("private".into(), None, None));
+            st.opener = Some(("thread/start".into(), json!({})));
+        }
+        on_line(&p, &sh, &json!({"id":1,"result":{"account":null}}));
+        let st = lock(&p.st);
+        assert!(st.queued.is_none() && st.opener.is_none());
+        assert!(st.error.as_deref().unwrap().contains("account mismatch"));
     }
 
     fn replay(name: &str) -> (Vec<Value>, Shared) {
