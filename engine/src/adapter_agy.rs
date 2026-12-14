@@ -829,6 +829,22 @@ impl AcpAdapter {
     }
 
     fn validate(&self, spec: &RunSpec) -> Result<(), AdapterError> {
+        // A scoped turn must use the same launcher the host checked. Standalone
+        // sessions carry no host binding and retain their existing access modes.
+        let scope = crate::adapter::host(spec)?;
+        if !scope.is_null()
+            && (self.name != "agy"
+                || self.profile != AcpProfile::Antigravity
+                || spec.access != Access::Supervised
+                || !spec
+                    .model
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("gemini-"))
+                || scope["agyBin"] != json!(self.inner.cfg.bin))
+        {
+            return Err(AdapterError::failed("Invalid Antigravity worker binding"));
+        }
+
         if (self.profile == AcpProfile::OpenCode || self.name.starts_with("acp-"))
             && (spec.access != Access::Supervised
                 || spec.effort.as_ref().is_some_and(|e| !e.is_empty()))
@@ -2095,6 +2111,44 @@ pub fn agy_model_list(out: &str) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn delegated_gemini_checks_the_host_before_prompting() {
+        let adapter = AcpAdapter::new(AgyConfig::default());
+        let mut spec = RunSpec {
+            thread_id: "qa".into(),
+            project_path: "/tmp".into(),
+            prompt: "test".into(),
+            session: None,
+            model: Some("gemini-4-neon".into()),
+            effort: None,
+            options: Map::new(),
+            access: Access::Supervised,
+            parent_thread_id: None,
+        };
+        assert!(adapter.validate(&spec).is_ok());
+        for scope in [
+            json!({"denied":true}),
+            json!({"agyBin":"/different"}),
+            json!({}),
+        ] {
+            spec.options.insert(crate::adapter::HOST.into(), scope);
+            assert!(adapter.validate(&spec).is_err());
+        }
+        spec.options
+            .insert(crate::adapter::HOST.into(), json!({"agyBin":"agy"}));
+        assert!(adapter.validate(&spec).is_ok());
+        assert!(
+            AcpAdapter::named("acp-other", AgyConfig::default())
+                .validate(&spec)
+                .is_err()
+        );
+        spec.access = Access::Full;
+        assert!(adapter.validate(&spec).is_err());
+        spec.access = Access::Supervised;
+        spec.model = Some("claude-opus-5-5".into());
+        assert!(adapter.validate(&spec).is_err());
+    }
+
     use std::sync::Mutex as M;
 
     const FIX: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/agy/1.5.28");

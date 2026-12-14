@@ -503,6 +503,7 @@ impl Daemon {
                 "uptime": ((now() - self.started) * 10.0).round() / 10.0,
                 "adapters": eng.adapter_names(),
                 "providerPolicy": crate::adapter::PROVIDER_POLICY.get().is_some(),
+                "agyWorkerPolicy": crate::adapter::PROVIDER_POLICY.get().is_some(),
             })),
             "profiles_reload" => {
                 let guard = self.profiles.lock().unwrap_or_else(|e| e.into_inner());
