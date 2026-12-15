@@ -1543,6 +1543,9 @@ fn request_event(rid: &str, req: &Value) -> (Ask, Value) {
         .map(|d| cut(&format!("{tool}: {d}"), 160))
         .unwrap_or_else(|| tool_summary(tool, &input));
     let mut payload = json!({"tool": tool, "input": input});
+    if tool.starts_with("mcp__stavell__") {
+        payload["onceOnly"] = json!(true);
+    }
     for k in ["display_name", "description", "tool_use_id"] {
         if let Some(x) = req.get(k).filter(|x| !x.is_null()) {
             payload[k] = x.clone();
@@ -1863,6 +1866,11 @@ fn answer_line(rid: &str, ask: &Ask, d: &Answer, access: Access) -> Value {
         }
         (AskKind::Permission, Decision::Accept) => {
             json!({"behavior": "allow", "updatedInput": ask.input})
+        }
+        (AskKind::Permission, Decision::AcceptForSession)
+            if ask.tool.starts_with("mcp__stavell__") =>
+        {
+            deny("Stavell requests require a single approval.")
         }
         (AskKind::Permission, Decision::AcceptForSession) => {
             json!({"behavior": "allow", "updatedInput": ask.input,
@@ -3193,6 +3201,21 @@ mod tests {
         let r = &line["response"]["response"];
         assert_eq!(r["behavior"], "allow");
         assert_eq!(r["updatedPermissions"][0]["destination"], "session");
+    }
+
+    #[test]
+    fn stavell_permissions_cannot_be_saved_for_future_tasks() {
+        let req = json!({"tool_name":"mcp__stavell__delegate","input":{"workers":[]}});
+        let (ask, event) = request_event("r", &req);
+        assert_eq!(event["payload"]["onceOnly"], true);
+        let answer = |choice| {
+            answer_line("r", &ask, &Answer::new(choice), Access::Supervised)["response"]["response"]
+                .clone()
+        };
+        assert_eq!(answer(Decision::Accept)["behavior"], "allow");
+        let persistent = answer(Decision::AcceptForSession);
+        assert_eq!(persistent["behavior"], "deny");
+        assert!(persistent.get("updatedPermissions").is_none());
     }
 
     #[test]

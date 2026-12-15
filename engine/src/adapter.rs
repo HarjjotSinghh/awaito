@@ -240,6 +240,11 @@ pub trait Adapter: Send + Sync {
         false
     }
 
+    /// Host-only routing identity. A missing descriptor opts out of delegation.
+    fn orchestration_route(&self) -> Option<Value> {
+        None
+    }
+
     /// Account usage windows; may be `{}`.
     fn usage(&self) -> Value {
         json!({})

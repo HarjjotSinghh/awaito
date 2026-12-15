@@ -528,6 +528,12 @@ impl Daemon {
                 }
                 Ok(json!({"names": names}))
             }
+            "orchestration_route" => {
+                let adapter = eng
+                    .adapter(req_str(p, "agent")?)
+                    .ok_or_else(|| RpcError::new("unsupported", "Unknown adapter"))?;
+                Ok(adapter.orchestration_route().unwrap_or(Value::Null))
+            }
             "agents" => Ok(json!({"agents": eng.agents()})),
             "usage" => Ok(json!({"agents": eng.usage()})),
             // the models one agent can run (the CLI's own list), for the app's model picker
@@ -1423,26 +1429,24 @@ fn saved_profiles(file: &Path) -> Result<Vec<Arc<dyn Adapter>>, RpcError> {
             bin,
             ..Default::default()
         };
-        match p["provider"].as_str() {
-            Some("opencode") if p["args"] == json!(["acp", "--pure"]) => out.push(Arc::new(
-                crate::AcpAdapter::named_opencode(id, cfg).lightweight(p["lightweight"] == true),
-            )),
+        let adapter = match p["provider"].as_str() {
+            Some("opencode") if p["args"] == json!(["acp", "--pure"]) => {
+                crate::AcpAdapter::named_opencode(id, cfg).lightweight(p["lightweight"] == true)
+            }
             Some("gemini") if p["args"] == json!(["--acp"]) && p["resume"] == true => {
-                out.push(Arc::new(crate::AcpAdapter::gemini(id, cfg)))
+                crate::AcpAdapter::gemini(id, cfg)
             }
             Some("grok-build")
                 if p["args"] == json!(["--permission-mode", "default", "agent", "stdio"]) =>
             {
-                out.push(Arc::new(crate::AcpAdapter::grok(id, cfg)))
+                crate::AcpAdapter::grok(id, cfg)
             }
-            Some("amp-acp") if p["args"] == json!([]) => {
-                out.push(Arc::new(crate::AcpAdapter::amp(id, cfg)))
-            }
+            Some("amp-acp") if p["args"] == json!([]) => crate::AcpAdapter::amp(id, cfg),
             Some("fx")
                 if p["args"] == json!(["acp", "--permission-mode", "ask"])
                     && p["resume"] == true =>
             {
-                out.push(Arc::new(crate::AcpAdapter::fx(id, cfg)))
+                crate::AcpAdapter::fx(id, cfg)
             }
             Some("kiro")
                 if p["args"]
@@ -1455,19 +1459,47 @@ fn saved_profiles(file: &Path) -> Result<Vec<Arc<dyn Adapter>>, RpcError> {
                     ])
                     && p["resume"] == true =>
             {
-                out.push(Arc::new(crate::AcpAdapter::kiro(id, cfg)))
+                crate::AcpAdapter::kiro(id, cfg)
             }
-            Some("pi-acp") if p["args"] == json!([]) => {
-                out.push(Arc::new(crate::AcpAdapter::pi(id, cfg)))
-            }
-            Some("muse-code") if p["args"] == json!(["acp"]) => {
-                out.push(Arc::new(crate::AcpAdapter::muse(id, cfg)))
-            }
-            Some("antigravity-acp") if p["args"] == json!(["acp"]) => {
-                out.push(Arc::new(AgyAdapter::named(id, cfg)))
+            Some("pi-acp") if p["args"] == json!([]) => crate::AcpAdapter::pi(id, cfg),
+            Some("muse-code") if p["args"] == json!(["acp"]) => crate::AcpAdapter::muse(id, cfg),
+            Some("antigravity-acp") if p["args"] == json!(["acp"]) => AgyAdapter::named(id, cfg),
+            Some(provider)
+                if p["portable"] == true && crate::adapter_agy::portable_provider(provider) =>
+            {
+                let Some(args) = p["args"].as_array() else {
+                    continue;
+                };
+                if args.len() > 8
+                    || !args.iter().all(|a| {
+                        matches!(
+                            a.as_str(),
+                            Some(
+                                "acp"
+                                    | "--acp"
+                                    | "serve"
+                                    | "--stdio"
+                                    | "stdio"
+                                    | "--pure"
+                                    | "--experimental-acp"
+                                    | "agent"
+                                    | "--no-color"
+                            )
+                        )
+                    })
+                {
+                    continue;
+                }
+                let mut cfg = cfg;
+                cfg.extra_args = args
+                    .iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect();
+                crate::AcpAdapter::portable(id, cfg)
             }
             _ => continue,
-        }
+        };
+        out.push(Arc::new(adapter.saved(p)));
     }
     Ok(out)
 }
@@ -1757,6 +1789,31 @@ pub fn main(_args: &[String]) -> i32 {
 #[cfg(test)]
 mod codex_pick_tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn portable_registration_requires_a_tested_profile_and_narrow_flags() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut row =
+            json!({"id":"acp-88","provider":"new-cli","path":"/bin/sh","args":["--stdio"]});
+        let load = |row: &Value| {
+            std::fs::write(file.path(), json!({"profiles":[row]}).to_string()).unwrap();
+            saved_profiles(file.path()).unwrap()
+        };
+        assert!(load(&row).is_empty());
+        row["portable"] = json!(true);
+        let a = load(&row);
+        assert_eq!(a[0].models()[0]["id"], "@default");
+        assert_eq!(
+            a[0].orchestration_route().unwrap()["args"],
+            json!(["--stdio"])
+        );
+        row["args"] = json!(["--unsafe"]);
+        assert!(load(&row).is_empty());
+        row["args"] = json!([]);
+        row["provider"] = json!("kiro");
+        assert!(load(&row).is_empty());
+    }
 
     #[test]
     fn version_parts_reads_cli_and_folder_names() {

@@ -202,6 +202,9 @@ impl ModelClock {
 
 #[derive(Default)]
 struct ProcState {
+    bridge: bridge::Bridge,
+    pi_startup: Option<String>,
+    model_option: Option<String>,
     profile: AcpProfile,
     /// `initialize` answered: lines are written at once instead of queued.
     ready: bool,
@@ -316,6 +319,20 @@ impl ProcState {
         }
         for o in opts.as_array().into_iter().flatten() {
             let cur = str_of(o, "currentValue").map(String::from);
+            if self.profile == AcpProfile::Portable {
+                match str_of(o, "category") {
+                    Some("model") => {
+                        self.model_option = str_of(o, "id").map(String::from);
+                        self.cur_model = cur;
+                        continue;
+                    }
+                    Some("mode") => {
+                        self.cur_mode = cur;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             match str_of(o, "id") {
                 Some("amp-model") if self.profile == AcpProfile::Amp => self.cur_model = cur,
                 Some("model") => self.cur_model = cur,
@@ -374,7 +391,7 @@ impl ProcState {
             set("permission", &Some("default".into()), &None);
             set("amp-model", &model, &cm);
         } else if self.profile != AcpProfile::Gemini {
-            set("model", &model, &cm);
+            set(self.model_option.as_deref().unwrap_or("model"), &model, &cm);
         }
         // Changing models can reset even a previously matching thinking level.
         let same_model = model.is_none() || model == cm;
@@ -576,6 +593,23 @@ impl Proc {
             return Ok(());
         };
         if call == Call::Prompt {
+            if st.profile == AcpProfile::Portable
+                && st.cur_mode.as_deref().is_some_and(|mode| {
+                    matches!(
+                        mode.to_lowercase().as_str(),
+                        "allowall"
+                            | "auto"
+                            | "yolo"
+                            | "bypasspermissions"
+                            | "full"
+                            | "danger-full-access"
+                    )
+                })
+            {
+                return Err(AdapterError::failed(
+                    "Custom ACP agent reports automatic permission mode",
+                ));
+            }
             if st.profile == AcpProfile::Pi
                 && !self
                     .guard_dir
@@ -623,6 +657,7 @@ impl Proc {
     fn cancel(&self, st: &mut ProcState) -> Vec<Value> {
         st.interrupting = true;
         let mut out = vec![];
+        out.extend(st.bridge.cancel());
         if let Some(sid) = st.session.clone() {
             let line = json!({"jsonrpc": "2.0", "method": "session/cancel",
                               "params": {"sessionId": sid}});
@@ -700,6 +735,7 @@ enum AcpProfile {
     Amp,
     Fx,
     Kiro,
+    Portable,
 }
 
 impl AcpProfile {
@@ -714,11 +750,16 @@ impl AcpProfile {
             Self::Amp => "amp-acp",
             Self::Fx => "fx",
             Self::Kiro => "kiro",
+            Self::Portable => "acp",
         }
     }
 }
 
+mod bridge;
+pub use bridge::DISPATCH;
+
 pub struct AcpAdapter {
+    saved: Value,
     name: String,
     profile: AcpProfile,
     lightweight: bool,
@@ -762,6 +803,24 @@ pub fn opencode_permissions(lightweight: bool) -> &'static str {
     } else {
         r#"{"*":"ask"}"#
     }
+}
+
+/// Explicit presets have stricter launch and account checks. An invalid
+/// preset must never fall back to a portable executable.
+pub fn portable_provider(provider: &str) -> bool {
+    !provider.is_empty()
+        && !matches!(
+            provider,
+            "opencode"
+                | "gemini"
+                | "grok-build"
+                | "amp-acp"
+                | "fx"
+                | "kiro"
+                | "pi-acp"
+                | "muse-code"
+                | "antigravity-acp"
+        )
 }
 
 impl AcpAdapter {
@@ -819,6 +878,7 @@ impl AcpAdapter {
             name: name.into(),
             profile,
             lightweight: false,
+            saved: Value::Null,
             inner: Arc::new(Shared {
                 cfg,
                 procs: Mutex::new(HashMap::new()),
@@ -828,11 +888,28 @@ impl AcpAdapter {
         }
     }
 
+    pub(crate) fn portable(name: &str, cfg: AcpConfig) -> Self {
+        Self::with_profile(name, AcpProfile::Portable, cfg)
+    }
+
+    pub(crate) fn saved(mut self, profile: &Value) -> Self {
+        self.saved = profile.clone();
+        self
+    }
+
     fn validate(&self, spec: &RunSpec) -> Result<(), AdapterError> {
         // A scoped turn must use the same launcher the host checked. Standalone
         // sessions carry no host binding and retain their existing access modes.
         let scope = crate::adapter::host(spec)?;
-        if !scope.is_null()
+        if !scope["route"].is_null() {
+            if spec.access != Access::Supervised
+                || self.orchestration_route().as_ref() != Some(&scope["route"])
+                || scope["profile"] != self.name
+                || spec.model.as_deref().is_none_or(str::is_empty)
+            {
+                return Err(AdapterError::failed("Stavell provider or access changed"));
+            }
+        } else if !scope.is_null()
             && (self.name != "agy"
                 || self.profile != AcpProfile::Antigravity
                 || spec.access != Access::Supervised
@@ -863,12 +940,22 @@ impl AcpAdapter {
     fn turn_of(&self, spec: &RunSpec) -> Turn {
         let agy = self.profile == AcpProfile::Antigravity;
         Turn {
-            prompt: spec.prompt.clone(),
+            prompt: match crate::adapter::host(spec)
+                .ok()
+                .and_then(|s| s["relay"]["instructions"].as_str())
+            {
+                Some(prefix) => format!("{prefix}\n\n{}", spec.prompt),
+                None => spec.prompt.clone(),
+            },
             // An omitted Amp selection must clear a persisted bridge override.
             // Record the same choice in the session event and the config request.
-            model: spec.model.clone().filter(|m| !m.is_empty()).or_else(|| {
-                (self.profile == AcpProfile::Amp).then(|| "default".to_owned())
-            }),
+            model: spec
+                .model
+                .clone()
+                .filter(|m| {
+                    !m.is_empty() && !(self.profile == AcpProfile::Portable && m == "@default")
+                })
+                .or_else(|| (self.profile == AcpProfile::Amp).then(|| "default".to_owned())),
             effort: spec.effort.clone().filter(|e| agy && !e.is_empty()),
             mode: if agy { mode_for(spec.access) } else { None },
         }
@@ -901,7 +988,9 @@ impl AcpAdapter {
         let full = spec.access == Access::Full;
         let mut cmd = Command::new(&cfg.bin);
         let mut guard_dir = None;
-        if self.profile == AcpProfile::Pi {
+        if self.profile == AcpProfile::Portable {
+            // Use only the exact launch arguments tested and saved by the desktop.
+        } else if self.profile == AcpProfile::Pi {
             #[cfg(not(unix))]
             return Err(AdapterError::failed("Pi supervision requires Unix"));
             #[cfg(unix)]
@@ -1011,6 +1100,7 @@ impl AcpAdapter {
             let mut st = lock(&proc.st);
             st.turn = true;
             st.emit = Some(emit);
+            st.bridge = bridge::Bridge::new(spec);
             st.cwd = spec.project_path.clone();
             st.profile = self.profile;
             if resume {
@@ -1140,6 +1230,7 @@ fn read_stdout(p: Arc<Proc>, sh: Weak<Shared>, tid: String, stdout: std::process
                 emit(ev);
             }
         }
+        bridge::advance(&p, &tid);
     }
     // stdout closed: the process is ending
     let code = {
@@ -1497,6 +1588,23 @@ fn on_line(p: &Proc, v: &Value) -> (Option<Emit>, Vec<Value>) {
                         if let Some(o) = r.get("configOptions") {
                             st.take_config(o);
                         }
+                        if st.profile == AcpProfile::Pi {
+                            // pi-acp repeats its local inventory as an assistant chunk.
+                            st.pi_startup = r
+                                .pointer("/_meta/piAcp/startupInfo")
+                                .and_then(Value::as_str)
+                                .map(String::from);
+                        }
+                        if st.profile == AcpProfile::Portable {
+                            if st.cur_model.is_none() {
+                                st.cur_model =
+                                    str_of(&r["models"], "currentModelId").map(String::from);
+                            }
+                            if st.cur_mode.is_none() {
+                                st.cur_mode =
+                                    str_of(&r["modes"], "currentModeId").map(String::from);
+                            }
+                        }
                         if st.profile == AcpProfile::Gemini {
                             // Gemini reports legacy ACP modes/models. Require explicit
                             // confirmation on both creation and reload, before sending text.
@@ -1567,7 +1675,7 @@ fn on_line(p: &Proc, v: &Value) -> (Option<Emit>, Vec<Value>) {
                     }
                 }
                 Call::Prompt => {
-                    if st.turn {
+                    if st.turn && !(err.is_none() && bridge::intercept(&mut st, result, &mut out)) {
                         out.extend(st.finished(result, err));
                     }
                 }
@@ -1617,6 +1725,7 @@ fn on_line(p: &Proc, v: &Value) -> (Option<Emit>, Vec<Value>) {
                         | AcpProfile::Amp
                         | AcpProfile::Fx
                         | AcpProfile::Kiro
+                        | AcpProfile::Portable
                 ) {
                     // allow_always may persist beyond this session. Never promote a one-off decision.
                     ask.options
@@ -1695,6 +1804,11 @@ fn on_line(p: &Proc, v: &Value) -> (Option<Emit>, Vec<Value>) {
                     }
                 }
                 "agent_message_chunk" => {
+                    if let Some(banner) = st.pi_startup.take()
+                        && u["content"]["text"] == banner
+                    {
+                        return (st.emit.clone(), out);
+                    }
                     let mid = str_of(&u, "messageId").map(String::from);
                     // Count identities, never chunks or thoughts. Two full
                     // answer/summary pairs are allowed before the fifth reply.
@@ -1813,8 +1927,28 @@ impl Adapter for AcpAdapter {
         caps
     }
 
-    /// Executable version, cached for 30 s. No model call.
+    fn orchestration_route(&self) -> Option<Value> {
+        let bin = &self.inner.cfg.bin;
+        let meta = bin.metadata().ok()?;
+        let modified = meta
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos()
+            .to_string();
+        Some(
+            json!({"agent":self.name,"adapter":self.profile.key(),"provider":self.saved["provider"],
+            "launcher":bin,"target":bin.canonicalize().ok()?,"modified":modified,"size":meta.len(),
+            "args":self.inner.cfg.extra_args,"lightweight":self.lightweight,
+            "resume":self.saved.is_null() || self.saved["resume"]==true}),
+        )
+    }
+
     fn available(&self) -> Result<Availability, AdapterError> {
+        if self.profile == AcpProfile::Portable {
+            return Ok(Availability::ok("ACP 1"));
+        }
         if let Some((at, a)) = lock(&self.inner.avail).as_ref()
             && at.elapsed() < Duration::from_secs(30)
         {
@@ -1867,6 +2001,7 @@ impl Adapter for AcpAdapter {
                 }
                 st.turn = true;
                 st.emit = Some(emit);
+                st.bridge = bridge::Bridge::new(&spec);
                 st.plan(self.turn_of(&spec));
                 if let Err(e) = p.next_step(&mut st) {
                     st.turn = false;
@@ -1876,6 +2011,25 @@ impl Adapter for AcpAdapter {
                 return Ok(());
             }
             self.reap(&p); // on its way out; one writer per session
+        }
+        // A scoped, new-session-only client can recover through the host
+        // transcript after a restart. It cannot load an ACP session ID.
+        if self.saved["resume"] == false
+            && (self.profile == AcpProfile::Portable
+                || !crate::adapter::host(&spec)?["route"].is_null())
+        {
+            let mut fresh = spec;
+            fresh.session = None;
+            let hint = if crate::adapter::host(&fresh)?["relay"].is_object() {
+                " Use Stavell read for the current thread if needed."
+            } else {
+                ""
+            };
+            fresh.prompt = format!(
+                "Fresh ACP session. Earlier messages are not in context.{hint}\n{}",
+                fresh.prompt
+            );
+            return self.spawn(&fresh, emit, false);
         }
         self.spawn(&spec, emit, true)
     }
@@ -1912,7 +2066,22 @@ impl Adapter for AcpAdapter {
     /// The models `agy models` lists, effort variants folded into one model each. No model call.
     fn models(&self) -> Vec<Value> {
         if self.profile != AcpProfile::Antigravity {
-            return vec![];
+            let mut ids: Vec<_> = self.saved["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            if let Some(m) = self.saved["model"].as_str().filter(|m| !ids.contains(m)) {
+                ids.push(m);
+            }
+            if ids.is_empty() && self.profile == AcpProfile::Portable {
+                ids.push("@default");
+            }
+            return ids
+                .into_iter()
+                .map(|id| json!({"id":id,"name":id,"efforts":[]}))
+                .collect();
         }
         let cfg = self.inner.cfg.clone();
         self.inner.models.get(move || agy_models(&cfg))
@@ -1999,6 +2168,9 @@ impl Respond for AcpAdapter {
             return Ok(false);
         };
         let mut st = lock(&p.st);
+        if let Some(ok) = st.bridge.answer(request_id, decision) {
+            return Ok(ok);
+        }
         let Some(ask) = st.asks.get(request_id).cloned() else {
             return Ok(false);
         };

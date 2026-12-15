@@ -120,7 +120,9 @@ fn status_kind(status: u64) -> Option<&'static str> {
 pub fn classify_text(msg: &str) -> &'static str {
     let m = msg.to_ascii_lowercase();
     let has = |ws: &[&str]| ws.iter().any(|w| m.contains(w));
-    if has(&[
+    if has(&["out of credits", "insufficient credits"]) {
+        "budget"
+    } else if has(&[
         "usage limit",
         "limit reached",
         "hit your limit",
@@ -455,6 +457,7 @@ mod tests {
             ..f("x")
         };
         assert_eq!(classify(&blocked), "usage_limit");
+        assert_eq!(classify_text("Internal error: Out of Credits"), "budget");
         assert_eq!(
             classify(&Failure {
                 status: Some(429),
