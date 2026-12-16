@@ -82,6 +82,32 @@ impl C {
 }
 
 #[test]
+fn workspace_denial_reopens_only_on_the_next_send() {
+    let c = C::new();
+    let r = c.start("[workspace-denied]", StartArgs::default());
+    assert_eq!(c.wait(&r.id).status, Status::Error);
+    assert_eq!(c.calls("turn/start").len(), 1);
+    assert!(c.calls("thread/resume").is_empty());
+
+    for prompt in ["[workspace-denied]", "Continue.", "again"] {
+        c.eng.send(&r.id, prompt, SendArgs::default()).unwrap();
+        let done = c.wait(&r.id);
+        assert_eq!(done.session.as_deref(), Some(THREAD));
+        assert_eq!(done.status == Status::Idle, prompt != "[workspace-denied]");
+    }
+    assert_eq!(c.calls("initialize").len(), 3);
+    assert_eq!(c.calls("thread/start").len(), 1);
+    assert_eq!(c.calls("turn/start").len(), 4);
+    let resumes = c.calls("thread/resume");
+    assert_eq!(resumes.len(), 2);
+    for resume in resumes {
+        assert_eq!(resume["threadId"], THREAD);
+        assert_eq!(resume["sandbox"], "workspace-write");
+        assert_eq!(resume["approvalPolicy"], "untrusted");
+    }
+}
+
+#[test]
 fn capabilities_pass_check_caps() {
     let c = C::new();
     let dyn_a: &dyn Adapter = c.a.as_ref();

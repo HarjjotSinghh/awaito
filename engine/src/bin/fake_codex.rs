@@ -262,6 +262,13 @@ fn main() {
                             .to_string();
                         out(&json!({"id": id, "result": {"turn": {"id": turn,
                                                                     "status": "inProgress"}}}));
+                        if prompt == "[workspace-denied]" {
+                            out(&json!({"method":"turn/completed","params":{
+                                "threadId":thread,"turn":{"id":turn,"status":"failed",
+                                "error":{"message":"failed to load workspace requirements: permission denied",
+                                         "codexErrorInfo":"other"}}}}));
+                            continue;
+                        }
                         let mut r = Replay {
                             lines,
                             at: 0,

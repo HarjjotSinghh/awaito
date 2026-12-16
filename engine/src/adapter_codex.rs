@@ -288,6 +288,9 @@ enum Call {
 
 #[derive(Default)]
 struct ProcState {
+    // A workspace read denial can persist for the lifetime of this app-server.
+    // Reopen only this thread on its next send. Never replay a failed turn here.
+    reopen_workspace: bool,
     expected_account: Option<String>,
     stavell_bound: bool,
     stavell_items: HashMap<String, String>,
@@ -505,6 +508,10 @@ impl ProcState {
                     .map(String::from)
                     .or_else(|| self.error.clone())
                     .unwrap_or_else(|| format!("codex turn ended {status}"));
+                let lower = msg.to_ascii_lowercase();
+                self.reopen_workspace = lower.contains("failed to load workspace requirements")
+                    && (lower.contains("permission denied")
+                        || lower.contains("operation not permitted"));
                 let code = err.and_then(error_kind).or_else(|| self.error_code.clone());
                 ev["errorInfo"] = health::error_info(&health::Failure {
                     code: code.as_deref(),
@@ -1735,7 +1742,10 @@ impl Adapter for CodexAdapter {
                     return Err(AdapterError::failed("codex is still running a turn"));
                 }
                 // Reopen scoped sessions so account/read runs before each new turn.
-                if !crate::adapter::host(&spec)?.is_null() || st.expected_account.is_some() {
+                if st.reopen_workspace
+                    || !crate::adapter::host(&spec)?.is_null()
+                    || st.expected_account.is_some()
+                {
                     drop(st);
                     self.reap(&p);
                     return self.spawn(&spec, emit, true);
