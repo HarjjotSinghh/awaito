@@ -344,7 +344,7 @@ pub trait Respond: Send + Sync {
 /// A new session that branches from `session`. Returns the new session id, which the engine stores
 /// on the new thread; the fork's first turn (`send` with that id as `spec.session`) runs it.
 /// `at` is None for a fork at the tip (capability `fork: tip`), else the point to cut at
-/// (capability `fork: checkpoint`). Refused while `thread_id` runs a turn.
+/// (capability `fork: checkpoint`). Only a checkpoint can fork while `thread_id` runs a turn.
 pub trait Fork: Send + Sync {
     fn fork(
         &self,

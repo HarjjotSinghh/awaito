@@ -187,6 +187,10 @@ fn parent_gone_switches_to_exit_when_idle_and_keeps_running_threads() {
     assert_eq!(t.d.idle_check(), None);
     assert!(!t.d.parent_gone());
 
+    assert_eq!(
+        t.d.call("update_status", &serde_json::json!({})).unwrap()["live"],
+        1
+    );
     parent.kill().unwrap();
     parent.wait().unwrap(); // reaped, so kill(pid, 0) sees it gone
     assert_eq!(t.d.idle_check(), None);
@@ -203,6 +207,40 @@ fn parent_gone_switches_to_exit_when_idle_and_keeps_running_threads() {
     t.bump(1.0);
     assert_eq!(t.d.idle_check(), None); // inside the 2 s grace
     t.bump(1.1);
+    assert_eq!(
+        t.d.call("update_status", &serde_json::json!({})).unwrap()["live"],
+        0
+    );
     let why = t.d.idle_check().expect("exit once idle");
     assert!(why.contains("parent") && why.contains("gone"), "{why}");
+}
+
+#[test]
+fn parent_exit_wakes_watchers_once_without_spurious_edits() {
+    let mut parent = Command::new("sleep").arg("30").spawn().unwrap();
+    let t = T::new(Lifecycle {
+        parent_pid: Some(parent.id()),
+        parent_grace: 1.0,
+        ..Lifecycle::default()
+    });
+    let first = t.d.changes(None, 0.0);
+    let cursor = first["cursor"].as_str().unwrap();
+    parent.kill().unwrap();
+    parent.wait().unwrap();
+    assert_eq!(t.d.idle_check(), None);
+    let wake = t.d.changes(Some(cursor), 0.0);
+    assert_ne!(wake["cursor"], cursor);
+    assert_eq!(wake["threads"], serde_json::json!([]));
+    assert_eq!(wake["reset"], false);
+    assert_eq!(t.d.idle_check(), None);
+    assert_eq!(wake, t.d.changes(Some(cursor), 0.0));
+    let start = std::time::Instant::now();
+    let next =
+        t.d.call(
+            "changes",
+            &serde_json::json!({"cursor":wake["cursor"], "wait":5}),
+        )
+        .unwrap();
+    assert!(start.elapsed().as_secs_f64() < 2.0);
+    assert_eq!(next, wake);
 }

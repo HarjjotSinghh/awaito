@@ -218,6 +218,11 @@ fn cut(s: &str, n: usize) -> String {
 /// The result line (core/result.py) reads edited paths and review skills from it.
 fn tool_summary(name: &str, input: &Value) -> String {
     let pick = |k: &str| str_of(input, k).filter(|s| !s.is_empty());
+    if name == "WebSearch"
+        && let Some(query) = pick("query")
+    {
+        return cut(query, 2048);
+    }
     let s = if let Some(c) = pick("command") {
         format!("{name}: {c}")
     } else if let Some(p) = pick("file_path")
@@ -1187,6 +1192,14 @@ fn on_line(
                         let input = block.get("input").unwrap_or(&Value::Null);
                         let mut ev = json!({"kind": "tool", "name": name,
                                             "summary": tool_summary(name, input)});
+                        if crate::task_plan::is_plan(name)
+                            && let Some(tasks) = crate::task_plan::from_input(input)
+                        {
+                            ev["tasks"] = tasks;
+                        }
+                        if crate::viewed_media::is_read(name) {
+                            crate::viewed_media::paths(&mut ev, input, &Value::Null);
+                        }
                         // the whole command (the summary is cut at 160 characters)
                         if let Some(c) = str_of(input, "command").filter(|c| !c.is_empty()) {
                             ev["command"] = json!(clip_tool_text(c).0);
@@ -2308,9 +2321,10 @@ impl Fork for ClaudeAdapter {
         if session.is_empty() {
             return Err(AdapterError::failed("no claude session to fork"));
         }
-        if self
-            .proc(thread_id)
-            .is_some_and(|p| p.alive() && lock(&p.st).turn)
+        if at.is_none()
+            && self
+                .proc(thread_id)
+                .is_some_and(|p| p.alive() && lock(&p.st).turn)
         {
             return Err(AdapterError::failed("cannot fork while a turn runs"));
         }
@@ -3018,6 +3032,7 @@ mod tests {
 
     #[test]
     fn tool_summary_names_notebooks_and_skills() {
+        assert_eq!(tool_summary("WebSearch", &json!({"query": "tea"})), "tea");
         assert_eq!(
             tool_summary("NotebookEdit", &json!({"notebook_path": "/w/a.ipynb"})),
             "NotebookEdit /w/a.ipynb"
@@ -3209,8 +3224,8 @@ mod tests {
         let (ask, event) = request_event("r", &req);
         assert_eq!(event["payload"]["onceOnly"], true);
         let answer = |choice| {
-            answer_line("r", &ask, &Answer::new(choice), Access::Supervised)["response"]["response"]
-                .clone()
+            answer_line("r", &ask, &Answer::new(choice), Access::Supervised)
+                ["response"]["response"].clone()
         };
         assert_eq!(answer(Decision::Accept)["behavior"], "allow");
         let persistent = answer(Decision::AcceptForSession);

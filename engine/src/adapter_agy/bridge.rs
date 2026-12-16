@@ -163,8 +163,8 @@ pub(super) fn advance(p: &Proc, tid: &str) {
         if st.stopping || st.interrupting {
             events.extend(st.finished(Some(&json!({"stopReason":"cancelled"})), None));
         } else if !accepted {
-            st.buf = "Request declined. Nothing ran.".into();
-            events.extend(st.finished(Some(&json!({"stopReason":"end_turn"})), None));
+            st.buf="Request declined. Nothing ran.".into();
+            events.extend(st.finished(Some(&json!({"stopReason":"end_turn"})),None));
         } else if result["error"] == "revoked" {
             st.error = Some("Stavell access was revoked".into());
             events.extend(st.finished(None, None));

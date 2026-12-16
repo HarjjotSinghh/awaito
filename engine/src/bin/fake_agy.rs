@@ -212,6 +212,21 @@ fn main() {
                             );
                             continue;
                         }
+                        if prompt == "show task progress" {
+                            for update in [
+                                json!({"sessionUpdate":"tool_call","toolCallId":"tasks",
+                                    "kind":"other","title":"Run update_steps"}),
+                                json!({"sessionUpdate":"tool_call_update","toolCallId":"tasks",
+                                    "rawInput":{"steps":[{"title":"Verify","status":"in_progress"}]}}),
+                                json!({"sessionUpdate":"tool_call_update","toolCallId":"tasks",
+                                    "status":"completed"}),
+                                json!({"sessionUpdate":"plan",
+                                    "entries":[{"content":"Verify","status":"completed"}]}),
+                            ] {
+                                out(&json!({"jsonrpc":"2.0","method":"session/update",
+                                    "params":{"sessionId":sid,"update":update}}));
+                            }
+                        }
                         let name = fixture(prompt);
                         let lines: Vec<Value> =
                             fs::read_to_string(format!("{FIXTURES}/{name}.jsonl"))

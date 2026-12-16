@@ -586,7 +586,7 @@ impl Fork for FakeAdapter {
             session: session.into(),
             at: at.cloned(),
         });
-        if self.is_running(thread_id) {
+        if at.is_none() && self.is_running(thread_id) {
             return Err(AdapterError::failed("cannot fork while a turn runs"));
         }
         Ok(format!("fake-fork-{}", short_hex(8)))

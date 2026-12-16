@@ -1248,6 +1248,30 @@ fn test_fork_branches_from_the_tip() {
     c.a.shutdown();
 }
 
+#[test]
+fn fork_while_waiting_preserves_the_pending_question() {
+    let c = C::with_env(None, None, &[("FAKE_CLAUDE_SESSIONS", "1")]);
+    let r = c.start("remember PELICAN");
+    c.wait(&r.id);
+    let at = c
+        .events(&r.id)
+        .into_iter()
+        .find(|e| e["kind"] == "text")
+        .unwrap()["seq"]
+        .as_i64();
+    c.eng
+        .send(&r.id, "ask:question", SendArgs::default())
+        .unwrap();
+    let waiting = c.waiting(&r.id);
+    let f = c.eng.fork(&r.id, at, None).unwrap();
+    assert!(f.requests.is_empty());
+    c.eng.send(&f.id, "recall", SendArgs::default()).unwrap();
+    assert_eq!(c.wait(&f.id).last_agent, "recall: remember PELICAN");
+    assert_eq!(c.waiting(&r.id).requests[0].id, waiting.requests[0].id);
+    c.eng.stop(&r.id, None).unwrap();
+    c.a.shutdown();
+}
+
 /// The engine's fork at an earlier agent message: the new thread holds turn 1 only, and claude
 /// resumes the parent session at turn 1's last assistant line.
 #[test]

@@ -31,6 +31,9 @@ use crate::types::{
 /// Start or send options: the adapter's share and the engine's share.
 type Options = Map<String, Value>;
 
+#[path = "provider_switch.rs"]
+mod provider_switch;
+
 /// Event kinds an adapter may emit. Anything else is kept in the event log but changes no record field.
 pub const KINDS: [&str; 9] = [
     "session",
@@ -340,6 +343,8 @@ struct Turns {
     pending: HashMap<String, usize>,
     /// Bumps on every new turn, so an old grace timer stands down.
     generation: HashMap<String, u64>,
+    // A detached adapter can still emit while its old process exits.
+    route: HashMap<String, u64>,
     /// Set when a thread has no pending turn.
     done: HashMap<String, Arc<Flag>>,
     stopping: HashSet<String>,
@@ -354,12 +359,44 @@ struct Turns {
 /// A main-thread block in progress (`partial` events), and the throttle of its notifications.
 #[derive(Default)]
 struct Partial {
+    /// Check the record once when a stream resumes after a retry or warning.
+    check_recovery: bool,
     /// `(kind, text so far)`, kind `text` or `thinking`; None between blocks.
     block: Option<(String, String)>,
     /// When the last change notification for it went out.
     sent: Option<Instant>,
     /// Changed since `sent`; a timer sends the notification when the window ends.
     dirty: bool,
+}
+
+enum ToolOutcome {
+    Suspected(Value),
+    Progress,
+}
+
+fn advisory(rec: &Record) -> Option<&str> {
+    let warning = rec.looping.as_ref()?;
+    if warning["rule"] == "breaker" {
+        return None;
+    }
+    warning["kind"].as_str()
+}
+
+/// Main-thread output, streamed or final. A tool loop needs an actual answer
+/// or a changed result, since the next call may just repeat the same work.
+fn recover(rec: &Record, kind: &str, text: &str, patch: &mut Patch) {
+    let words = matches!(kind, "text" | "thinking") && !text.trim().is_empty();
+    if rec.retry.is_some() && (words || matches!(kind, "tool" | "session")) {
+        patch.retry = Some(None);
+    }
+    let resumed = match advisory(rec) {
+        Some("compact") => words || kind == "tool",
+        Some("tool") => words && kind == "text",
+        _ => false,
+    };
+    if resumed {
+        patch.looping = Some(None);
+    }
 }
 
 struct Inner {
@@ -538,11 +575,20 @@ struct ForkCut {
 /// Where a fork at the agent message `at` (a `text` event's seq) cuts `events`: after the last
 /// event of that message's turn, which ends where the next turn's `user` event starts. A cut in the
 /// last turn keeps everything and is a tip fork. None keeps everything too.
-fn fork_cut_of(events: &[Value], at: Option<i64>) -> Result<ForkCut, EngineError> {
+fn fork_cut_of(events: &[Value], at: Option<i64>, busy: bool) -> Result<ForkCut, EngineError> {
+    let unfinished = || {
+        err(
+            ErrorCode::Busy,
+            "fork from a finished reply while a turn runs",
+        )
+    };
     let starts: Vec<usize> = (0..events.len())
         .filter(|&i| starts_turn(&events[i]))
         .collect();
     let Some(seq) = at else {
+        if busy {
+            return Err(unfinished());
+        }
         return Ok(ForkCut {
             end: events.len(),
             kept: starts.len(),
@@ -558,6 +604,10 @@ fn fork_cut_of(events: &[Value], at: Option<i64>) -> Result<ForkCut, EngineError
         .ok_or_else(|| bad_request(format!("no agent message with seq {seq} in this thread")))?;
     let kept = starts.iter().filter(|&&s| s < i).count();
     let next = starts.iter().copied().find(|&s| s > i);
+    // A later queued prompt alone doesn't prove that the selected reply is complete.
+    if busy && !next.is_some_and(|end| events[i + 1..end].iter().any(|e| e["kind"] == "finished")) {
+        return Err(unfinished());
+    }
     let Some(mut end) = next else {
         return Ok(ForkCut {
             end: events.len(),
@@ -1104,14 +1154,15 @@ impl Engine {
 
     /// Loop and tool-wait bookkeeping for one event of `tid`: main-thread tool calls open the
     /// tool clock and feed the loop detector, results close it; a turn's end resets both. Returns
-    /// a loop the event completes.
-    fn watch(&self, tid: &str, kind: &str, ev: &Map<String, Value>) -> Option<Value> {
+    /// whether a main-thread result repeats a pattern or makes progress.
+    fn watch(&self, tid: &str, kind: &str, ev: &Map<String, Value>) -> Option<ToolOutcome> {
         let main = ev.get("parent").is_none_or(Value::is_null);
         // Only adapters that report tool results (an `id` to close) open the tool clock, so a
         // tool event with no result to wait for keeps the model thresholds.
         let closable = ev.get("id").is_some_and(Value::is_string);
         let mut turns = lock(&self.0.mu);
         let s = turns.seen.entry(tid.into()).or_default();
+        let mut completed = false;
         match kind {
             "tool" if main && closable => {
                 if let Some(id) = ev.get("id").and_then(Value::as_str) {
@@ -1120,7 +1171,7 @@ impl Engine {
             }
             "tool_result" => match ev.get("id").and_then(Value::as_str) {
                 Some(id) => {
-                    s.open_tools.remove(id);
+                    completed = s.open_tools.remove(id);
                 }
                 None => s.open_tools.clear(),
             },
@@ -1141,7 +1192,18 @@ impl Engine {
             }
             "tool_result" => {
                 let digest = ev.get("digest").and_then(Value::as_str)?;
-                turns.loops.get_mut(tid)?.result(id?, digest)
+                let calls = turns.loops.get_mut(tid)?;
+                let id = id?;
+                if let Some(sig) = ev.get("sig").and_then(Value::as_str) {
+                    calls.refine(id, sig);
+                }
+                match calls.result(id, digest) {
+                    Some(hit) => Some(ToolOutcome::Suspected(hit)),
+                    None if main && completed && !is_true(ev.get("error")) => {
+                        Some(ToolOutcome::Progress)
+                    }
+                    None => None,
+                }
             }
             "finished" | "error" => {
                 turns.loops.remove(tid);
@@ -1178,9 +1240,18 @@ impl Engine {
     fn emitter(&self, tid: &str) -> Emit {
         let weak: Weak<Inner> = Arc::downgrade(&self.0);
         let tid = tid.to_string();
+        let route = lock(&self.0.mu).route.get(&tid).copied();
         Arc::new(move |event: Value| {
             if let Some(inner) = weak.upgrade() {
-                Engine(inner).handle(&tid, event);
+                // An old process can be exiting while its replacement is starting.
+                // Never wait for the engine lock just to discard its events.
+                if lock(&inner.mu).route.get(&tid).copied() != route {
+                    return;
+                }
+                let _g = inner.ev_mu.guard();
+                if lock(&inner.mu).route.get(&tid).copied() == route {
+                    Engine(inner.clone()).handle_locked(&tid, event);
+                }
             }
         })
     }
@@ -1453,6 +1524,9 @@ impl Engine {
                 .ok()
                 .flatten()
                 .unwrap_or_else(|| rec.clone());
+            if cur.agent != rec.agent {
+                return Err(bad_request("The provider changed. Reopen the thread before sending."));
+            }
             let (answered, kept): (Vec<Request>, Vec<Request>) = cur
                 .requests
                 .iter()
@@ -1502,7 +1576,11 @@ impl Engine {
         self.arm(tid);
         let preamble = if fresh {
             let events = self.0.store.events(tid, None, None).unwrap_or_default();
-            let p = fork_preamble(&events, FORK_CONTEXT_CHARS);
+            let p = if events.iter().any(|e| e["kind"] == "provider_switch") {
+                provider_switch::context(events)
+            } else {
+                fork_preamble(&events, FORK_CONTEXT_CHARS)
+            };
             let forked = rec
                 .forked_from
                 .as_ref()
@@ -2254,8 +2332,8 @@ impl Engine {
     /// "Fork of <title>", `forkedFrom: {threadId, at}`, idle. Its log is a copy of the source log up
     /// to the end of the turn that holds the agent message `at` (a `text` event's seq), or all of it
     /// when `at` is None, then one `forked` event. The session comes from the adapter's `fork`, so
-    /// the next `send` goes on from that point. Refused while a turn runs in `tid`, for an agent
-    /// without fork, for a cut before the last turn when the agent forks at the tip only, and for
+    /// the next `send` goes on from that point. While `tid` runs, only finished earlier turns can
+    /// fork. Refused for unsupported agents, earlier cuts on tip-only agents, and for
     /// an `at` that names no agent message. A repeated `command_id` returns the thread it made.
     pub fn fork(
         &self,
@@ -2294,18 +2372,9 @@ impl Engine {
                 rec.agent
             )));
         }
-        if rec.status.is_busy() {
-            return Err(err(
-                ErrorCode::Busy,
-                format!(
-                    "{} is still working on this thread; fork it when the turn ends",
-                    rec.agent
-                ),
-            ));
-        }
         let session = rec.session.clone().filter(|s| !s.is_empty());
         let events = self.0.store.events(tid, None, None).map_err(store_err)?;
-        let cut = fork_cut_of(&events, at)?;
+        let cut = fork_cut_of(&events, at, rec.status.is_busy())?;
         let fork = Fork {
             rec: &rec,
             events: &events,
@@ -2313,6 +2382,10 @@ impl Engine {
             at,
             cid,
         };
+        // Native checkpoints only cover the current provider session.
+        if events.iter().any(|e| e["kind"] == "provider_switch") {
+            return self.fork_create(&fork, &rec.agent, None, Some(Map::new()));
+        }
         if mode != ForkMode::Transcript {
             let forker = a
                 .forker()
@@ -2496,7 +2569,19 @@ impl Engine {
                 continue;
             };
             let mut count = SyncCount::default();
+            let retired = self.0.store.all().into_iter()
+                .filter_map(|mut r| r.extra.remove("previousSessions"))
+                .flat_map(|v| match v {
+                    Value::Array(rows) => rows,
+                    _ => Vec::new(),
+                })
+                .filter(|v| v["agent"] == name)
+                .filter_map(|v| v["session"].as_str().map(String::from))
+                .collect::<HashSet<_>>();
             for info in infos {
+                if retired.contains(&info.session) {
+                    continue;
+                }
                 if info.session.is_empty() || info.project_path.is_empty() {
                     continue;
                 }
@@ -2951,16 +3036,19 @@ impl Engine {
             return;
         };
         let text = ev.get("text").and_then(Value::as_str).unwrap_or("");
-        if !lock(&self.0.mu).partial.contains_key(tid) {
-            // the turn's first block: the thread must exist, and the API answered again
+        let visible = !text.trim().is_empty();
+        if lock(&self.0.mu)
+            .partial
+            .get(tid)
+            .is_none_or(|p| p.check_recovery && visible)
+        {
+            // Never read the record on every token. Whitespace alone is not progress.
             let Ok(Some(rec)) = self.0.store.get(tid) else {
                 return;
             };
-            if rec.retry.is_some() {
-                let patch = Patch {
-                    retry: Some(None),
-                    ..Patch::default()
-                };
+            let mut patch = Patch::default();
+            recover(&rec, block, text, &mut patch);
+            if !patch.is_empty() {
                 let _ = self.0.store.update(tid, patch);
             }
         }
@@ -2969,6 +3057,7 @@ impl Engine {
         let later = {
             let mut t = lock(&self.0.mu);
             let p = t.partial.entry(tid.to_string()).or_default();
+            p.check_recovery = !visible;
             p.block = Some((block.to_string(), text.to_string()));
             match p.sent {
                 Some(at) if now.duration_since(at) < PARTIAL_EVERY => {
@@ -3227,14 +3316,19 @@ impl Engine {
         );
         self.touch(tid, busy || PROGRESS.contains(&kind.as_str()));
         let mut f = Patch::default();
-        if let Some(hit) = self.watch(tid, &kind, &ev)
-            && rec.looping.is_none()
-        {
-            f.looping = Some(Some(self.suspect(tid, hit)));
-        }
-        if rec.retry.is_some() && matches!(kind.as_str(), "text" | "thinking" | "tool" | "session")
-        {
-            f.retry = Some(None); // the API answered again
+        let warning = advisory(&rec);
+        match self.watch(tid, &kind, &ev) {
+            Some(ToolOutcome::Suspected(hit))
+                if rec.looping.is_none() || warning == Some("compact") =>
+            {
+                f.looping = Some(Some(self.suspect(tid, hit)));
+            }
+            Some(ToolOutcome::Progress) if warning.is_some() => f.looping = Some(None),
+            _ if ev.get("parent").is_none_or(Value::is_null) => {
+                let text = ev.get("text").and_then(Value::as_str).unwrap_or("");
+                recover(&rec, &kind, text, &mut f);
+            }
+            _ => {}
         }
         match kind.as_str() {
             "retry" => {
@@ -3257,7 +3351,11 @@ impl Engine {
             }
             "compaction" => {
                 let at = iso(self.now());
-                if let Some(list) = health::compactions(rec.compactions.as_ref(), &ev, &at) {
+                if let Some(mut list) = health::compactions(rec.compactions.as_ref(), &ev, &at) {
+                    // Adjacent turns can share the same second in the persisted timestamps.
+                    if let Some(last) = list.as_array_mut().and_then(|a| a.last_mut()) {
+                        last["turn"] = json!(rec.turns + 1);
+                    }
                     let window = rec
                         .context
                         .as_ref()
@@ -3455,7 +3553,7 @@ impl Engine {
                     .and_then(|i| i.get("code"))
                     .and_then(Value::as_str)
                     == Some("rapid_refill_breaker");
-                if breaker && rec.looping.is_none() {
+                if breaker && (rec.looping.is_none() || advisory(&rec).is_some()) {
                     let hit = json!({"kind": "compact", "rule": "breaker", "count": 0});
                     f.looping = Some(Some(self.suspect(tid, hit)));
                 }
@@ -3478,6 +3576,11 @@ impl Engine {
             _ => {}
         }
         if !f.is_empty() {
+            if (matches!(f.retry, Some(Some(_))) || matches!(f.looping, Some(Some(_))))
+                && let Some(p) = lock(&self.0.mu).partial.get_mut(tid)
+            {
+                p.check_recovery = true;
+            }
             if f.status.is_some_and(|s| !rec.status.can_become(s)) {
                 f.status = None;
             }

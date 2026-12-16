@@ -530,6 +530,26 @@ fn fork_at_an_earlier_message_opens_thread_fork_with_its_last_turn() {
 }
 
 #[test]
+fn fork_while_next_turn_runs_keeps_only_the_finished_turn() {
+    let c = C::new();
+    let r = c.start("first", StartArgs::default());
+    c.wait(&r.id);
+    let at = first_text_seq(&c, &r.id);
+    c.eng
+        .send(&r.id, "count slowly", SendArgs::default())
+        .unwrap();
+    assert!(until(|| c.calls("turn/start").len() == 2, 10.0));
+    let f = c.eng.fork(&r.id, Some(at), None).unwrap();
+    c.eng.send(&f.id, "branch", SendArgs::default()).unwrap();
+    assert_eq!(c.wait(&f.id).status, Status::Idle);
+    assert_eq!(c.calls("thread/fork")[0]["lastTurnId"], "turn-1");
+    assert_eq!(c.get(&r.id).status, Status::Running);
+    c.eng.interrupt(&r.id, InterruptLevel::Soft, None).unwrap();
+    c.wait(&r.id);
+    c.a.shutdown();
+}
+
+#[test]
 fn fork_at_the_tip_forks_the_whole_thread() {
     let c = C::new();
     let r = c.start("first", StartArgs::default());

@@ -210,6 +210,31 @@ fn a_repeated_command_id_returns_the_same_fork() {
 }
 
 #[test]
+fn busy_source_only_branches_at_finished_replies() {
+    for mode in ["checkpoint", "transcript"] {
+        let t = T::with_fork(mode);
+        let r = t.thread(&["one", "two"], StartArgs::default());
+        let at = t.text_seq(&r.id, "echo: two");
+        t.eng.send(&r.id, "sleep:10", SendArgs::default()).unwrap();
+        t.b.store
+            .append(&r.id, json!({"kind":"text", "text":"partial"}))
+            .unwrap();
+        let partial = t.text_seq(&r.id, "partial");
+        assert_eq!(
+            code(t.eng.fork(&r.id, Some(partial), None)),
+            ErrorCode::Busy
+        );
+        let f = t.eng.fork(&r.id, Some(at), None).unwrap();
+        assert_eq!(t.user_texts(&f.id), ["one", "two"]);
+        assert_eq!(f.last_agent, "echo: two");
+        assert_eq!(f.status, Status::Idle);
+        assert_eq!(t.get(&r.id).status, Status::Running);
+        t.eng.stop(&r.id, None).unwrap();
+        t.wait(&r.id);
+    }
+}
+
+#[test]
 fn refusals() {
     let t = T::new();
     let r = t.thread(&["one", "two"], StartArgs::default());

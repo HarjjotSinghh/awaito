@@ -291,6 +291,8 @@ struct ProcState {
     // A workspace read denial can persist for the lifetime of this app-server.
     // Reopen only this thread on its next send. Never replay a failed turn here.
     reopen_workspace: bool,
+    children: HashMap<String, ChildRun>,
+    viewing: HashSet<String>,
     expected_account: Option<String>,
     stavell_bound: bool,
     stavell_items: HashMap<String, String>,
@@ -421,7 +423,8 @@ fn stream_delta(
 }
 
 /// Codex item types that run a tool: the model waits while one is open.
-const TOOL_ITEMS: [&str; 6] = [
+const TOOL_ITEMS: [&str; 7] = [
+    "imageView",
     "commandExecution",
     "fileChange",
     "mcpToolCall",
@@ -1227,6 +1230,50 @@ fn answer_result(ask: &Ask, d: &Answer) -> Value {
     json!({"decision": decision})
 }
 
+// Codex can start a web item with an empty query and supply the action only at completion.
+// Keep every query for identity, even when the transcript label is clipped.
+fn web_input(item: &Value) -> Option<(String, String)> {
+    let action = &item["action"];
+    let mut queries: Vec<_> = action["queries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .collect();
+    if queries.is_empty() {
+        let query = [action, item]
+            .into_iter()
+            .filter_map(|v| str_of(v, "query"))
+            .map(str::trim)
+            .find(|q| !q.is_empty());
+        queries.extend(query);
+    }
+    if !queries.is_empty() {
+        return Some((
+            queries.join(" · "),
+            health::signature("WebSearch", &json!(queries)),
+        ));
+    }
+    let url = str_of(action, "url")?.trim();
+    if url.is_empty() {
+        return None;
+    }
+    let label = match str_of(action, "pattern") {
+        Some(pattern) => format!("{pattern} in {url}"),
+        None => url.to_owned(),
+    };
+    Some((label, health::signature("WebSearch", action)))
+}
+
+fn tool_failed(item: &Value) -> bool {
+    matches!(str_of(item, "status"), Some("failed" | "cancelled" | "canceled"))
+        || !item["error"].is_null()
+        || item["result"]["isError"] == true
+        || item["exitCode"].as_i64().is_some_and(|c| c != 0)
+}
+
 /// A `tool` event for an item that starts running, if it is one.
 fn tool_event(item: &Value) -> Option<Value> {
     match str_of(item, "type")? {
@@ -1255,14 +1302,124 @@ fn tool_event(item: &Value) -> Option<Value> {
         "mcpToolCall" => {
             let server = str_of(item, "server").unwrap_or("mcp");
             let tool = str_of(item, "tool").unwrap_or("tool");
-            Some(json!({"kind": "tool", "name": format!("mcp__{server}__{tool}"), "summary": tool}))
+            let mut ev = json!({"kind": "tool", "name": format!("mcp__{server}__{tool}"), "summary": tool});
+            if crate::viewed_media::is_read(tool) {
+                crate::viewed_media::paths(&mut ev, &item["arguments"], &Value::Null);
+            }
+            Some(ev)
+        }
+        "imageView" => {
+            let path = str_of(item, "path")?;
+            let mut ev = json!({"kind":"tool","name":"ViewImage","summary":path});
+            crate::viewed_media::paths(&mut ev, item, &Value::Null);
+            Some(ev)
         }
         "webSearch" => {
-            let q = str_of(item, "query").unwrap_or("");
-            Some(json!({"kind": "tool", "name": "WebSearch", "summary": cut(q, 160)}))
+            let mut ev = json!({"kind": "tool", "name": "WebSearch", "summary": ""});
+            if let Some((label, sig)) = web_input(item) {
+                ev["summary"] = json!(cut(&label, 2048));
+                ev["sig"] = json!(sig);
+            } else if let Some(id) = str_of(item, "id") {
+                // Unknown actions occupy their place in the window but never match one another.
+                ev["sig"] = json!(format!("WebSearch:pending:{id}"));
+            }
+            Some(ev)
         }
         _ => None,
     }
+}
+
+// Codex can report delegation through a parent activity item, a collaboration
+// call, or both. Keep a child thread mapped to one row per invocation. Ended
+// rows are immutable in the engine, so a follow-up gets its own row.
+#[derive(Default)]
+struct ChildRun {
+    row: String,
+    ended: bool,
+}
+
+fn child_update(
+    st: &mut ProcState,
+    id: &str,
+    name: Option<&str>,
+    state: &str,
+    detail: Option<&str>,
+    restart: bool,
+) -> Vec<Value> {
+    if id.is_empty() || st.thread.as_deref() == Some(id) {
+        return vec![];
+    }
+    let child = st.children.entry(id.to_owned()).or_default();
+    if child.ended && restart {
+        *child = ChildRun::default();
+    }
+    let mut events = Vec::new();
+    if child.row.is_empty() {
+        child.row = format!("codex-child-{}", uuid::Uuid::new_v4());
+        let label = name.and_then(|s| s.rsplit('/').find(|v| !v.is_empty())).unwrap_or("Codex agent");
+        events.push(json!({"kind":"subagent","id":child.row,"state":"running","name":label}));
+    }
+    if state != "running" || detail.is_some() {
+        child.ended |= state != "running";
+        let mut update = json!({"kind":"subagent","id":child.row,"state":state});
+        if let Some(text) = detail {
+            update[if state == "running" { "prompt" } else { "result" }] = json!(cut(text, 4000));
+        }
+        events.push(update);
+    }
+    events
+}
+
+fn child_activity(st: &mut ProcState, item: &Value) -> Vec<Value> {
+    let mut events = Vec::new();
+    match str_of(item, "type") {
+        Some("subAgentActivity") => {
+            let kind = str_of(item, "kind");
+            let state = match kind {
+                Some("started" | "interacted") => "running",
+                Some("interrupted") => "stopped",
+                Some("completed") => "done",
+                _ => return events,
+            };
+            if let Some(id) = str_of(item, "agentThreadId") {
+                events.extend(child_update(st, id, str_of(item, "agentPath"), state, None, kind == Some("started")));
+            }
+        }
+        Some("collabAgentToolCall") => {
+            let tool = str_of(item, "tool");
+            let spawn = matches!(tool, Some("spawnAgent" | "followupTask" | "resumeAgent" | "sendInput"));
+            let receivers = item.get("receiverThreadIds").and_then(Value::as_array);
+            let states = item.get("agentsStates").and_then(Value::as_object);
+            let mut ids: Vec<&str> = receivers.into_iter().flatten().filter_map(Value::as_str).collect();
+            if let Some(map) = states {
+                for k in map.keys() {
+                    if !ids.contains(&k.as_str()) {
+                        ids.push(k);
+                    }
+                }
+            }
+            for id in ids {
+                let info = states.and_then(|s| s.get(id));
+                let state = match info.and_then(|s| str_of(s,"status")) {
+                    Some("completed") => "done",
+                    Some("errored" | "notFound") => "failed",
+                    Some("interrupted" | "shutdown") => "stopped",
+                    Some("pendingInit" | "running") => "running",
+                    _ if spawn && str_of(item,"status") == Some("completed") => "running",
+                    _ if matches!(tool,Some("closeAgent" | "interruptAgent")) => "stopped",
+                    _ => continue,
+                };
+                let detail = if state == "running" {
+                    str_of(item, "prompt")
+                } else {
+                    info.and_then(|s| str_of(s, "message"))
+                };
+                events.extend(child_update(st, id, None, state, detail, spawn && state=="running"));
+            }
+        }
+        _ => {}
+    }
+    events
 }
 
 /// Map one stdout line to engine events. Returns the emitter to use and the events, so they are
@@ -1411,8 +1568,47 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
         },
         // a notification
         (Some(m), None) => {
+            // A single Codex process emits events for delegated threads too.
+            // Only the parent owns this clock, stream, usage and finish signal.
+            if let (Some(source), Some(parent)) = (
+                v.pointer("/params/threadId").and_then(Value::as_str),
+                st.thread.as_deref(),
+            ) && source != parent
+                && m != "account/rateLimits/updated"
+            {
+                if let Some(child) = st.children.get_mut(source) {
+                    let item = &v["params"]["item"];
+                    if m == "turn/completed" {
+                        let state = match v.pointer("/params/turn/status").and_then(Value::as_str) {
+                            Some("interrupted") => "stopped",
+                            Some("failed") => "failed",
+                            _ => "done",
+                        };
+                        child.ended = true;
+                        out.push(json!({"kind":"subagent","id":child.row,"state":state}));
+                    } else if m == "item/completed" {
+                        if str_of(item, "type") == Some("agentMessage") {
+                            if let Some(text) = str_of(item, "text") {
+                                out.push(json!({"kind":"step","parent":child.row,"text":text}));
+                            }
+                        } else if let Some(mut step) = tool_event(item) {
+                            step["parent"] = json!(child.row);
+                            if step["mediaPaths"].is_array() && !tool_failed(item) {
+                                step["viewed"] = json!(true);
+                            }
+                            out.push(step);
+                        }
+                    }
+                }
+                return (st.emit.clone(), out);
+            }
             let params = v.get("params").cloned().unwrap_or(json!({}));
             match m {
+                "turn/plan/updated" => {
+                    if let Some(tasks) = crate::task_plan::snapshot(&params["plan"]) {
+                        out.push(json!({"kind":"plan","tasks":tasks}));
+                    }
+                }
                 "turn/started" => {
                     if let Some(t) = params.get("turn").and_then(|t| str_of(t, "id")) {
                         st.turn_id = Some(t.to_string());
@@ -1434,8 +1630,11 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                     {
                         if let Some(id) = str_of(item, "id") {
                             ev["id"] = json!(id);
+                            if ev["name"] == "ViewImage" {
+                                st.viewing.insert(id.to_owned());
+                            }
                         }
-                        let input = ["command", "changes", "arguments", "query"]
+                        let input = ["command", "changes", "arguments", "query", "path"]
                             .iter()
                             .find_map(|k| item.get(*k))
                             .unwrap_or(&Value::Null);
@@ -1450,7 +1649,7 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                         {
                             st.stavell_items.insert(sig.clone(), id.into());
                         }
-                        ev["sig"] = json!(sig);
+                        if name != "WebSearch" {ev["sig"] = json!(sig);}
                         out.push(ev);
                     }
                 }
@@ -1471,6 +1670,7 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                     out.extend(stream_delta(&mut st, &params, "thinking", summary, idx));
                 }
                 "item/completed" => {
+                    out.extend(child_activity(&mut st, &params["item"]));
                     let item = params.get("item").cloned().unwrap_or(json!({}));
                     if let Some(id) = str_of(&item, "id") {
                         st.clock.resume(id);
@@ -1479,15 +1679,18 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                             st.partial = None; // the final event below takes over
                         }
                     }
-                    if tool_event(&item).is_some()
+                    if let Some(tool) = tool_event(&item)
                         && let Some(id) = str_of(&item, "id")
                     {
+                        // Some versions emit only item/completed for an instantaneous image view.
+                        if tool["name"] == "ViewImage" && !st.viewing.remove(id) {
+                            let mut viewed = tool.clone();
+                            viewed["id"] = json!(id);
+                            viewed["sig"] = json!(health::signature("ViewImage", &item["path"]));
+                            out.push(viewed);
+                        }
                         // what the tool gave back, for the loop detector: output and exit code
-                        let failed = str_of(&item, "status") == Some("failed")
-                            || item
-                                .get("exitCode")
-                                .and_then(Value::as_i64)
-                                .is_some_and(|c| c != 0);
+                        let failed = tool_failed(&item);
                         // MCP and other tool items carry their output in `result` / `error`
                         let body = format!(
                             "{}|{}|{}|{}|{}",
@@ -1499,8 +1702,30 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                         );
                         let mut res = json!({"kind": "tool_result", "id": id, "error": failed,
                                              "digest": format!("{:016x}", health::fnv(&body))});
+                        if tool["name"] == "WebSearch" {
+                            if tool["summary"] != "" {
+                                res["summary"] = tool["summary"].clone();
+                                res["sig"] = tool["sig"].clone();
+                            }
+                            if let Some(results) = item.get("results").filter(|v| !v.is_null()) {
+                                if !failed && let Some(hits) = results.as_array() {
+                                    let n = hits.len();
+                                    res["text"] = json!(format!(
+                                        "{n} result{}",
+                                        if n == 1 { "" } else { "s" }
+                                    ));
+                                }
+                                res["digest"] = json!(format!(
+                                    "{:016x}",
+                                    health::fnv(&format!("{body}|{results}"))
+                                ));
+                            }
+                        }
                         // the output itself, for the step's expanded card
                         let shown = str_of(&item, "aggregatedOutput")
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| str_of(&item["error"], "message"))
+                            .or_else(|| str_of(&item, "result"))
                             .map(String::from)
                             .or_else(|| str_of(&item, "error").map(String::from))
                             .or_else(|| {
@@ -1515,7 +1740,15 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                                     })
                             })
                             .unwrap_or_default();
-                        tool_result_fields(&mut res, &shown);
+                        if shown.trim().is_empty() && item["type"] == "fileChange" {
+                            let changes = item["changes"].as_array().into_iter().flatten()
+                                .filter_map(|change| str_of(change, "diff").map(|diff| {
+                                    format!("{}\n{diff}", str_of(change, "path").unwrap_or_default())
+                                })).collect::<Vec<_>>().join("\n");
+                            tool_result_fields(&mut res, &changes);
+                        } else {
+                            tool_result_fields(&mut res, &shown);
+                        }
                         out.push(res);
                     }
                     out.extend(codex_compaction_item(&mut st, &item));
@@ -1627,6 +1860,7 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                     }
                 }
                 "turn/completed" => {
+                    st.viewing.clear();
                     st.partial = None;
                     let turn = params.get("turn").cloned().unwrap_or(json!({}));
                     let status = str_of(&turn, "status").unwrap_or("completed").to_string();
@@ -1979,9 +2213,10 @@ impl Fork for CodexAdapter {
         if session.is_empty() {
             return Err(AdapterError::failed("no codex thread to fork"));
         }
-        if self
-            .proc(thread_id)
-            .is_some_and(|p| p.alive() && lock(&p.st).turn)
+        if at.is_none()
+            && self
+                .proc(thread_id)
+                .is_some_and(|p| p.alive() && lock(&p.st).turn)
         {
             return Err(AdapterError::failed("cannot fork while a turn runs"));
         }
@@ -2321,6 +2556,17 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn plan_notifications_and_edit_output() {
+        let (p, sh) = bare();
+        let plan = on_line(&p, &sh, &json!({"method":"turn/plan/updated",
+            "params":{"plan":[{"step":"Check changes","status":"inProgress"}]}})).1;
+        assert_eq!(plan[0]["tasks"][0]["status"], "running");
+        let events = on_line(&p, &sh, &json!({"method":"item/completed","params":{
+            "item":{"type":"fileChange","id":"c","changes":[{"path":"test","diff":"+hello"}]}}})).1;
+        assert_eq!(events[0]["text"], "test\n+hello");
+    }
+
     /// A proc with no child: writes go nowhere (stdin None), so only events are checked.
     fn bare() -> (Proc, Shared) {
         let p = Proc {
@@ -2388,6 +2634,25 @@ mod tests {
         (evs, sh)
     }
 
+    #[test]
+    fn image_view_pairs_started_and_completed_and_handles_completed_only() {
+        let (p, sh) = bare();
+        let emit = |method: &str, id: &str| {
+            on_line(&p, &sh, &json!({"method":method,"params":{"item":{
+                "type":"imageView","id":id,"path":"file:///tmp/A%20B.png"
+            }}})).1
+        };
+        let start = emit("item/started", "v");
+        assert_eq!(kinds(&start), ["tool"]);
+        assert_eq!(start[0]["mediaPaths"][0], "file:///tmp/A%20B.png");
+        assert_eq!(kinds(&emit("item/completed", "v")), ["tool_result"]);
+        let pair = emit("item/completed", "w");
+        assert_eq!(kinds(&pair), ["tool", "tool_result"]);
+        assert_eq!(pair[0]["name"], "ViewImage");
+        assert_eq!(pair[0]["id"], pair[1]["id"]);
+        assert_eq!(pair[1]["error"], false);
+    }
+
     fn kinds(evs: &[Value]) -> Vec<&str> {
         evs.iter().filter_map(|e| str_of(e, "kind")).collect()
     }
@@ -2409,6 +2674,7 @@ mod tests {
     fn reasoning_summaries_are_thinking_in_stream_order() {
         // recorded on 0.173.0 with `turn/start` `summary: "auto"`
         let (p, sh) = bare();
+        lock(&p.st).thread = Some("01a260d8-63fd-74f2-b46a-695d62405d70".into());
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/codex/0.173.0/app_reasoning.jsonl"
@@ -2627,6 +2893,7 @@ mod tests {
     #[test]
     fn token_usage_is_context_and_compaction_takes_the_next_one_as_after() {
         let (p, sh) = bare();
+        lock(&p.st).thread = Some("x".into());
         let usage = |n: u64| {
             json!({"method": "thread/tokenUsage/updated", "params": {"tokenUsage": {
             "last": {"totalTokens": n, "inputTokens": n, "cachedInputTokens": 0, "outputTokens": 0},
@@ -2655,6 +2922,55 @@ mod tests {
             (evs[0]["state"].as_str(), evs[0]["after"].as_u64()),
             (Some("done"), Some(30_000))
         );
+    }
+
+    #[test]
+    fn codex_subagent_activity_routes_child_steps_and_finishes_only_its_row() {
+        let (p, sh) = bare();
+        let parent = lock(&p.st).thread.clone().unwrap();
+        let item = |thread: &str, item: Value| {
+            on_line(&p,&sh,&json!({"method":"item/completed","params":{"threadId":thread,"item":item}})).1
+        };
+        let ev = item(&parent,json!({"type":"subAgentActivity","kind":"started",
+            "agentPath":"/root/reviewer","agentThreadId":"c","id":"s"}));
+        let row = ev[0]["id"].clone();
+        assert_eq!(ev[0]["name"],"reviewer");
+        let ev = item(&parent,json!({"type":"collabAgentToolCall","id":"spawn","tool":"spawnAgent",
+            "receiverThreadIds":["c"],"status":"completed","agentsStates":{},"prompt":"Review"}));
+        assert_eq!(ev[0]["id"],row);
+        assert_eq!(ev[0]["prompt"],"Review");
+        let msg = json!({"type":"agentMessage","text":"Reviewed","id":"x"});
+        assert!(item("stranger",msg.clone()).is_empty());
+        let step = item("c",msg);
+        assert_eq!(step[0]["parent"],row);
+        assert_eq!(step[0]["kind"],"step");
+        let end = on_line(&p,&sh,&json!({"method":"turn/completed","params":{
+            "threadId":"c","turn":{"status":"completed"}}})).1;
+        assert_eq!(end[0]["state"],"done");
+        assert_eq!(end[0]["id"],row);
+        assert!(lock(&p.st).turn);
+        let follow = item(&parent,json!({"type":"subAgentActivity","kind":"started",
+            "agentPath":"/root/reviewer","agentThreadId":"c","id":"s2"}));
+        assert_ne!(follow[0]["id"],row);
+    }
+
+    #[test]
+    fn child_completion_cannot_finish_parent_turn() {
+        let (p, sh) = bare();
+        let parent = lock(&p.st).thread.clone().unwrap();
+        let send = |method: &str, id: &str, turn: &str| {
+            on_line(&p, &sh, &json!({"method":method, "params":{
+                "threadId":id, "turn":{"id":turn,"status":"completed"}
+            }})).1
+        };
+        send("turn/started", &parent, "main");
+        send("turn/started", "child", "sub");
+        assert!(send("turn/completed", "child", "sub").is_empty());
+        assert!(lock(&p.st).turn);
+        assert_eq!(lock(&p.st).turn_id.as_deref(), Some("main"));
+        let done = send("turn/completed", &parent, "main");
+        assert_eq!(done.iter().filter(|e| e["kind"] == "finished").count(), 1);
+        assert!(!lock(&p.st).turn);
     }
 
     #[test]
@@ -2708,6 +3024,7 @@ mod tests {
     fn compaction_item_started_then_usage_then_completed_is_one_compaction() {
         // the order a real codex 0.173 app-server sent for thread/compact/start (9 Dec 2026)
         let (p, sh) = bare();
+        lock(&p.st).thread = Some("x".into());
         let usage = |n: u64| {
             json!({"method": "thread/tokenUsage/updated", "params": {"tokenUsage": {
             "last": {"totalTokens": n, "inputTokens": n, "cachedInputTokens": 0, "outputTokens": 0},
@@ -2950,6 +3267,59 @@ mod tests {
         let l = codex_models(&CodexConfig::default());
         eprintln!("{}", serde_json::to_string_pretty(&l).unwrap());
         assert!(l.len() > 2);
+    }
+
+    #[test]
+    fn web_search_late_queries_drive_labels_and_repeat_detection() {
+        let (p, sh) = bare();
+        let mut calls = health::Loops::default();
+        let mut run = |id: &str, action: Value, results: Value| {
+            let mut item = json!({"type":"webSearch","id":id,"query":""});
+            let event = |method: &str, item: &Value| {
+                let v = json!({"method":method,"params":{"threadId":"01a22f66-0bc7-75e0-b180-7482547e584d","item":item}});
+                on_line(&p, &sh, &v).1.remove(0)
+            };
+            let start = event("item/started", &item);
+            calls.call(id, "WebSearch", start["sig"].as_str().unwrap());
+            item["action"] = action;
+            item["results"] = results;
+            let res = event("item/completed", &item);
+            if let Some(sig) = res["sig"].as_str() {
+                calls.refine(id, sig);
+            }
+            let hit = calls.result(id, res["digest"].as_str().unwrap());
+            (res, hit)
+        };
+        for i in 0..5 {
+            let q = format!("{} {i}", "q".repeat(180));
+            let (res, hit) = run(
+                &format!("q{i}"),
+                json!({"type":"search","query":q}),
+                Value::Null,
+            );
+            assert_eq!(res["summary"], q);
+            assert!(hit.is_none());
+        }
+        for i in 0..5 {
+            assert!(
+                run(&format!("u{i}"), json!({"type":"other"}), Value::Null)
+                    .1
+                    .is_none()
+            );
+        }
+        let batch = json!({"queries":["alpha","beta"]});
+        for i in 0..3 {
+            let (res, hit) = run(&format!("b{i}"), batch.clone(), json!([i]));
+            assert_eq!(res["summary"], "alpha · beta");
+            assert_eq!(res["text"], "1 result");
+            assert!(hit.is_none());
+        }
+        assert!(run("x", batch.clone(), json!([2])).1.is_none());
+        assert_eq!(run("y", batch, json!([2])).1.unwrap()["rule"], "repeat");
+        assert_eq!(
+            tool_event(&json!({"type":"webSearch","query":"early"})).unwrap()["summary"],
+            "early"
+        );
     }
 
     #[test]

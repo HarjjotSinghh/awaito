@@ -248,12 +248,24 @@ fn main() {
                                           "prompt": prompt}));
                         save_turns(&home, &thread, &turns);
                         let name = fixture(prompt);
-                        let lines: Vec<Value> =
+                        let mut lines: Vec<Value> =
                             fs::read_to_string(format!("{FIXTURES}/{name}.jsonl"))
                                 .unwrap_or_default()
                                 .lines()
                                 .filter_map(|l| serde_json::from_str(l).ok())
                                 .collect();
+                        // Replays on a fork must finish on its new ID. Leave child IDs alone.
+                        if let Some(source) = lines
+                            .iter()
+                            .find(|l| l["method"] == "turn/started")
+                            .and_then(|l| l.pointer("/params/threadId").cloned())
+                        {
+                            for line in &mut lines {
+                                if line["params"]["threadId"] == source {
+                                    line["params"]["threadId"] = json!(thread);
+                                }
+                            }
+                        }
                         let turn = lines
                             .iter()
                             .find(|l| l["method"] == "turn/started")

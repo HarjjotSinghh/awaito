@@ -147,29 +147,6 @@ fn test_start_runs_a_turn() {
 }
 
 #[test]
-fn only_worker_wakes_mark_the_transcript_with_a_run() {
-    let t = T::new();
-    let r = t.start("one", StartArgs::default());
-    let run = "a".repeat(64);
-    for id in ["wake-short".to_owned(), format!("wake-{run}")] {
-        t.eng
-            .send(&r.id, "same text", SendArgs::default().command_id(&id))
-            .unwrap();
-        assert!(t.eng.wait(&r.id, 5.0));
-    }
-    let messages: Vec<_> = t
-        .store()
-        .events(&r.id, None, None)
-        .unwrap()
-        .into_iter()
-        .filter(|e| e["kind"] == "user")
-        .collect();
-    assert_eq!(messages.len(), 3);
-    assert!(messages[1].get("workerRun").is_none());
-    assert_eq!(messages[2]["workerRun"], run);
-}
-
-#[test]
 fn test_send_continues_the_same_session() {
     let t = T::new();
     let r = t.start("one", StartArgs::default());
@@ -960,6 +937,105 @@ fn test_subagent_calls_do_not_count_toward_a_loop() {
         );
         result(&t, &id, &c, "same", false);
     }
+    assert!(t.get(&id).looping.is_none());
+    t.eng.stop(&id, None).unwrap();
+}
+
+#[test]
+fn test_compaction_history_survives_a_turn_without_reusing_its_warning() {
+    let t = T::new();
+    let id = busy(&t);
+    let compact = || {
+        t.eng.handle(
+            &id,
+            json!({"kind":"compaction", "state":"done", "trigger":"auto",
+                   "before":170000, "after":20000}),
+        );
+    };
+    compact();
+    t.eng.stop(&id, None).unwrap();
+    assert!(t.eng.wait(&id, 5.0));
+    t.send(&id, "sleep:20 continue").unwrap();
+    wait_status(&t, &id, Status::Running);
+    compact();
+    let r = t.get(&id);
+    assert!(r.looping.is_none());
+    assert!(!t.kinds(&id).iter().any(|k| k == "loop_suspected"));
+    let history = r.compactions.unwrap();
+    assert_eq!(history[0]["turn"], 1);
+    assert_eq!(history[1]["turn"], 2);
+    compact();
+    assert_eq!(t.get(&id).looping.unwrap()["rule"], "refill");
+    t.eng.stop(&id, None).unwrap();
+}
+
+#[test]
+fn test_compaction_warning_clears_on_main_thread_progress_and_can_recur() {
+    let t = T::new();
+    let id = busy(&t);
+    let compact = || {
+        t.eng.handle(
+            &id,
+            json!({"kind":"compaction","state":"done","before":170000,"after":20000}),
+        );
+    };
+    compact();
+    compact();
+    t.eng
+        .handle(&id, json!({"kind":"context","used":20000,"window":200000}));
+    t.eng
+        .handle(&id, json!({"kind":"tool","name":"Read","parent":"child"}));
+    partial(&t, &id, "text", " ");
+    assert!(t.get(&id).looping.is_some());
+    partial(&t, &id, "text", "Checking the next file.");
+    assert!(t.get(&id).looping.is_none());
+    t.eng
+        .handle(&id, json!({"kind":"text","text":"Checking the next file."}));
+    compact();
+    assert!(t.get(&id).looping.is_some());
+    tool(&t, &id, "read", "ViewImage:1");
+    assert!(t.get(&id).looping.is_none());
+    compact();
+    t.eng
+        .handle(&id, json!({"kind":"text","text":"The image is ready."}));
+    assert!(t.get(&id).looping.is_none());
+    assert_eq!(t.get(&id).status, Status::Running);
+    assert_eq!(
+        t.kinds(&id)
+            .iter()
+            .filter(|k| *k == "loop_suspected")
+            .count(),
+        3
+    );
+    t.eng.stop(&id, None).unwrap();
+}
+
+#[test]
+fn test_retry_clears_when_streaming_resumes_mid_turn() {
+    let t = T::new();
+    let id = busy(&t);
+    partial(&t, &id, "text", "First.");
+    t.eng.handle(&id, json!({"kind":"text","text":"First."}));
+    t.eng.handle(&id, json!({"kind":"retry","attempt":1}));
+    assert!(t.get(&id).retry.is_some());
+    partial(&t, &id, "text", "Back.");
+    assert!(t.get(&id).retry.is_none());
+    t.eng.stop(&id, None).unwrap();
+}
+
+#[test]
+fn test_tool_loop_requires_a_changed_result_to_recover() {
+    let t = T::new();
+    let id = busy(&t);
+    for i in 0..4 {
+        tool(&t, &id, &format!("t{i}"), "Bash:1");
+        result(&t, &id, &format!("t{i}"), "same", false);
+    }
+    assert!(t.get(&id).looping.is_some());
+    result(&t, &id, "unrelated", "child result", false);
+    tool(&t, &id, "next", "Bash:1");
+    assert!(t.get(&id).looping.is_some());
+    result(&t, &id, "next", "new result", false);
     assert!(t.get(&id).looping.is_none());
     t.eng.stop(&id, None).unwrap();
 }

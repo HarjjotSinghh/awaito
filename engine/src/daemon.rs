@@ -398,6 +398,11 @@ impl Daemon {
             && (!pid_alive(pid) || (st.parent_was_ppid && parent_of_self() != Some(pid)))
         {
             st.parent_gone = true;
+            // A dead parent's outstanding changes() request otherwise keeps an idle
+            // daemon alive for the entire long poll. Advance the cursor once without
+            // claiming a thread changed. Other clients can continue watching.
+            lock(&self.feed.st).rev += 1;
+            self.feed.cv.notify_all();
             st.last_active = now; // a restarted server gets the whole grace window to reconnect
             log(&format!(
                 "parent {pid} is gone; agents keep running, exit once idle for {} s",
@@ -505,6 +510,9 @@ impl Daemon {
                 "providerPolicy": crate::adapter::PROVIDER_POLICY.get().is_some(),
                 "agyWorkerPolicy": crate::adapter::PROVIDER_POLICY.get().is_some(),
             })),
+            // Same definition of live as idle_check, including pending approvals,
+            // background work and scheduled resumes. Never stop a turn for an update.
+            "update_status" => Ok(json!({"live": eng.live().len()})),
             "profiles_reload" => {
                 let guard = self.profiles.lock().unwrap_or_else(|e| e.into_inner());
                 let file = guard
@@ -529,9 +537,7 @@ impl Daemon {
                 Ok(json!({"names": names}))
             }
             "orchestration_route" => {
-                let adapter = eng
-                    .adapter(req_str(p, "agent")?)
-                    .ok_or_else(|| RpcError::new("unsupported", "Unknown adapter"))?;
+                let adapter = eng.adapter(req_str(p,"agent")?).ok_or_else(|| RpcError::new("unsupported","Unknown adapter"))?;
                 Ok(adapter.orchestration_route().unwrap_or(Value::Null))
             }
             "agents" => Ok(json!({"agents": eng.agents()})),
@@ -561,6 +567,10 @@ impl Daemon {
                 Ok(json!({"threads": list}))
             }
             "thread" => Ok(json!(eng.view(req_str(p, "id")?)?)),
+            "viewed_media" => {
+                let events = eng.events(req_str(p, "id")?, None, None)?;
+                Ok(json!({"views":crate::viewed_media::history(&events)}))
+            }
             "events" => {
                 let tid = req_str(p, "id")?;
                 let after = opt_i64(p, "after")?;
@@ -590,6 +600,21 @@ impl Daemon {
                     req_str(p, "project")?,
                     req_str(p, "prompt")?,
                     args,
+                )?;
+                Ok(rec_json(self, rec))
+            }
+            "switch_provider" => {
+                let rec = eng.switch_provider(
+                    req_str(p, "id")?,
+                    req_str(p, "from")?,
+                    req_str(p, "agent")?,
+                    req_str(p, "text")?,
+                    req_str(p, "updatedAt")?,
+                    SendArgs {
+                        model: opt_str(p, "model")?.map(String::from),
+                        effort: opt_str(p, "effort")?.map(String::from),
+                        ..SendArgs::default()
+                    },
                 )?;
                 Ok(rec_json(self, rec))
             }
@@ -689,7 +714,14 @@ impl Daemon {
                 Ok(json!({"counts": counts}))
             }
             "changes" => {
-                Ok(self.changes(opt_str(p, "cursor")?, opt_f64(p, "wait")?.unwrap_or(0.0)))
+                // A replacement UI may attach after the original parent died. It
+                // cannot trigger the one-time wake again, so bound subsequent
+                // polls on short-grace daemons. Do not change stream heartbeats.
+                let mut wait = opt_f64(p, "wait")?.unwrap_or(0.0);
+                if self.life.parent_grace <= 1.0 && self.parent_gone() {
+                    wait = wait.min(0.5);
+                }
+                Ok(self.changes(opt_str(p, "cursor")?, wait))
             }
             "shutdown" => Ok(json!({"ok": true})),
             "subscribe" => Err(bad(
@@ -1430,9 +1462,7 @@ fn saved_profiles(file: &Path) -> Result<Vec<Arc<dyn Adapter>>, RpcError> {
             ..Default::default()
         };
         let adapter = match p["provider"].as_str() {
-            Some("opencode") if p["args"] == json!(["acp", "--pure"]) => {
-                crate::AcpAdapter::named_opencode(id, cfg).lightweight(p["lightweight"] == true)
-            }
+            Some("opencode") if p["args"] == json!(["acp", "--pure"]) => crate::AcpAdapter::named_opencode(id, cfg).lightweight(p["lightweight"] == true),
             Some("gemini") if p["args"] == json!(["--acp"]) && p["resume"] == true => {
                 crate::AcpAdapter::gemini(id, cfg)
             }
@@ -1441,7 +1471,9 @@ fn saved_profiles(file: &Path) -> Result<Vec<Arc<dyn Adapter>>, RpcError> {
             {
                 crate::AcpAdapter::grok(id, cfg)
             }
-            Some("amp-acp") if p["args"] == json!([]) => crate::AcpAdapter::amp(id, cfg),
+            Some("amp-acp") if p["args"] == json!([]) => {
+                crate::AcpAdapter::amp(id, cfg)
+            }
             Some("fx")
                 if p["args"] == json!(["acp", "--permission-mode", "ask"])
                     && p["resume"] == true =>
@@ -1461,40 +1493,20 @@ fn saved_profiles(file: &Path) -> Result<Vec<Arc<dyn Adapter>>, RpcError> {
             {
                 crate::AcpAdapter::kiro(id, cfg)
             }
-            Some("pi-acp") if p["args"] == json!([]) => crate::AcpAdapter::pi(id, cfg),
-            Some("muse-code") if p["args"] == json!(["acp"]) => crate::AcpAdapter::muse(id, cfg),
-            Some("antigravity-acp") if p["args"] == json!(["acp"]) => AgyAdapter::named(id, cfg),
-            Some(provider)
-                if p["portable"] == true && crate::adapter_agy::portable_provider(provider) =>
-            {
-                let Some(args) = p["args"].as_array() else {
-                    continue;
-                };
-                if args.len() > 8
-                    || !args.iter().all(|a| {
-                        matches!(
-                            a.as_str(),
-                            Some(
-                                "acp"
-                                    | "--acp"
-                                    | "serve"
-                                    | "--stdio"
-                                    | "stdio"
-                                    | "--pure"
-                                    | "--experimental-acp"
-                                    | "agent"
-                                    | "--no-color"
-                            )
-                        )
-                    })
-                {
-                    continue;
-                }
+            Some("pi-acp") if p["args"] == json!([]) => {
+                crate::AcpAdapter::pi(id, cfg)
+            }
+            Some("muse-code") if p["args"] == json!(["acp"]) => {
+                crate::AcpAdapter::muse(id, cfg)
+            }
+            Some("antigravity-acp") if p["args"] == json!(["acp"]) => {
+                AgyAdapter::named(id, cfg)
+            }
+            Some(provider) if p["portable"] == true && crate::adapter_agy::portable_provider(provider) => {
+                let Some(args) = p["args"].as_array() else {continue};
+                if args.len()>8 || !args.iter().all(|a|matches!(a.as_str(), Some("acp"|"--acp"|"serve"|"--stdio"|"stdio"|"--pure"|"--experimental-acp"|"agent"|"--no-color"))){continue}
                 let mut cfg = cfg;
-                cfg.extra_args = args
-                    .iter()
-                    .filter_map(|x| x.as_str().map(String::from))
-                    .collect();
+                cfg.extra_args = args.iter().filter_map(|x| x.as_str().map(String::from)).collect();
                 crate::AcpAdapter::portable(id, cfg)
             }
             _ => continue,
@@ -1793,25 +1805,21 @@ mod codex_pick_tests {
     #[test]
     #[cfg(unix)]
     fn portable_registration_requires_a_tested_profile_and_narrow_flags() {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let mut row =
-            json!({"id":"acp-88","provider":"new-cli","path":"/bin/sh","args":["--stdio"]});
-        let load = |row: &Value| {
-            std::fs::write(file.path(), json!({"profiles":[row]}).to_string()).unwrap();
+        let file=tempfile::NamedTempFile::new().unwrap();
+        let mut row=json!({"id":"acp-88","provider":"new-cli","path":"/bin/sh","args":["--stdio"]});
+        let load=|row:&Value|{
+            std::fs::write(file.path(),json!({"profiles":[row]}).to_string()).unwrap();
             saved_profiles(file.path()).unwrap()
         };
         assert!(load(&row).is_empty());
-        row["portable"] = json!(true);
-        let a = load(&row);
-        assert_eq!(a[0].models()[0]["id"], "@default");
-        assert_eq!(
-            a[0].orchestration_route().unwrap()["args"],
-            json!(["--stdio"])
-        );
-        row["args"] = json!(["--unsafe"]);
+        row["portable"]=json!(true);
+        let a=load(&row);
+        assert_eq!(a[0].models()[0]["id"],"@default");
+        assert_eq!(a[0].orchestration_route().unwrap()["args"],json!(["--stdio"]));
+        row["args"]=json!(["--unsafe"]);
         assert!(load(&row).is_empty());
-        row["args"] = json!([]);
-        row["provider"] = json!("kiro");
+        row["args"]=json!([]);
+        row["provider"]=json!("kiro");
         assert!(load(&row).is_empty());
     }
 

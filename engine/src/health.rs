@@ -278,7 +278,7 @@ pub fn compactions(cur: Option<&Value>, ev: &Map<String, Value>, at: &str) -> Op
 }
 
 /// A compaction loop in `list` (record.compactions after the latest change), or None:
-/// - `refill`: two finished compactions within `COMPACT_LOOP_WINDOW` seconds where the second
+/// - `refill`: two automatic compactions this turn within `COMPACT_LOOP_WINDOW` seconds where the second
 ///   started with more than `COMPACT_LOOP_FILL` of the window in use;
 /// - `per_turn`: `COMPACT_LOOP_PER_TURN` automatic compactions since `turn_start`.
 ///
@@ -289,31 +289,30 @@ pub fn compact_loop(
     turn_start: Option<f64>,
     parse: impl Fn(&str) -> Option<f64>,
 ) -> Option<Value> {
-    let done: Vec<&Value> = list
-        .as_array()?
-        .iter()
-        .filter(|c| c.get("state").and_then(Value::as_str) == Some("done"))
-        .collect();
+    let entries = list.as_array()?;
+    let latest = entries.last()?;
     let at = |c: &Value| c.get("at").and_then(Value::as_str).and_then(&parse);
+    let automatic = |c: &Value| {
+        c["state"] == "done"
+            && c["trigger"] != "manual"
+            && c.get("turn") == latest.get("turn")
+            && turn_start.is_none_or(|start| at(c).is_some_and(|t| t >= start))
+    };
+    // A running, failed or manual compaction cannot retrigger an old warning.
+    if !automatic(latest) {
+        return None;
+    }
+    let done: Vec<_> = entries.iter().filter(|c| automatic(c)).collect();
     if let [.., a, b] = done.as_slice()
         && let (Some(ta), Some(tb)) = (at(a), at(b))
-        && tb - ta <= COMPACT_LOOP_WINDOW
+        && (0.0..=COMPACT_LOOP_WINDOW).contains(&(tb - ta))
         && let Some(before) = b.get("before").and_then(Value::as_u64)
         && fill(before, window) > COMPACT_LOOP_FILL
     {
         return Some(json!({"kind": "compact", "rule": "refill", "count": 2}));
     }
-    if let Some(start) = turn_start {
-        let n = done
-            .iter()
-            .filter(|c| {
-                c.get("trigger").and_then(Value::as_str) != Some("manual")
-                    && at(c).is_some_and(|t| t >= start)
-            })
-            .count();
-        if n >= COMPACT_LOOP_PER_TURN {
-            return Some(json!({"kind": "compact", "rule": "per_turn", "count": n}));
-        }
+    if turn_start.is_some() && done.len() >= COMPACT_LOOP_PER_TURN {
+        return Some(json!({"kind": "compact", "rule": "per_turn", "count": done.len()}));
     }
     None
 }
@@ -378,6 +377,13 @@ impl Loops {
         });
         while self.calls.len() > LOOP_DENSE_WINDOW.max(LOOP_REPEAT).max(LOOP_ALTERNATION) {
             self.calls.pop_front();
+        }
+    }
+
+    /// Refine an existing call in place when a provider supplies its input late.
+    pub fn refine(&mut self, id: &str, sig: &str) {
+        if let Some(call) = self.calls.iter_mut().rev().find(|c| c.id == id) {
+            call.sig = sig.into();
         }
     }
 
@@ -578,6 +584,29 @@ mod tests {
 
     fn secs(s: &str) -> Option<f64> {
         s.parse().ok()
+    }
+
+    #[test]
+    fn refill_requires_two_automatic_compactions_in_the_current_turn() {
+        let mut list = json!([
+            {"state":"done", "at":"1000", "before":199032, "after":84394},
+            {"state":"done", "at":"1370", "before":200165, "after":84441}
+        ]);
+        let detect = |l: &Value| compact_loop(l, 258_400, Some(1230.0), secs);
+        assert!(detect(&list).is_none());
+        list[0]["at"] = json!("1230");
+        list[0]["trigger"] = json!("manual");
+        assert!(detect(&list).is_none());
+        list[0]["trigger"] = json!("auto");
+        assert_eq!(detect(&list).unwrap()["rule"], "refill");
+        list[1]["trigger"] = json!("manual");
+        assert!(detect(&list).is_none());
+        list[1]["trigger"] = json!("auto");
+        list[0]["turn"] = json!(1);
+        list[1]["turn"] = json!(2);
+        assert!(detect(&list).is_none());
+        list[0]["turn"] = json!(2);
+        assert_eq!(detect(&list).unwrap()["rule"], "refill");
     }
 
     #[test]

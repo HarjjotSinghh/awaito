@@ -834,7 +834,7 @@ impl ThreadStore {
         fs::remove_file(self.root.join(".shutdown")).is_ok()
     }
 
-    fn write(&self, rec: &Record) -> Result<(), StoreError> {
+    pub(crate) fn write(&self, rec: &Record) -> Result<(), StoreError> {
         self.mkroot()?;
         write_atomic(&self.path(&rec.id, ".json")?, &to_pretty_ascii(rec))?;
         self.changed(&rec.id);
@@ -1272,6 +1272,14 @@ impl ThreadStore {
     /// The highest seq in the newest event file that has one. Lines are appended under the lock with
     /// seq = last + 1, so the last line that carries a seq holds the highest one.
     pub fn last_seq(&self, tid: &str) -> Result<i64, StoreError> {
+        let live = self.path(tid, ".jsonl")?;
+        let live_size = fs::metadata(&live).map(|m| m.len()).unwrap_or(0);
+        if live_size > 0
+            && let Some((s, last)) = lock(&self.seq).get(tid).copied()
+            && s == live_size
+        {
+            return Ok(last);
+        }
         for path in self.files(tid)?.iter().rev() {
             let Ok(bytes) = fs::read(path) else { continue };
             let text = String::from_utf8_lossy(&bytes);
@@ -1286,6 +1294,9 @@ impl ThreadStore {
                         .and_then(int_seq)
                 });
             if let Some(s) = found {
+                if live_size > 0 {
+                    lock(&self.seq).insert(tid.into(), (live_size, s));
+                }
                 return Ok(s);
             }
         }
@@ -1354,20 +1365,43 @@ impl ThreadStore {
         limit: Option<usize>,
         after_seq: Option<i64>,
     ) -> Result<Vec<Value>, StoreError> {
+        let cap = limit.filter(|n| *n > 0);
+        if let Some(after) = after_seq
+            && after >= self.last_seq(tid)?
+        {
+            return Ok(vec![]);
+        }
+        if after_seq.is_some() || cap.is_some() {
+            let mut rev = vec![];
+            'files: for path in self.files(tid)?.iter().rev() {
+                let Ok(bytes) = fs::read(path) else { continue };
+                let text = String::from_utf8_lossy(&bytes);
+                for ln in text.lines().rev() {
+                    let Ok(ev) = serde_json::from_str::<Value>(ln) else {
+                        continue;
+                    };
+                    if !ev.is_object() {
+                        continue;
+                    }
+                    if let Some(after) = after_seq {
+                        match int_seq(&ev) {
+                            Some(s) if s > after => {}
+                            Some(_) => break 'files,
+                            None => continue,
+                        }
+                    }
+                    rev.push(ev);
+                    if cap.is_some_and(|n| rev.len() >= n) {
+                        break 'files;
+                    }
+                }
+            }
+            rev.reverse();
+            return Ok(rev);
+        }
         let mut out = vec![];
         for path in self.files(tid)? {
-            let evs = read_events(&path);
-            match after_seq {
-                Some(after) => out.extend(
-                    evs.into_iter()
-                        .filter(|e| int_seq(e).is_some_and(|s| s > after)),
-                ),
-                None => out.extend(evs),
-            }
-        }
-        if let Some(n) = limit.filter(|n| *n > 0) {
-            let skip = out.len().saturating_sub(n);
-            out.drain(..skip);
+            out.extend(read_events(&path));
         }
         Ok(out)
     }
