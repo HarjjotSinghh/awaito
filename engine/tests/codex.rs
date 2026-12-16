@@ -284,6 +284,25 @@ fn stop_then_send_resumes_the_thread() {
 }
 
 #[test]
+fn steer_before_session_joins_the_first_turn_once() {
+    let c = C::new();
+    std::fs::write(c.b.root.path().join("delay-thread"), "").unwrap();
+    let r = c.start("count to 300", StartArgs::default());
+    assert_eq!(r.status, Status::Starting);
+    assert!(r.session.is_none());
+    let args = SendArgs::default().mode(SendMode::Steer);
+    c.eng.send(&r.id, "clarify", args).unwrap();
+    assert!(until(|| !c.calls("turn/steer").is_empty(), 5.0));
+    let sent = c.calls("turn/steer");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["input"][0]["text"], "clarify");
+    assert_eq!(sent[0]["expectedTurnId"], "01a22f66-3a1a-7b02-b7f3-b48d279016ff");
+    assert_eq!(c.calls("turn/start").len(), 1);
+    c.eng.stop(&r.id, None).unwrap();
+    c.wait(&r.id);
+}
+
+#[test]
 fn steer_folds_into_the_running_turn() {
     let c = C::new();
     let r = c.start("count to 300", StartArgs::default());

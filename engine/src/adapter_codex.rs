@@ -2235,6 +2235,10 @@ impl Fork for CodexAdapter {
 }
 
 impl Steer for CodexAdapter {
+    fn can_steer_during_startup(&self) -> bool {
+        true
+    }
+
     /// `turn/steer` folds the text into the running turn (no new turn, no extra `finished`).
     fn steer(&self, spec: RunSpec, _emit: Emit) -> Result<(), AdapterError> {
         let p = self
@@ -2242,9 +2246,9 @@ impl Steer for CodexAdapter {
             .filter(|p| p.alive())
             .ok_or_else(|| AdapterError::failed("no running codex turn to steer"))?;
         let mut st = lock(&p.st);
-        // Each scoped turn gets a new child. A steer can arrive while it
-        // verifies the account. Wait for this child's ID without holding st.
-        if st.turn && st.turn_id.is_none() && st.expected_account.is_some() {
+        // The worker can still be verifying its account. Wait on this child,
+        // then check that its turn is still active before sending anything.
+        if st.turn && st.turn_id.is_none() && !p.first_turn.is_set() {
             drop(st);
             p.first_turn.wait(10.0);
             st = lock(&p.st);

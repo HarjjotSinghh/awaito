@@ -780,3 +780,15 @@ fn set_project_answers_over_the_socket() {
         "not_found"
     );
 }
+
+#[test]
+fn steer_after_completion_never_launches_another_turn() {
+    let d = Daemon::new();
+    let mut c = d.conn();
+    let id = d.start(&mut c, "original");
+    let before = c.status_until(&id, "idle");
+    assert_eq!(c.err_code("steer", json!({"id":id,"text":"late"})), "bad_request");
+    let after = c.ok("thread", json!({"id":id}));
+    assert_eq!(after["turns"], before["turns"]);
+    assert_eq!(after["lastUser"], "original");
+}

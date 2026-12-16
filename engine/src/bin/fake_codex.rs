@@ -189,6 +189,9 @@ fn main() {
                 let result = match m {
                     "initialize" => json!({"userAgent": "codex_fake/0.172.0", "codexHome": home}),
                     "thread/start" | "thread/resume" => {
+                        if std::path::Path::new(&home).join("delay-thread").exists() {
+                            std::thread::sleep(std::time::Duration::from_millis(450));
+                        }
                         if let Some(x) = params.get("model").and_then(Value::as_str) {
                             model = x.to_string();
                         }

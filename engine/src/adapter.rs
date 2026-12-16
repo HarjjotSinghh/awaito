@@ -323,6 +323,11 @@ pub trait Adapter: Send + Sync {
 
 /// Fold text into the running turn. No new turn, no extra `finished`.
 pub trait Steer: Send + Sync {
+    /// An adapter opting in must wait for the original turn and never start a new one.
+    fn can_steer_during_startup(&self) -> bool {
+        false
+    }
+
     fn steer(&self, spec: RunSpec, emit: Emit) -> Result<(), AdapterError>;
 }
 

@@ -1468,6 +1468,10 @@ impl Engine {
         let between = rec.status == Status::Waiting
             && lock(&self.0.mu).pending.get(tid).copied().unwrap_or(0) == 0;
         let busy = rec.status.is_busy() && !between;
+        // A late clarification is never permission to start another turn.
+        if args.mode == Some(SendMode::Steer) && !busy {
+            return Err(bad_request("no active turn to steer"));
+        }
         let mode = if busy {
             args.mode.or(caps.default_send_mode)
         } else {
@@ -1484,10 +1488,13 @@ impl Engine {
         }
         // a transcript fork's first turn starts a fresh session; the conversation goes with it
         let fresh = !busy && transcript_pending(&rec);
-        if rec.session.as_deref().is_none_or(str::is_empty)
-            && !fresh
-            && !(rec.status == Status::Starting && mode == Some(SendMode::Queue))
-        {
+        let starting = rec.status == Status::Starting
+            && match mode {
+                Some(SendMode::Queue) => true,
+                Some(SendMode::Steer) => a.steerer().is_some_and(|s| s.can_steer_during_startup()),
+                _ => false,
+            };
+        if rec.session.as_deref().is_none_or(str::is_empty) && !fresh && !starting {
             return Err(bad_request("thread has no agent session to continue"));
         }
         let mut free = vec![
