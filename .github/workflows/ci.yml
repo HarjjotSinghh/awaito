@@ -13,21 +13,21 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: cargo test --workspace
   windows:
     # The engine daemon has no Windows transport yet (named pipe, see engine/src/daemon.rs), so its tests are
     # Unix-only. On Windows: the CLI crates are tested and the engine must still build.
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: cargo test -p awaito-sessions -p awaito-card -p awaito-cli
       - run: cargo build -p awaito-engine
   no-limits:
     # The open-source app never carries limits, seat caps or locked features.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Fail on licence gates in source
         run: |
           if grep -rnEi 'license_key|licence_key|seat_(limit|cap|count)|entitlement|plan_tier|is_pro\b|require_pro' crates engine --include='*.rs'; then
