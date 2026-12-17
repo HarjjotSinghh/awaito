@@ -1020,16 +1020,62 @@ fn rerun_of(segs: &[String], idx: usize) -> Option<String> {
     if py_search(r"\s-[ce]\s+CODE\b", seg) {
         return None;
     }
-    let mut parts: Vec<&str> = segs[..idx]
+    // `cd`, `export` and plain `VAR=value` segments before the check always come along
+    let mut keep: Vec<bool> = segs[..idx]
         .iter()
-        .filter(|p| {
+        .map(|p| {
             let ws = shell_words(p);
             ws.first().is_some_and(|f| f == "cd" || f == "export") || (!ws.is_empty() && ws.iter().all(|t| ASSIGN.is_match(t)))
         })
-        .map(String::as_str)
         .collect();
+    // every variable the kept text expands must be set by a kept segment or by the environment; pull in the
+    // segment that sets it (even `B=$(ls -d ...)`), and give up when nothing in this command sets it
+    loop {
+        let mut need: BTreeSet<String> = vars_used(seg);
+        for (j, p) in segs[..idx].iter().enumerate() {
+            if keep[j] {
+                need.extend(vars_used(p));
+            }
+        }
+        let set: HashSet<String> =
+            segs[..idx].iter().enumerate().filter(|(j, _)| keep[*j]).flat_map(|(_, p)| assigned(p)).collect();
+        let missing: Vec<String> = need.into_iter().filter(|v| !KNOWN_ENV.contains(&v.as_str()) && !set.contains(v)).collect();
+        let Some(v) = missing.first() else { break };
+        let j = (0..idx).rev().find(|&j| assigned(&segs[j]).contains(v))?;
+        if word(&segs[j]) == "for" || keep[j] {
+            return None; // a loop variable, or a value the kept text cannot supply
+        }
+        keep[j] = true;
+    }
+    let mut parts: Vec<&str> = segs[..idx].iter().enumerate().filter(|(j, _)| keep[*j]).map(|(_, p)| p.as_str()).collect();
     parts.push(seg.as_str());
     Some(parts.join(" && "))
+}
+
+/// Variables the environment supplies, so a rerun may use them without setting them.
+const KNOWN_ENV: &[&str] = &["HOME", "PATH", "USER", "PWD", "OLDPWD", "TMPDIR", "SHELL", "LANG"];
+
+re!(VAR_REF, r"\$\{?([A-Za-z_][A-Za-z0-9_]*)");
+re!(SINGLE_QUOTED, r"'[^']*'");
+
+/// Variables a segment expands (`$B`, `${B}`); text in single quotes is not expanded, so it is skipped.
+fn vars_used(seg: &str) -> BTreeSet<String> {
+    let bare = SINGLE_QUOTED.replace_all(seg, "''");
+    VAR_REF.captures_iter(&bare).map(|c| c[1].to_string()).collect()
+}
+
+/// Variables a segment sets: leading `NAME=...` words, `export NAME=...`, or the variable of `for NAME in`.
+fn assigned(seg: &str) -> Vec<String> {
+    let ws = shell_words(seg);
+    let mut it = ws.iter().peekable();
+    if it.peek().is_some_and(|w| *w == "for" || *w == "select") {
+        it.next();
+        return it.next().map(|n| vec![n.clone()]).unwrap_or_default();
+    }
+    if it.peek().is_some_and(|w| *w == "export") {
+        it.next();
+    }
+    it.take_while(|w| ASSIGN.is_match(w)).filter_map(|w| w.split('=').next().map(String::from)).collect()
 }
 
 /// The command as shown on a card row: leading `VAR=value` words dropped so the check itself fits.

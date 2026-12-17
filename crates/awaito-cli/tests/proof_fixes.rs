@@ -198,3 +198,24 @@ fn script_checks_are_named_by_file() {
     let e = build(&session(vec![run("node app/tests/engine-views.js", Some(0), "2026-12-04T14:10:00Z")], None), None, git_info(), Vec::new());
     assert_eq!(e.ran[0].name, "Tests · engine-views.js");
 }
+
+#[test]
+fn rerun_keeps_the_assignments_its_variables_need() {
+    let r = |c: &str| command_check(c, &[]).and_then(|m| m.rerun);
+    // a value from command substitution is kept when the check uses it
+    assert_eq!(
+        r("B=$(ls -d /tmp/c/*/X.app) && echo $B && /usr/bin/codesign --verify --strict \"$B\"; sleep 1").as_deref(),
+        Some("B=$(ls -d /tmp/c/*/X.app) && /usr/bin/codesign --verify --strict \"$B\"")
+    );
+    // nothing in the command sets $B (it came from an earlier shell): no rerun rather than a broken one
+    assert_eq!(r("cd /r && export PATH=\"$HOME/.cargo/bin:$PATH\" && /usr/bin/codesign --verify --strict \"$B\"; sleep 1"), None);
+    // a chain: the check uses $APP, which is built from $DIR
+    assert_eq!(
+        r("DIR=$(mktemp -d) && APP=\"$DIR/X.app\" && ls && codesign --verify --strict \"$APP\"").as_deref(),
+        Some("DIR=$(mktemp -d) && APP=\"$DIR/X.app\" && codesign --verify --strict \"$APP\"")
+    );
+    // single-quoted text is the inner shell's business
+    assert!(r("agent-browser-mcp --script -- sh -c 'STAVELL_CHROMIUM=$AGENT_BROWSER_EXECUTABLE node app/tests/a.js'").is_some());
+    // HOME and PATH come from the environment
+    assert!(r("PATH=$HOME/.cargo/bin:$PATH cargo test --quiet").is_some());
+}
