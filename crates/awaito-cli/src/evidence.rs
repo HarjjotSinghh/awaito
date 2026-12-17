@@ -217,6 +217,7 @@ impl HandoffEvidence {
                     timestamp: s(&e.at),
                     origin: e.origin.clone(),
                     ci_status: s(&e.ci),
+                    run_count: e.runs,
                 })
                 .collect(),
             agent_says: self.agent_says.clone(),
@@ -1599,8 +1600,23 @@ pub fn check_identity(shown: &str) -> String {
             i += if bare { 2 } else { 1 };
             continue;
         }
+        if out.is_empty() && t == "timeout" {
+            // `timeout 300 cmd`: skip its options and duration
+            i += 1;
+            while i < toks.len() && (toks[i].starts_with('-') || toks[i].starts_with(|c: char| c.is_ascii_digit())) {
+                i += 1;
+            }
+            continue;
+        }
         out.push(t);
         i += 1;
+    }
+    // a launcher in front (`agent-browser-mcp --script -- node t.js`): the check is what follows `--`
+    if let Some(at) = out.iter().position(|t| *t == "--") {
+        let rest = out[at + 1..].join(" ");
+        if classify_segment(&rest).is_some() && classify_segment(&out[..at].join(" ")).is_none() {
+            return check_identity(&rest);
+        }
     }
     out.join(" ")
 }

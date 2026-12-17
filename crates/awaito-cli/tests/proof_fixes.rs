@@ -63,6 +63,9 @@ fn identity_ignores_env_redirects_and_pipes() {
     assert_eq!(a, "cargo test --quiet");
     assert_eq!(a, b);
     assert_eq!(a, c);
+    assert_eq!(check_identity("timeout 300 node app/tests/a.js 2>&1"), "node app/tests/a.js");
+    assert_eq!(check_identity("agent-browser-mcp --script -- node app/tests/a.js | tail"), "node app/tests/a.js");
+    assert_eq!(check_identity("cargo test -- --nocapture"), "cargo test -- --nocapture");
 }
 
 #[test]

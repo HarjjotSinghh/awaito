@@ -113,6 +113,8 @@ pub struct UnverifiedCheck {
     /// local | ci | git. "git" renders only the reason; "ci" renders `<label>: <ci_status>, but <reason>`.
     pub origin: String,
     pub ci_status: String,
+    /// How many times it ran; 0 and 1 both mean once.
+    pub run_count: u32,
 }
 
 /// A check the repo expects that did not run ("Not run" section).
