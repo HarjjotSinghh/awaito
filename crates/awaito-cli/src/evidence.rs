@@ -168,6 +168,10 @@ pub struct HandoffEvidence {
     pub session_id: Option<String>,
     pub session_path: Option<String>,
     pub expected: Vec<ExpectedCheck>,
+    /// The session only read: no edits, no changed files since it started, no command that writes, no
+    /// check run and no PR. Its repo's checks are not listed as Not run, since nothing changed for them
+    /// to check.
+    pub read_only: bool,
 }
 
 impl HandoffEvidence {
@@ -918,7 +922,9 @@ pub fn classify_segment(segment: &str) -> Option<&'static str> {
     if NODE_TEST.is_match(segment) {
         return Some("test");
     }
-    let kind = KIND_PATTERNS.iter().find(|(_, pat)| py_search(pat, segment)).map(|(kind, _)| *kind)?;
+    let Some(kind) = KIND_PATTERNS.iter().find(|(_, pat)| py_search(pat, segment)).map(|(kind, _)| *kind) else {
+        return wrapper_kind(segment);
+    };
     // `verify`/`smoke` as a word, flag (`--verify`) or test name (`ui.sh app-smoke`), not the end of a folder
     // name in a path such as `/tmp/shadcn-smoke/x`
     let in_name = |at: usize| {
@@ -935,6 +941,68 @@ pub fn classify_segment(segment: &str) -> Option<&'static str> {
     }
     Some(kind)
 }
+
+/// `bash "$Q/ui.sh" a b`, `python3 -I tools/local-engine.py --test`, `./run.sh`: a script run directly, as
+/// (script path, its arguments). None for anything else.
+fn script_run(segment: &str) -> Option<(String, Vec<String>)> {
+    // `bash "$Q/ui.sh"`: the words keep their quotes
+    let mut ws: Vec<String> =
+        shell_words(segment).into_iter().map(|w| w.trim_matches(|c| c == '"' || c == '\'').to_string()).collect();
+    let is_env = |w: &str| {
+        w.split_once('=').is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+    };
+    while ws.first().is_some_and(|w| PREFIX_WORDS.contains(&w.as_str()) || is_env(w)) {
+        ws.remove(0);
+    }
+    let first = ws.first()?.clone();
+    let base = first.rsplit('/').next().unwrap_or(&first);
+    let interp = matches!(
+        base,
+        "bash" | "sh" | "zsh" | "dash" | "python" | "python3" | "node" | "bun" | "deno" | "tsx" | "ruby" | "perl"
+    );
+    let rest: Vec<String> =
+        if interp { ws[1..].iter().skip_while(|w| w.starts_with('-')).cloned().collect() } else { ws };
+    let script = rest.first()?.clone();
+    (SCRIPT_EXT.is_match(&script) && (interp || script.contains('/'))).then(|| (script, rest[1..].to_vec()))
+}
+
+/// A test wrapper by its own words: a `--test`-style argument, a name such as `run-tests.sh` or `qa.py`, or
+/// a script kept in a tests folder. `ui.sh engine-views` says none of that; its output may (`checks_in`).
+fn wrapper_kind(segment: &str) -> Option<&'static str> {
+    let (script, args) = script_run(segment)?;
+    let file = script.rsplit('/').next().unwrap_or(&script);
+    let stem = file.split('.').next().unwrap_or(file);
+    let in_tests = script.split('/').rev().skip(1).any(|d| matches!(d, "tests" | "test" | "__tests__" | "qa" | "e2e"));
+    (args.iter().any(|a| TEST_ARGS.contains(&a.as_str())) || TESTISH_NAME.is_match(stem) || in_tests).then_some("test")
+}
+
+const TEST_ARGS: &[&str] = &["--test", "--tests", "test", "tests", "--selftest", "--self-test", "--e2e", "--smoke", "--verify"];
+re!(SCRIPT_EXT, r"\.(?:sh|bash|zsh|py|[cm]?js|ts|rb|pl)$");
+re!(TESTISH_NAME, r"(?i)(?:^|[-_.])(?:tests?|qa|e2e|smoke|verify|selftest)(?:$|[-_.])");
+// what a test runner prints: `PASS x`, `not ok 3`, `12 passed`, `test result: ok`
+re!(
+    REPORT,
+    r"(?m)^\s*(?:PASS|FAIL|FAILED)\b|^not ok \d|^ok \d+ |\b\d+ (?:tests? )?(?:passed|failed|passing|failing)\b|\btest result:"
+);
+
+/// Output that reports failures even though the command exited 0: a script that catches its own
+/// failures (`FAILED`, `not ok 3`, `2 failed`), which an exit code of 0 does not prove passed.
+pub fn printed_failure(output: &str) -> bool {
+    output.lines().any(|l| {
+        let t = l.trim_start();
+        if t.starts_with("not ok ") || t.starts_with("FAIL ") || t == "FAIL" || l.contains("test result: FAILED") {
+            return true;
+        }
+        if FAILED_COUNT.is_match(l) {
+            return true;
+        }
+        // `FAILED` alone, except a zero count such as `FAILED: 0` or `failed=0`
+        FAILED_WORD.find_iter(l).any(|m| !ZERO_AFTER.is_match(&l[m.end()..]))
+    })
+}
+re!(FAILED_COUNT, r"\b[1-9][0-9]* (?:tests? |checks? |specs? )?(?:failed|failing|failures?)\b");
+re!(FAILED_WORD, r"\bFAILED\b");
+re!(ZERO_AFTER, r"^\s*[:=]?\s*0\b");
 
 // `command -v ruff`, `type cargo`, `hash node`: asks whether a tool exists, runs nothing
 re!(LOOKUP, r"^\s*(?:command\s+-[vV]|type|hash|which)\b");
@@ -988,6 +1056,12 @@ pub fn command_check<'a>(command: &str, expected: &'a [ExpectedCheck]) -> Option
 
 /// Every check a command runs, in order: `tsc --noEmit | tail; eslint src | tail; vitest run` gives three.
 pub fn command_checks<'a>(command: &str, expected: &'a [ExpectedCheck]) -> Vec<CheckMatch<'a>> {
+    checks_in(command, expected, false)
+}
+
+/// [`command_checks`], knowing whether the output reads like a test report: then a script run directly
+/// (`bash "$Q/ui.sh" engine-views`) counts as a test even when nothing in its name says so.
+pub fn checks_in<'a>(command: &str, expected: &'a [ExpectedCheck], report: bool) -> Vec<CheckMatch<'a>> {
     let command = clean_command(command);
     let (segs, ops) = shell_split_ops(&command);
     let mut hits: Vec<(String, Option<&'a ExpectedCheck>, usize, Option<CheckMatch<'a>>)> = Vec::new();
@@ -996,7 +1070,7 @@ pub fn command_checks<'a>(command: &str, expected: &'a [ExpectedCheck]) -> Vec<C
             continue;
         }
         if let Some(inner) = shell_c_inner(seg).filter(|t| t.trim() != command.trim()) {
-            let inner = command_checks(&inner, expected);
+            let inner = checks_in(&inner, expected, report);
             if !inner.is_empty() {
                 hits.extend(inner.into_iter().map(|m| (m.kind.clone(), m.expected, i, Some(m))));
                 continue;
@@ -1005,7 +1079,9 @@ pub fn command_checks<'a>(command: &str, expected: &'a [ExpectedCheck]) -> Vec<C
         let exp = expected.iter().find(|e| e.kind != "preview" && e.matches(seg));
         let kind = match exp {
             Some(e) => Some(e.kind.clone()),
-            None => classify_segment(seg).map(String::from),
+            None => classify_segment(seg)
+                .or_else(|| (report && script_run(seg).is_some()).then_some("test"))
+                .map(String::from),
         };
         if let Some(kind) = kind.filter(|k| !k.is_empty()) {
             hits.push((kind, exp, i, None));
@@ -2263,12 +2339,16 @@ pub fn build_evidence_with(
     let expected = expected.unwrap_or_else(|| detect_expected_checks(&root, pr));
     let generated = now.filter(|n| !n.is_empty()).map(String::from).unwrap_or_else(now_iso);
     let (edit_at, edit_source) = effective_last_edit(session, &git, &root, &root);
+    let read_only = edit_at.is_none()
+        && session.is_some_and(|s| {
+            s.edits.is_empty() && nonempty(&s.last_edit_at).is_none() && !s.commands.iter().any(|c| writes(&c.command))
+        });
 
     // One entry per check a command ran: a loop body counts once per loop value, and a command running
     // several checks (`tsc | tail; eslint src; vitest run`) gives one entry per check.
     let mut found: Vec<(CommandRun, CheckMatch, String, Option<String>, String, String)> = Vec::new();
     for c in session.map(|s| s.commands.as_slice()).unwrap_or(&[]) {
-        let all = command_checks(&c.command, &expected);
+        let all = checks_in(&c.command, &expected, REPORT.is_match(&c.output_excerpt));
         // `check; echo "EXIT=$?"` prints each check's own code: the n-th check with a prefix reads the n-th
         // printed code, and only when the counts agree (a cut-off output says nothing)
         let mut seen: HashMap<String, usize> = HashMap::new();
@@ -2289,6 +2369,9 @@ pub fn build_evidence_with(
             }
             if m.ok_if_zero && run.exit_code == Some(0) && run.status != CommandStatus::Unknown {
                 m.note = None;
+            }
+            if run.exit_code == Some(0) && printed_failure(&c.output_excerpt) {
+                m.note = Some("it printed a failure but exited 0, so the exit code proves nothing".into());
             }
             let variants = if m.each.is_empty() { vec![(m.shown.clone(), m.rerun.clone())] } else { m.each.clone() };
             for (shown, rerun) in variants {
@@ -2332,6 +2415,8 @@ pub fn build_evidence_with(
         });
         groups[gi].runs.push((c, m.note.clone(), shown.clone(), rerun.clone()));
     }
+    // a session that ran checks, or has a PR, is checking a change: its unrun checks still count
+    let read_only = read_only && groups.is_empty() && pr.is_none();
 
     let mut ran: Vec<CheckEntry> = Vec::new();
     let mut unverified: Vec<CheckEntry> = Vec::new();
@@ -2513,6 +2598,10 @@ pub fn build_evidence_with(
         });
     }
 
+    if read_only {
+        not_run.clear();
+    }
+
     if head_mismatch {
         unverified.insert(
             0,
@@ -2586,5 +2675,25 @@ pub fn build_evidence_with(
         session_path: session.map(|s| s.path.clone()),
         git,
         expected,
+        read_only,
     }
 }
+
+/// A command that may change files: git history moves, in-place edits, file tools, installs, or output
+/// redirected into a file outside the temp folders. False positives only keep the old Not run list.
+pub fn writes(command: &str) -> bool {
+    WRITES.is_match(command)
+        || FILE_REDIRECT.captures_iter(command).any(|c| {
+            let to = c[1].trim_matches(['"', '\'']);
+            !["/dev/", "/tmp/", "/private/tmp/", "/var/folders/", "$TMPDIR", "${TMPDIR"].iter().any(|t| to.starts_with(t))
+        })
+}
+re!(
+    WRITES,
+    concat!(
+        r"\bgit\s+(?:-C\s+\S+\s+)?(?:commit|merge|rebase|cherry-pick|am|apply|pull|reset|revert|restore|switch|checkout|stash|mv|rm)\b",
+        r"|\bsed\s+(?:-\S+\s+)*-i|\bperl\s+-\S*i|\b(?:tee|mv|cp|rm|patch|touch|ln|truncate|apply_patch)\s",
+        r"|\b(?:npm|pnpm|yarn|bun|cargo|pip3?|uv)\s+(?:install|add|i|remove|update)\b"
+    )
+);
+re!(FILE_REDIRECT, r#"(?:^|[^0-9&>])>>?\s*("[^"]+"|'[^']+'|[^\s&|;)]+)"#);
