@@ -96,6 +96,8 @@ pub struct RanCheck {
     pub ci_status: String,
     /// How many times it ran; 0 and 1 both mean once.
     pub run_count: u32,
+    /// A command that runs this check again on its own; "" when it cannot run alone.
+    pub rerun: String,
     /// local | ci. "ci" means the result comes only from CI ("not run locally").
     pub origin: String,
 }
@@ -115,6 +117,8 @@ pub struct UnverifiedCheck {
     pub ci_status: String,
     /// How many times it ran; 0 and 1 both mean once.
     pub run_count: u32,
+    /// A command that runs this check again on its own; "" when it cannot run alone.
+    pub rerun: String,
 }
 
 /// A check the repo expects that did not run ("Not run" section).

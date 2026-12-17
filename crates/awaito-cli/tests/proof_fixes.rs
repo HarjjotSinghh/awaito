@@ -3,7 +3,7 @@
 
 mod common;
 
-use awaito_cli::evidence::{check_identity, command_check};
+use awaito_cli::evidence::{check_identity, command_check, covers, display_command, script_gone};
 use awaito_sessions::parse_claude_session;
 use common::*;
 
@@ -122,4 +122,72 @@ fn claims_come_from_the_latest_turn_with_claims() {
     let rec = parse_claude_session(&p).unwrap();
     let says: Vec<&str> = rec.claims.iter().map(|c| c.text.as_str()).collect();
     assert_eq!(says, ["Fixed the footer."]);
+}
+
+#[test]
+fn rows_show_the_check_and_rerun_runs_it_alone() {
+    let c = "cd /repo && B=/tmp/x.app && agent-browser-mcp --script -- sh -c 'STAVELL_CHROMIUM=$X node app/tests/proof-card.js' > /tmp/r.log 2>&1; echo exit=$?";
+    let m = command_check(c, &[]).unwrap();
+    assert_eq!(
+        m.rerun.as_deref(),
+        Some("cd /repo && B=/tmp/x.app && agent-browser-mcp --script -- sh -c 'STAVELL_CHROMIUM=$X node app/tests/proof-card.js' > /tmp/r.log 2>&1")
+    );
+    assert_eq!(display_command(&m.shown), "node app/tests/proof-card.js");
+    assert_eq!(display_command("STV_SHOTS='/a/Stavell QA' X=1 node t.js"), "node t.js");
+    let loop_body = command_check("for t in a b; do node app/tests/$t.js; done", &[]).unwrap();
+    assert_eq!(loop_body.rerun, None);
+}
+
+#[test]
+fn quoted_variables_with_spaces_do_not_split_the_identity() {
+    assert_eq!(check_identity("STV_SHOTS='/Users/h/Movies/Stavell QA/m1' STAVELL_CHROMIUM=$X node app/tests/proof-card.js"), "node app/tests/proof-card.js");
+}
+
+#[test]
+fn gone_scripts_are_detected() {
+    let tmp = tempfile::tempdir().unwrap();
+    write(tmp.path(), "app/tests/kept.js", "");
+    write(tmp.path(), "Cargo.toml", "[workspace]");
+    write(tmp.path(), "crates/cli/tests/kept_rs.rs", "");
+    assert!(!script_gone("node app/tests/kept.js", tmp.path()));
+    assert!(script_gone("node app/tests/zz-measure.js", tmp.path()));
+    assert!(!script_gone("cargo test -p cli --test kept_rs", tmp.path()));
+    assert!(script_gone("cargo test -p cli --test zz_probe -- --nocapture", tmp.path()));
+    assert!(!script_gone("node app/tests/$t.js", tmp.path()));
+    assert!(!script_gone("node app/tests/zz.js", &tmp.path().join("missing")));
+}
+
+#[test]
+fn wider_runs_cover_narrower_ones() {
+    assert!(covers("cargo test --quiet", "cargo test --lib proof"));
+    assert!(covers("cargo test --quiet", "cargo test --test proof_card live -- --ignored --nocapture"));
+    assert!(covers("cargo clippy --all-targets", "cargo clippy --quiet"));
+    assert!(covers("cargo test -p a -p b -p c", "cargo test -p c -p a"));
+    assert!(!covers("cargo test -p a", "cargo test -p a -p b"));
+    assert!(!covers("cargo test --lib proof", "cargo test --quiet"));
+    assert!(!covers("cargo test", "cargo build"));
+}
+
+#[test]
+fn passing_wide_run_supersedes_older_narrow_unverified_runs() {
+    let sess = session(
+        vec![
+            run("cd /r && cargo test --lib proof 2>&1 | grep -E error", Some(0), "2026-12-04T14:10:00Z"),
+            run("cd /r && cargo test --test card 2>&1 | tail", Some(0), "2026-12-04T14:11:00Z"),
+            run("cd /other && cargo test --lib x | tail", Some(0), "2026-12-04T14:12:00Z"),
+            run("cd /r && cargo test --quiet > /tmp/t.log 2>&1", Some(0), "2026-12-04T14:20:00Z"),
+            run("cd /r && cargo test --lib late | tail", Some(0), "2026-12-04T14:30:00Z"),
+        ],
+        None,
+    );
+    let e = build(&sess, None, git_info(), Vec::new());
+    assert_eq!(e.ran.len(), 1);
+    let left: Vec<&str> = e.unverified.iter().filter_map(|u| u.command.as_deref()).collect();
+    assert_eq!(left, ["cargo test --lib x | tail", "cargo test --lib late | tail"], "other folder and later runs stay");
+}
+
+#[test]
+fn script_checks_are_named_by_file() {
+    let e = build(&session(vec![run("node app/tests/engine-views.js", Some(0), "2026-12-04T14:10:00Z")], None), None, git_info(), Vec::new());
+    assert_eq!(e.ran[0].name, "Tests · engine-views.js");
 }

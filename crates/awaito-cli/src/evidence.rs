@@ -118,6 +118,9 @@ pub struct CheckEntry {
     pub origin: String,
     pub runs: u32,
     pub source: Option<String>,
+    /// A command that runs this check again on its own (the `cd` and variables before it, the check, no
+    /// pipes), redacted. None when it cannot run alone, e.g. a loop body.
+    pub rerun: Option<String>,
 }
 
 impl Default for CheckEntry {
@@ -134,6 +137,7 @@ impl Default for CheckEntry {
             origin: "local".into(),
             runs: 1,
             source: None,
+            rerun: None,
         }
     }
 }
@@ -191,6 +195,7 @@ impl HandoffEvidence {
                     timestamp: s(&e.at),
                     ci_status: s(&e.ci),
                     run_count: e.runs,
+                    rerun: s(&e.rerun),
                     origin: e.origin.clone(),
                 })
                 .collect(),
@@ -218,6 +223,7 @@ impl HandoffEvidence {
                     origin: e.origin.clone(),
                     ci_status: s(&e.ci),
                     run_count: e.runs,
+                    rerun: s(&e.rerun),
                 })
                 .collect(),
             agent_says: self.agent_says.clone(),
@@ -906,6 +912,9 @@ pub struct CheckMatch<'a> {
     pub expected: Option<&'a ExpectedCheck>,
     pub note: Option<String>,
     pub shown: String,
+    /// The check alone, runnable: `cd`/variable segments before it plus the check's own segment. None for
+    /// a loop or `if` body and for text with heredocs or inline code stripped out.
+    pub rerun: Option<String>,
 }
 
 /// The check a command runs, or None when it is not a check (read-only inspection, editing, git...).
@@ -944,9 +953,10 @@ pub fn command_check<'a>(command: &str, expected: &'a [ExpectedCheck]) -> Option
     }
     let (kind, exp, idx) = best?;
     let (note, last) = exit_code_note(&segs, &ops, idx);
+    let rerun = rerun_of(&segs, idx);
     if let Some(m) = inner_hit {
         // the wrapper's exit code is the script's: a problem inside the script comes first
-        return Some(CheckMatch { note: m.note.or(note), ..m });
+        return Some(CheckMatch { note: m.note.or(note), rerun, ..m });
     }
     let shown = segs[idx..=last]
         .iter()
@@ -954,7 +964,152 @@ pub fn command_check<'a>(command: &str, expected: &'a [ExpectedCheck]) -> Option
         .map(|(n, s)| if n == 0 { strip_body_words(s) } else { s.split_whitespace().collect::<Vec<_>>().join(" ") })
         .collect::<Vec<_>>()
         .join(" | ");
-    Some(CheckMatch { kind, expected: exp, note, shown })
+    Some(CheckMatch { kind, expected: exp, note, shown, rerun })
+}
+
+re!(ASSIGN, r"^[A-Za-z_][A-Za-z0-9_]*=");
+
+/// Words of a shell command, quotes kept, a quoted string with spaces staying one word.
+pub fn shell_words(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in s.chars() {
+        match quote {
+            Some(q) => {
+                cur.push(ch);
+                if ch == q {
+                    quote = None;
+                }
+            }
+            None if ch == '\'' || ch == '"' => {
+                quote = Some(ch);
+                cur.push(ch);
+            }
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// The check segment with the `cd` and `VAR=value` segments before it, or None when it cannot run alone.
+fn rerun_of(segs: &[String], idx: usize) -> Option<String> {
+    let seg = segs.get(idx)?;
+    let w = word(seg);
+    if BODY_WORDS.contains(&w.as_str()) || CONDITION_WORDS.contains(&w.as_str()) || seg.contains("<<HEREDOC") {
+        return None;
+    }
+    if py_search(r"\s-[ce]\s+CODE\b", seg) {
+        return None;
+    }
+    let mut parts: Vec<&str> = segs[..idx]
+        .iter()
+        .filter(|p| {
+            let ws = shell_words(p);
+            ws.first().is_some_and(|f| f == "cd" || f == "export") || (!ws.is_empty() && ws.iter().all(|t| ASSIGN.is_match(t)))
+        })
+        .map(String::as_str)
+        .collect();
+    parts.push(seg.as_str());
+    Some(parts.join(" && "))
+}
+
+/// The command as shown on a card row: leading `VAR=value` words dropped so the check itself fits.
+pub fn display_command(shown: &str) -> String {
+    let words = shell_words(shown);
+    let start = words.iter().position(|t| !ASSIGN.is_match(t)).unwrap_or(0);
+    words[start..].join(" ")
+}
+
+re!(SCRIPT_PATH, r#"^['"]?([^$'"\s]*?([\w.-]+\.(?:[cm]?[jt]sx?|py|sh|rb)))['"]?$"#);
+
+/// The script file a check runs (`node app/tests/x.js` gives `app/tests/x.js`), if any.
+pub fn script_of(identity: &str) -> Option<(String, String)> {
+    shell_words(identity).iter().skip(1).take(3).find_map(|t| {
+        SCRIPT_PATH.captures(t).map(|c| (c[1].to_string(), c[2].to_string()))
+    })
+}
+
+/// The folder a command `cd`s into first (absolute, against `root`), or None.
+pub fn cd_base(command: &str, root: &Path) -> Option<PathBuf> {
+    let (segs, _) = shell_split_ops(&clean_command(command));
+    let first = shell_words(segs.first()?);
+    if first.first().map(String::as_str) != Some("cd") {
+        return None;
+    }
+    let dir = first.get(1)?.trim_matches(|c| c == '"' || c == '\'');
+    if dir.contains('$') && !dir.starts_with("$HOME") {
+        return None;
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    Some(match dir.strip_prefix("~/").or_else(|| dir.strip_prefix("$HOME/")) {
+        Some(rest) => Path::new(&home).join(rest),
+        None => root.join(dir),
+    })
+}
+
+/// True when the script or cargo test target a check ran no longer exists (a throwaway debug script).
+pub fn script_gone(identity: &str, base: &Path) -> bool {
+    if !base.is_dir() {
+        return false;
+    }
+    if let Some((path, _)) = script_of(identity) {
+        return !base.join(path).exists();
+    }
+    let words = shell_words(identity);
+    if words.first().map(String::as_str) == Some("cargo")
+        && let Some(i) = words.iter().position(|t| t == "--test")
+        && let Some(name) = words.get(i + 1)
+        && base.join("Cargo.toml").is_file()
+    {
+        let file = format!("{name}.rs");
+        let mut dirs = vec![base.join("tests")];
+        for sub in ["", "crates"] {
+            if let Ok(rd) = std::fs::read_dir(base.join(sub)) {
+                dirs.extend(rd.flatten().map(|e| e.path().join("tests")));
+            }
+        }
+        return !dirs.iter().any(|d| d.join(&file).is_file());
+    }
+    false
+}
+
+const NOISE_ARGS: &[&str] = &["--quiet", "-q", "--nocapture", "--no-fail-fast", "-v", "--verbose", "--"];
+const BROAD_ARGS: &[&str] = &["--all-targets", "--workspace", "--all", "--all-features"];
+
+/// True when a passing run of `wide` also covers `narrow`: same program and subcommand, and `wide` adds no
+/// filter `narrow` lacks (`cargo test --quiet` covers `cargo test --lib proof`; `-p` packages must be a
+/// subset of the wider run's).
+pub fn covers(wide: &str, narrow: &str) -> bool {
+    let (w, n) = (shell_words(wide), shell_words(narrow));
+    if w.len() < 2 || n.len() < 2 || w[..2] != n[..2] {
+        return false;
+    }
+    let split = |args: &[String], drop_broad: bool| {
+        let (mut pkgs, mut other) = (BTreeSet::new(), BTreeSet::new());
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
+            if a == "-p" || a == "--package" {
+                if let Some(v) = it.next() {
+                    pkgs.insert(v.clone());
+                }
+            } else if !NOISE_ARGS.contains(&a.as_str()) && !(drop_broad && BROAD_ARGS.contains(&a.as_str())) {
+                other.insert(a.clone());
+            }
+        }
+        (pkgs, other)
+    };
+    let (wp, wo) = split(&w[2..], true);
+    let (np, no) = split(&n[2..], false);
+    (wp.is_empty() || (!np.is_empty() && np.is_subset(&wp))) && wo.is_subset(&no)
 }
 
 // ---------------------------------------------------------------- expected checks
@@ -1585,12 +1740,13 @@ re!(REDIRECT, r"^(?:\d*|&)>>?(?:&\d+|\S+)?$|^\d*<\S*$");
 /// same check, so a later clean run of it replaces an older piped one on the card.
 pub fn check_identity(shown: &str) -> String {
     let head = shown.split(" | ").next().unwrap_or(shown);
-    let toks: Vec<&str> = head.split_whitespace().collect();
+    let words = shell_words(head);
+    let toks: Vec<&str> = words.iter().map(String::as_str).collect();
     let mut out: Vec<&str> = Vec::new();
     let mut i = 0;
     while i < toks.len() {
         let t = toks[i];
-        if out.is_empty() && (ENV_ASSIGN.is_match(t) || PREFIX_WORDS.contains(&t) || BODY_WORDS.contains(&t)) {
+        if out.is_empty() && (ASSIGN.is_match(t) || PREFIX_WORDS.contains(&t) || BODY_WORDS.contains(&t)) {
             i += 1;
             continue;
         }
@@ -1621,10 +1777,15 @@ pub fn check_identity(shown: &str) -> String {
     out.join(" ")
 }
 
+type Run<'s> = (&'s CommandRun, Option<String>, String, Option<String>);
+
 struct Group<'s> {
     exp: Option<ExpectedCheck>,
     kind: String,
-    runs: Vec<(&'s CommandRun, Option<String>, String)>,
+    /// What the runs share ([`check_identity`]) and the folder they `cd` into ("" for none).
+    ident: String,
+    base: String,
+    runs: Vec<Run<'s>>,
 }
 
 /// Build the evidence. `git` and `expected` are collected when None; `now` defaults to the current time.
@@ -1661,33 +1822,43 @@ pub fn build_evidence_with(
     let mut index: HashMap<String, usize> = HashMap::new();
     for c in session.map(|s| s.commands.as_slice()).unwrap_or(&[]) {
         let Some(m) = command_check(&c.command, &expected) else { continue };
+        let ident = one_line(&check_identity(if m.shown.is_empty() { &c.command } else { &m.shown }), 200);
+        let base_dir = cd_base(&c.command, &root);
+        if m.expected.is_none() && script_gone(&ident, base_dir.as_deref().unwrap_or(&root)) {
+            continue; // a throwaway script that is gone proves nothing about the code now
+        }
+        let base = base_dir.map(|b| b.to_string_lossy().trim_end_matches('/').to_string()).unwrap_or_default();
         let key = match m.expected {
             Some(e) => e.name.clone(),
-            None => format!("cmd:{}", one_line(&check_identity(if m.shown.is_empty() { &c.command } else { &m.shown }), 200)),
+            None => format!("cmd:{base}\u{0}{ident}"),
         };
         let gi = *index.entry(key).or_insert_with(|| {
-            groups.push(Group { exp: m.expected.cloned(), kind: m.kind.clone(), runs: Vec::new() });
+            groups.push(Group { exp: m.expected.cloned(), kind: m.kind.clone(), ident, base, runs: Vec::new() });
             groups.len() - 1
         });
-        groups[gi].runs.push((c, m.note, m.shown));
+        groups[gi].runs.push((c, m.note, m.shown, m.rerun));
     }
 
     let mut ran: Vec<CheckEntry> = Vec::new();
     let mut unverified: Vec<CheckEntry> = Vec::new();
     let mut covered: HashSet<String> = HashSet::new();
-    for g in &mut groups {
+    // (index into ran or unverified, group) for the coverage pass below
+    let mut ran_of: Vec<(usize, usize)> = Vec::new();
+    let mut unv_of: Vec<(usize, usize)> = Vec::new();
+    for (gi, g) in groups.iter_mut().enumerate() {
         g.runs.sort_by(|a, b| tsv(ts_of(a.0)).total_cmp(&tsv(ts_of(b.0))));
         // The latest run whose exit code is the check's decides; a piped or backgrounded run only decides when
         // no trustworthy run exists. So a clean rerun supersedes older unverified runs of the same check.
-        let trusted = |r: &&(&CommandRun, Option<String>, String)| {
+        let trusted = |r: &&Run| {
             r.1.is_none() && r.0.status != CommandStatus::Unknown && (r.0.exit_code.is_some() || r.0.status == CommandStatus::Failed)
         };
-        let (c, note, shown) =
+        let (c, note, shown, rerun) =
             g.runs.iter().rev().find(trusted).or_else(|| g.runs.last()).expect("a group has runs");
         let exp = g.exp.as_ref();
-        let name = match exp {
-            Some(e) => e.name.clone(),
-            None => kind_label(&g.kind).unwrap_or("Check").to_string(),
+        let name = match (exp, script_of(&g.ident)) {
+            (Some(e), _) => e.name.clone(),
+            (None, Some((_, file))) => format!("{} · {file}", kind_label(&g.kind).unwrap_or("Check")),
+            (None, None) => kind_label(&g.kind).unwrap_or("Check").to_string(),
         };
         let ci = ci_label(&ci_for(exp, Some(&g.kind), pr)).unwrap_or("local only");
         let at = ts_of(c).map(String::from);
@@ -1695,13 +1866,14 @@ pub fn build_evidence_with(
         let mut entry = CheckEntry {
             name,
             kind: Some(g.kind.clone()),
-            command: Some(one_line(&redact_text(shown_cmd), 90)),
+            command: Some(one_line(&redact_text(&display_command(shown_cmd)), 90)),
             exit_code: c.exit_code,
             status: Some(c.status.as_str().to_string()),
             at,
             ci: Some(ci.to_string()),
             runs: g.runs.len() as u32,
             source: exp.map(|e| e.source.clone()),
+            rerun: rerun.as_deref().map(|r| one_line(&redact_text(r), 2000)),
             ..Default::default()
         };
         if let Some(e) = exp {
@@ -1710,9 +1882,11 @@ pub fn build_evidence_with(
         let start = start_of(c);
         if c.status == CommandStatus::Unknown || (c.exit_code.is_none() && c.status != CommandStatus::Failed) {
             entry.reason = Some("no exit code in the session log".into());
+            unv_of.push((unverified.len(), gi));
             unverified.push(entry);
         } else if let Some(n) = note {
             entry.reason = Some(n.clone());
+            unv_of.push((unverified.len(), gi));
             unverified.push(entry);
         } else if edit_at.is_some() && tsv(start) < edit_v {
             let mut when = fmt_time(start, false);
@@ -1726,6 +1900,7 @@ pub fn build_evidence_with(
                 reason.push_str(&format!(" ({src})"));
             }
             entry.reason = Some(reason);
+            unv_of.push((unverified.len(), gi));
             unverified.push(entry);
         } else if let (Some(h), Some(head)) = (nonempty(&c.head), nonempty(&git.head_sha))
             && !same_sha(Some(h), Some(head))
@@ -1733,11 +1908,38 @@ pub fn build_evidence_with(
         {
             let now_short = nonempty(&git.short_sha).map(String::from).unwrap_or_else(|| first_chars(head, 7));
             entry.reason = Some(format!("ran at {}, HEAD is now {now_short}", first_chars(h, 7)));
+            unv_of.push((unverified.len(), gi));
             unverified.push(entry);
         } else {
+            ran_of.push((ran.len(), gi));
             ran.push(entry);
         }
     }
+
+    // A clean, passing run of a wider command in the same folder covers narrower unverified ones that ran
+    // before it: `cargo test --quiet` passing at 12:10 covers `cargo test --lib proof | grep` from 11:40.
+    let latest = |gi: usize| groups[gi].runs.iter().map(|r| tsv(ts_of(r.0))).fold(f64::MIN, f64::max);
+    let mut drop: HashSet<usize> = HashSet::new();
+    for &(ui, ug) in &unv_of {
+        let g = &groups[ug];
+        let wider = ran_of.iter().any(|&(ri, rg)| {
+            let h = &groups[rg];
+            rg != ug
+                && ran[ri].status.as_deref() == Some("passed")
+                && h.base == g.base
+                && h.kind == g.kind
+                && tsv(ran[ri].at.as_deref()) >= latest(ug)
+                && covers(&h.ident, &g.ident)
+        });
+        if wider {
+            drop.insert(ui);
+        }
+    }
+    let mut i = 0;
+    unverified.retain(|_| {
+        i += 1;
+        !drop.contains(&(i - 1))
+    });
 
     let pr_head = pr.and_then(|p| nonempty(&p.head_sha));
     let head_mismatch = matches!((pr_head, nonempty(&git.head_sha)), (Some(a), Some(b)) if a != b);

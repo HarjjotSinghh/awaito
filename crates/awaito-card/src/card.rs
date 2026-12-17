@@ -629,7 +629,7 @@ pub(crate) mod tests {
         d.ran.push(RanCheck { label: s("Typecheck"), status: s("ci-pass"), ci_status: s("CI: pass"), origin: s("ci"), ..Default::default() });
         d.ran.push(RanCheck {
             label: s("Tests"), command: s("npm `test`"), exit_code: Some(1), status: s("failed"),
-            timestamp: s("2026-12-04T19:50:00+05:30"), ci_status: s("CI: fail"), run_count: 2, origin: s("local"),
+            timestamp: s("2026-12-04T19:50:00+05:30"), ci_status: s("CI: fail"), run_count: 2, origin: s("local"), ..Default::default()
         });
         d.unverified.push(UnverifiedCheck { origin: s("git"), reason: s("dirty tree"), ..Default::default() });
         d.unverified.push(UnverifiedCheck { origin: s("ci"), label: s("Build"), ci_status: s("CI: pass"), reason: s("dirty"), ..Default::default() });
