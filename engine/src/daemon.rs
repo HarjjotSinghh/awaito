@@ -512,7 +512,14 @@ impl Daemon {
             })),
             // Same definition of live as idle_check, including pending approvals,
             // background work and scheduled resumes. Never stop a turn for an update.
-            "update_status" => Ok(json!({"live": eng.live().len()})),
+            "update_status" => {
+                let threads: Vec<Value> = eng
+                    .live_reasons()
+                    .into_iter()
+                    .map(|(rec, why)| json!({"id": rec.id, "title": rec.title, "reason": why}))
+                    .collect();
+                Ok(json!({"live": threads.len(), "threads": threads}))
+            }
             "profiles_reload" => {
                 let guard = self.profiles.lock().unwrap_or_else(|e| e.into_inner());
                 let file = guard

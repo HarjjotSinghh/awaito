@@ -187,10 +187,10 @@ fn parent_gone_switches_to_exit_when_idle_and_keeps_running_threads() {
     assert_eq!(t.d.idle_check(), None);
     assert!(!t.d.parent_gone());
 
-    assert_eq!(
-        t.d.call("update_status", &serde_json::json!({})).unwrap()["live"],
-        1
-    );
+    let status = t.d.call("update_status", &serde_json::json!({})).unwrap();
+    assert_eq!(status["live"], 1);
+    assert_eq!(status["threads"][0]["id"], tid.as_str());
+    assert_eq!(status["threads"][0]["reason"], "turn");
     parent.kill().unwrap();
     parent.wait().unwrap(); // reaped, so kill(pid, 0) sees it gone
     assert_eq!(t.d.idle_check(), None);

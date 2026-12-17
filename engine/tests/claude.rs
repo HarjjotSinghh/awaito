@@ -1014,6 +1014,13 @@ fn test_stop_ends_background_work() {
     let r = c.start("bgwork:30:quiet");
     let r = c.wait(&r.id);
     assert!(until(|| c.get(&r.id).background_pending, 10.0));
+    // 17 Dec: an ended thread's background shell blocked "Install and restart" with no name.
+    let live = c.eng.live_reasons();
+    assert_eq!(live.len(), 1);
+    assert_eq!(
+        (live[0].0.id.as_str(), live[0].1),
+        (r.id.as_str(), "background")
+    );
     c.eng.stop(&r.id, None).unwrap();
     assert!(
         until(|| !c.a.is_running(&r.id), 10.0),

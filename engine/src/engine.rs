@@ -2956,23 +2956,42 @@ impl Engine {
     /// background work its agent process still runs (exiting would kill that process).
     /// The daemon does not exit for idleness while this is non-empty.
     pub fn live(&self) -> Vec<String> {
+        self.live_reasons()
+            .into_iter()
+            .map(|(rec, _)| rec.id)
+            .collect()
+    }
+
+    /// `live` with the first reason each thread still needs the engine: "turn", "request",
+    /// "resume" or "background". Background work outlives a turn that ended (even in error), so
+    /// the thread can look finished while it still blocks an update; callers name it.
+    pub fn live_reasons(&self) -> Vec<(Record, &'static str)> {
         self.0
             .store
             .all()
             .into_iter()
-            .filter(|rec| {
-                rec.status.is_busy()
-                    || rec
-                        .requests
-                        .iter()
-                        .any(|r| parse_iso(&r.expires_at).is_some())
-                    || self.resume_armed(rec).is_some()
-                    || (rec.background_pending
-                        && self
-                            .adapter(&rec.agent)
-                            .is_some_and(|a| a.is_running(&rec.id)))
+            .filter_map(|rec| {
+                let why = if rec.status.is_busy() {
+                    "turn"
+                } else if rec
+                    .requests
+                    .iter()
+                    .any(|r| parse_iso(&r.expires_at).is_some())
+                {
+                    "request"
+                } else if self.resume_armed(&rec).is_some() {
+                    "resume"
+                } else if rec.background_pending
+                    && self
+                        .adapter(&rec.agent)
+                        .is_some_and(|a| a.is_running(&rec.id))
+                {
+                    "background"
+                } else {
+                    return None;
+                };
+                Some((rec, why))
             })
-            .map(|rec| rec.id)
             .collect()
     }
 
