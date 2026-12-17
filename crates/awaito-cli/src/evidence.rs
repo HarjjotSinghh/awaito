@@ -548,7 +548,11 @@ pub const KIND_PATTERNS: &[(&str, &str)] = &[
             r"\bpytest\b|\bunittest\b|\bjest\b|\bvitest\b|\bmocha\b|\brspec\b|\bphpunit\b",
             r"|\bcargo\s+(?:test|nextest)\b|\bgo\s+test\b|\bdeno\s+test\b|\bbun\s+test\b|\bmix\s+test\b",
             r"|\b(?:npm|pnpm|yarn)\s+(?:run\s+)?test\b|\bnpm\s+t\b|\bmake\s+test\b|\bctest\b|\bdotnet\s+test\b",
-            r"|\bgradlew?\s+test\b|\bmvn\s+test\b|\btox\b|\bnox\b|\bswift\s+test\b"
+            r"|\bgradlew?\s+test\b|\bmvn\s+test\b|\btox\b|\bnox\b|\bswift\s+test\b",
+            // a test file run directly: `node app/tests/x.js`, `bun foo.test.ts`, `python tests/test_x.py`
+            r"|\b(?:node|bun|tsx|ts-node|deno\s+run)\s+(?:-\S+\s+)*",
+            r"(?:\S*(?:\btests?/|__tests__/)\S*|\S*[._-](?:test|spec))\.[cm]?[jt]sx?\b",
+            r"|\bpython3?\s+(?:-\S+\s+)*\S*(?:\btests?/|\btest_)\S*\.py\b"
         ),
     ),
     (
@@ -572,6 +576,32 @@ re!(EXIT_ZERO, r"^exit\s+0\b");
 const SHELL_KEYWORDS: &[&str] = &["if", "then", "elif", "else", "do", "while", "until", "!", "{", "("];
 const CONDITION_WORDS: &[&str] = &["if", "elif", "while", "until"];
 const PREFIX_WORDS: &[&str] = &["sudo", "time", "command", "exec", "nohup", "env"];
+/// Segments that only open or close a shell construct (`for x in a b`, `done`, `fi`): never a check.
+const CONSTRUCT_WORDS: &[&str] = &["for", "select", "case", "in", "done", "esac", "fi", "}", ")"];
+/// Words that close a construct whose exit code is its last command's, so `check; fi` keeps the check's.
+const CLOSE_PASS: &[&str] = &["fi", "esac", "}"];
+/// Leading keywords dropped from the text shown on the card (`do node t.js` shows `node t.js`).
+const BODY_WORDS: &[&str] = &["do", "then", "else", "{"];
+
+re!(
+    SHELL_C,
+    r#"(?s)\b(?:sh|bash|zsh|dash)\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*c[A-Za-z]*\s+(?:'([^']*)'|"((?:[^"\\]|\\.)*)")"#
+);
+
+/// The script inside `sh -c '...'` (also behind a launcher such as `agent-browser-mcp --script -- sh -c ...`).
+fn shell_c_inner(segment: &str) -> Option<String> {
+    let c = SHELL_C.captures(segment)?;
+    if let Some(m) = c.get(1) {
+        return Some(m.as_str().to_string());
+    }
+    c.get(2).map(|m| m.as_str().replace("\\\"", "\"").replace("\\$", "$"))
+}
+
+fn strip_body_words(seg: &str) -> String {
+    let toks: Vec<&str> = seg.split_whitespace().collect();
+    let start = toks.iter().position(|t| !BODY_WORDS.contains(t)).unwrap_or(toks.len());
+    toks[start..].join(" ")
+}
 
 /// The program a segment runs: env assignments, `sudo`/`time`/... and shell keywords skipped, path stripped.
 pub fn first_token(segment: &str) -> String {
@@ -828,11 +858,17 @@ pub fn exit_code_note(segs: &[String], ops: &[String], idx: usize) -> (Option<St
                 }
             }
             "|" => format!("a later pipe to `{}` sets the exit code", token_or_word(nxt)),
+            ";" if CLOSE_PASS.contains(&word(nxt).as_str()) => {
+                // `if a; then check; fi`: the construct's exit code is the check's
+                k += 1;
+                continue;
+            }
+            ";" if word(nxt) == "done" => "runs in a loop, so only the last run's exit code counts".to_string(),
             ";" => {
                 if EXIT_ZERO.is_match(nxt.trim()) {
                     "`; exit 0` hides the exit code".to_string()
                 } else {
-                    let w = word(nxt);
+                    let w = token_or_word(nxt);
                     format!("`{w}` runs after it (`;`), so the exit code is `{w}`'s")
                 }
             }
@@ -876,8 +912,20 @@ pub fn command_check<'a>(command: &str, expected: &'a [ExpectedCheck]) -> Option
     let command = clean_command(command);
     let (segs, ops) = shell_split_ops(&command);
     let mut best: Option<(String, Option<&'a ExpectedCheck>, usize)> = None;
+    let mut inner_hit: Option<CheckMatch<'a>> = None;
     for (i, seg) in segs.iter().enumerate() {
-        if read_only(&first_token(seg)) {
+        if read_only(&first_token(seg)) || CONSTRUCT_WORDS.contains(&word(seg).as_str()) {
+            continue;
+        }
+        if let Some(inner) = shell_c_inner(seg).filter(|t| t.trim() != command.trim())
+            && let Some(m) = command_check(&inner, expected)
+        {
+            let found_exp = m.expected.is_some();
+            best = Some((m.kind.clone(), m.expected, i));
+            inner_hit = Some(m);
+            if found_exp {
+                break;
+            }
             continue;
         }
         let exp = expected.iter().find(|e| e.kind != "preview" && e.matches(seg));
@@ -887,6 +935,7 @@ pub fn command_check<'a>(command: &str, expected: &'a [ExpectedCheck]) -> Option
         };
         if let Some(kind) = kind.filter(|k| !k.is_empty()) {
             best = Some((kind, exp, i));
+            inner_hit = None;
             if exp.is_some() {
                 break;
             }
@@ -894,9 +943,14 @@ pub fn command_check<'a>(command: &str, expected: &'a [ExpectedCheck]) -> Option
     }
     let (kind, exp, idx) = best?;
     let (note, last) = exit_code_note(&segs, &ops, idx);
+    if let Some(m) = inner_hit {
+        // the wrapper's exit code is the script's: a problem inside the script comes first
+        return Some(CheckMatch { note: m.note.or(note), ..m });
+    }
     let shown = segs[idx..=last]
         .iter()
-        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .enumerate()
+        .map(|(n, s)| if n == 0 { strip_body_words(s) } else { s.split_whitespace().collect::<Vec<_>>().join(" ") })
         .collect::<Vec<_>>()
         .join(" | ");
     Some(CheckMatch { kind, expected: exp, note, shown })
@@ -1523,6 +1577,34 @@ fn what_changed(pr: Option<&PrInfo>, git: &GitInfo) -> Vec<String> {
     out
 }
 
+re!(REDIRECT, r"^(?:\d*|&)>>?(?:&\d+|\S+)?$|^\d*<\S*$");
+
+/// What a check run is, for grouping repeat runs: the command without env assignments, prefixes,
+/// redirections and later pipes. `cargo test --quiet > a.log 2>&1` and `cargo test --quiet | tail` are the
+/// same check, so a later clean run of it replaces an older piped one on the card.
+pub fn check_identity(shown: &str) -> String {
+    let head = shown.split(" | ").next().unwrap_or(shown);
+    let toks: Vec<&str> = head.split_whitespace().collect();
+    let mut out: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < toks.len() {
+        let t = toks[i];
+        if out.is_empty() && (ENV_ASSIGN.is_match(t) || PREFIX_WORDS.contains(&t) || BODY_WORDS.contains(&t)) {
+            i += 1;
+            continue;
+        }
+        if REDIRECT.is_match(t) {
+            // a bare `>` or `2>` takes the next word as its file
+            let bare = t.trim_start_matches(|c: char| c.is_ascii_digit() || c == '&').trim_start_matches('>').is_empty();
+            i += if bare { 2 } else { 1 };
+            continue;
+        }
+        out.push(t);
+        i += 1;
+    }
+    out.join(" ")
+}
+
 struct Group<'s> {
     exp: Option<ExpectedCheck>,
     kind: String,
@@ -1565,7 +1647,7 @@ pub fn build_evidence_with(
         let Some(m) = command_check(&c.command, &expected) else { continue };
         let key = match m.expected {
             Some(e) => e.name.clone(),
-            None => format!("cmd:{}", one_line(if m.shown.is_empty() { &c.command } else { &m.shown }, 200)),
+            None => format!("cmd:{}", one_line(&check_identity(if m.shown.is_empty() { &c.command } else { &m.shown }), 200)),
         };
         let gi = *index.entry(key).or_insert_with(|| {
             groups.push(Group { exp: m.expected.cloned(), kind: m.kind.clone(), runs: Vec::new() });
@@ -1579,7 +1661,13 @@ pub fn build_evidence_with(
     let mut covered: HashSet<String> = HashSet::new();
     for g in &mut groups {
         g.runs.sort_by(|a, b| tsv(ts_of(a.0)).total_cmp(&tsv(ts_of(b.0))));
-        let (c, note, shown) = g.runs.last().expect("a group has runs");
+        // The latest run whose exit code is the check's decides; a piped or backgrounded run only decides when
+        // no trustworthy run exists. So a clean rerun supersedes older unverified runs of the same check.
+        let trusted = |r: &&(&CommandRun, Option<String>, String)| {
+            r.1.is_none() && r.0.status != CommandStatus::Unknown && (r.0.exit_code.is_some() || r.0.status == CommandStatus::Failed)
+        };
+        let (c, note, shown) =
+            g.runs.iter().rev().find(trusted).or_else(|| g.runs.last()).expect("a group has runs");
         let exp = g.exp.as_ref();
         let name = match exp {
             Some(e) => e.name.clone(),

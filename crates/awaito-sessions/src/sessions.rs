@@ -211,7 +211,8 @@ static CLAIM_VERB: LazyLock<Regex> = LazyLock::new(|| {
 static CLAIM_FUTURE: LazyLock<Regex> = LazyLock::new(|| {
     re(concat!(
         r"(?i)\b(?:I'll|I will|I'm going to|let me|let's|next,? I|going to|will (?:run|check|test|verify)|should|",
-        r"could|would|need to|needs to|plan to|want to|try to|before I|once I|if (?:you|we|I))\b|\?\s*$"
+        r"could|would|need to|needs to|plan to|want to|try to|before I|once I|if (?:you|we|I))\b|\?\s*$",
+        r"|^next\b"
     ))
 });
 static CLAIM_NEGATED: LazyLock<Regex> = LazyLock::new(|| {
@@ -304,8 +305,33 @@ where
     out
 }
 
+/// Marks where a new user turn starts in the collected agent texts.
+const TURN_MARK: &str = "\u{0}turn";
+
+/// Claims from the latest user turn that made any, so the card does not mix what the agent said about
+/// older work with the current turn.
 fn claims_of(texts: &[(String, Option<String>)]) -> Vec<AgentClaim> {
-    extract_claims(texts.iter().map(|(t, ts)| (t.as_str(), ts.as_deref())), CLAIMS_MAX)
+    let turns: Vec<&[(String, Option<String>)]> = texts.split(|(t, _)| t == TURN_MARK).collect();
+    for turn in turns.iter().rev() {
+        let claims = extract_claims(turn.iter().map(|(t, ts)| (t.as_str(), ts.as_deref())), CLAIMS_MAX);
+        if !claims.is_empty() {
+            return claims;
+        }
+    }
+    Vec::new()
+}
+
+/// A user message typed by a person (not a tool result, not injected meta text).
+fn is_user_prompt(e: &Value, blocks: Option<&Vec<Value>>, content: &Value) -> bool {
+    if is_true(get(e, "isMeta")) {
+        return false;
+    }
+    if content.is_string() {
+        return true;
+    }
+    let blocks = blocks.map(Vec::as_slice).unwrap_or(&[]);
+    blocks.iter().any(|b| get(b, "type").as_str() == Some("text"))
+        && !blocks.iter().any(|b| get(b, "type").as_str() == Some("tool_result"))
 }
 
 // ---------------------------------------------------------------- Claude Code
@@ -479,6 +505,9 @@ pub fn parse_claude_session(path: impl AsRef<Path>) -> io::Result<SessionRecord>
                     }
             }
         } else if typ == "user" {
+            if is_user_prompt(&e, blocks, content) {
+                texts.push((TURN_MARK.to_string(), ts.clone()));
+            }
             for b in blocks.into_iter().flatten() {
                 if get(b, "type").as_str() == Some("tool_result")
                     && let Some(id) = get(b, "tool_use_id").as_str() {
@@ -823,7 +852,9 @@ pub fn parse_codex_session(path: impl AsRef<Path>) -> io::Result<SessionRecord> 
             "response_item" => {}
             _ => return true,
         }
-        if sub == "message" && get(pl, "role").as_str() == Some("assistant") {
+        if sub == "message" && get(pl, "role").as_str() == Some("user") {
+            texts.push((TURN_MARK.to_string(), ts.clone()));
+        } else if sub == "message" && get(pl, "role").as_str() == Some("assistant") {
             texts.push((text_of(get(pl, "content")), ts.clone()));
         } else if sub == "function_call" || sub == "local_shell_call" {
             let fallback = Value::String(if sub == "local_shell_call" { "local_shell".into() } else { String::new() });
@@ -1047,6 +1078,7 @@ fn codex_event(
                 calls.remove(c);
             }
         }
+        "user_message" => texts.push((TURN_MARK.to_string(), ts.clone())),
         "agent_message" => {
             if let Some(m) = get(pl, "message").as_str() {
                 texts.push((m.to_string(), ts.clone()));

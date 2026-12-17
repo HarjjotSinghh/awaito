@@ -1,0 +1,122 @@
+//! Card fixes found on real Stavell sessions: test files run directly, `sh -c` wrappers, loop headers,
+//! one row per check with a run count, clean reruns replacing piped ones, and claims from the latest turn.
+
+mod common;
+
+use awaito_cli::evidence::{check_identity, command_check};
+use awaito_sessions::parse_claude_session;
+use common::*;
+
+fn check(c: &str) -> (String, Option<String>, String) {
+    let m = command_check(c, &[]).unwrap_or_else(|| panic!("{c} is a check"));
+    (m.kind, m.note, m.shown)
+}
+
+#[test]
+fn test_files_run_directly_are_tests() {
+    for c in [
+        "node app/tests/markdown-test.js",
+        "cd /repo && node app/tests/engine-views.js > /tmp/r.log 2>&1",
+        "bun src/foo.test.ts",
+        "python3 tests/test_api.py",
+    ] {
+        assert_eq!(check(c).0, "test", "{c}");
+    }
+    assert!(command_check("node scripts/build-icons.js", &[]).is_none());
+}
+
+#[test]
+fn shell_c_wrappers_are_unwrapped() {
+    let (kind, note, shown) = check(
+        "cd /repo && agent-browser-mcp --script -- sh -c 'STAVELL_CHROMIUM=$X node app/tests/proof-card.js' > /tmp/r.log 2>&1",
+    );
+    assert_eq!(kind, "test");
+    assert_eq!(note, None);
+    assert_eq!(shown, "STAVELL_CHROMIUM=$X node app/tests/proof-card.js");
+
+    let (_, note, _) = check("bash -lc 'node app/tests/a.js | tail -3'");
+    assert!(note.unwrap().contains("piped to `tail`"));
+}
+
+#[test]
+fn loop_headers_are_not_checks() {
+    let (kind, note, shown) = check("for t in app-smoke image-zoom; do node app/tests/$t.js; done");
+    assert_eq!(kind, "test");
+    assert_eq!(shown, "node app/tests/$t.js");
+    assert_eq!(note.as_deref(), Some("runs in a loop, so only the last run's exit code counts"));
+    assert!(command_check("for t in smoke verify; do echo $t; done", &[]).is_none());
+}
+
+#[test]
+fn closing_an_if_keeps_the_exit_code() {
+    let (_, note, _) = check("if [ -d app ]; then cargo test; fi");
+    assert_eq!(note, None);
+    let (_, note, _) = check("cargo test; true");
+    assert!(note.unwrap().starts_with("`true` runs after it"));
+}
+
+#[test]
+fn identity_ignores_env_redirects_and_pipes() {
+    let a = check_identity("PATH=$HOME/.cargo/bin:$PATH cargo test --quiet > /tmp/r.log 2>&1");
+    let b = check_identity("cargo test --quiet | tail -5");
+    let c = check_identity("cargo test --quiet 2>&1");
+    assert_eq!(a, "cargo test --quiet");
+    assert_eq!(a, b);
+    assert_eq!(a, c);
+}
+
+#[test]
+fn clean_rerun_supersedes_piped_runs() {
+    let sess = session(
+        vec![
+            run("node app/tests/a.js | tail -3", Some(0), "2026-12-04T14:10:00Z"),
+            run("node app/tests/a.js 2>&1 | tail -3", Some(0), "2026-12-04T14:11:00Z"),
+            run("node app/tests/a.js > /tmp/a.log 2>&1", Some(0), "2026-12-04T14:20:00Z"),
+            run("node app/tests/b.js | tail -3", Some(0), "2026-12-04T14:21:00Z"),
+        ],
+        None,
+    );
+    let e = build(&sess, None, git_info(), Vec::new());
+    assert_eq!(e.ran.len(), 1, "{:?}", e.ran);
+    assert_eq!(e.ran[0].runs, 3);
+    assert_eq!(e.ran[0].command.as_deref(), Some("node app/tests/a.js > /tmp/a.log 2>&1"));
+    assert_eq!(e.unverified.len(), 1);
+    assert_eq!(e.unverified[0].runs, 1);
+}
+
+#[test]
+fn piped_run_still_unverified_without_a_clean_one() {
+    let sess = session(
+        vec![
+            run("cargo test | tail", Some(0), "2026-12-04T14:10:00Z"),
+            run("cargo test | tail -20", Some(0), "2026-12-04T14:12:00Z"),
+        ],
+        None,
+    );
+    let e = build(&sess, None, git_info(), Vec::new());
+    assert!(e.ran.is_empty());
+    assert_eq!(e.unverified.len(), 1);
+    assert_eq!(e.unverified[0].runs, 2);
+}
+
+#[test]
+fn claims_come_from_the_latest_turn_with_claims() {
+    let tmp = tempfile::tempdir().unwrap();
+    let line = |typ: &str, ts: &str, content: serde_json::Value| {
+        serde_json::json!({"type": typ, "timestamp": ts, "sessionId": "s1", "message": {"role": typ, "content": content}})
+            .to_string()
+    };
+    let text = |t: &str| serde_json::json!([{"type": "text", "text": t}]);
+    let lines = [
+        line("user", "2026-12-04T10:00:00Z", serde_json::json!("fix the header")),
+        line("assistant", "2026-12-04T10:05:00Z", text("Fixed the header. All tests pass.")),
+        line("user", "2026-12-04T11:00:00Z", serde_json::json!("now the footer")),
+        line("assistant", "2026-12-04T11:05:00Z", text("Fixed the footer.\nNext step: rerun the checks without pipes.\nCan I edit Awaito?")),
+        line("user", "2026-12-04T12:00:00Z", serde_json::json!("thanks")),
+        line("assistant", "2026-12-04T12:01:00Z", text("You're welcome.")),
+    ];
+    let p = write(tmp.path(), "s1.jsonl", &lines.join("\n"));
+    let rec = parse_claude_session(&p).unwrap();
+    let says: Vec<&str> = rec.claims.iter().map(|c| c.text.as_str()).collect();
+    assert_eq!(says, ["Fixed the footer."]);
+}
