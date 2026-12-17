@@ -1206,6 +1206,30 @@ pub fn cd_base(cds: &[String], root: &Path) -> Option<PathBuf> {
     at
 }
 
+/// True for a cargo command whose result does not depend on the folder inside its workspace: it names its
+/// packages (`-p`, `--package`) or the whole workspace (`--workspace`, `--all`).
+fn cargo_any_folder(identity: &str) -> bool {
+    let ws = shell_words(identity);
+    ws.first().map(String::as_str) == Some("cargo")
+        && ws.iter().any(|t| matches!(t.as_str(), "-p" | "--package" | "--workspace" | "--all") || t.starts_with("--package="))
+}
+
+/// The cargo workspace root holding `dir`: the nearest folder up whose Cargo.toml has `[workspace]`, else
+/// the nearest Cargo.toml's folder.
+fn cargo_workspace(dir: &Path) -> Option<PathBuf> {
+    let mut nearest = None;
+    for a in dir.ancestors() {
+        let toml = a.join("Cargo.toml");
+        if toml.is_file() {
+            if read_text(&toml).contains("[workspace]") {
+                return Some(a.to_path_buf());
+            }
+            nearest.get_or_insert_with(|| a.to_path_buf());
+        }
+    }
+    nearest
+}
+
 /// True when the script or cargo test target a check ran no longer exists (a throwaway debug script).
 pub fn script_gone(identity: &str, base: &Path) -> bool {
     if !base.is_dir() {
@@ -2027,6 +2051,8 @@ pub fn build_evidence_with(
         }
         // a folder that is gone (a throwaway checkout) cannot be rerun; its runs count with the repo's own
         let base_dir = cd_base(&m.cds, &root).map(|b| if b.is_dir() || !root.is_dir() { b } else { root.clone() });
+        // `cargo build -p x` builds the same thing from any folder of its workspace
+        let base_dir = base_dir.map(|b| if cargo_any_folder(ident) { cargo_workspace(&b).unwrap_or(b) } else { b });
         if m.expected.is_none() && script_gone(ident, base_dir.as_deref().unwrap_or(&root)) {
             continue; // a throwaway script that is gone proves nothing about the code now
         }

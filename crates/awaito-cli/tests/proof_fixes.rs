@@ -289,3 +289,29 @@ fn runs_in_a_gone_folder_count_with_the_repo() {
     assert_eq!(e.ran.len(), 1);
     assert_eq!(e.ran[0].runs, 2);
 }
+
+#[test]
+fn cargo_package_runs_count_across_their_workspace() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_string_lossy().to_string();
+    write(tmp.path(), "Cargo.toml", "[workspace]\nmembers = [\"crates/cli\"]");
+    write(tmp.path(), "crates/cli/Cargo.toml", "[package]\nname = \"cli\"");
+    write(tmp.path(), "crates/cli/src/lib.rs", "");
+    let sess = session(
+        vec![
+            run(&format!("cd {root}/crates/cli && cargo build -p cli | grep error"), Some(0), "2026-12-04T14:10:00Z"),
+            run(&format!("cd {root} && cargo build -p cli"), Some(0), "2026-12-04T14:20:00Z"),
+            // without -p the folder picks the packages, so these stay apart
+            run(&format!("cd {root}/crates/cli && cargo test | tail"), Some(0), "2026-12-04T14:21:00Z"),
+            run(&format!("cd {root} && cargo test"), Some(0), "2026-12-04T14:22:00Z"),
+        ],
+        None,
+    );
+    let mut git = git_info();
+    git.repo_root = Some(root.clone());
+    let e = awaito_cli::evidence::build_evidence(&root, Some(&sess), None, Some(git), Some(Vec::new()), Some(NOW));
+    let ran: Vec<(&str, u32)> = e.ran.iter().map(|r| (r.command.as_deref().unwrap_or(""), r.runs)).collect();
+    assert_eq!(ran, [("cargo build -p cli", 2), ("cargo test", 1)], "{:?}", e.unverified);
+    let left: Vec<&str> = e.unverified.iter().filter_map(|u| u.command.as_deref()).collect();
+    assert_eq!(left, ["cargo test | tail"]);
+}
