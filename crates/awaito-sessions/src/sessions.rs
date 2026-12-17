@@ -205,7 +205,7 @@ static CLAIM_VERB: LazyLock<Regex> = LazyLock::new(|| {
         r"(?i)\b(?:tested|checked|verified|confirmed|validated|ran|re-?ran|fixed|built|compiled|reproduced",
         r"|all\s+\d+\s+(?:tests?|checks?)|no\s+errors)\b",
         r"|(?:\b(?:tests?|checks?|suites?|specs?|builds?|lint|typecheck|type\s+check|ci|it|everything)\b|`[^`]+`)",
-        r"[^.;:]{0,60}?\b(?:pass(?:es|ed)?|passing|green|clean|succeed(?:s|ed)?)\b"
+        r"[^.;:]{0,60}?\b(?:pass(?:es|ed)?|passing|green|clean|ok|succeed(?:s|ed)?)\b"
     ))
 });
 static CLAIM_FUTURE: LazyLock<Regex> = LazyLock::new(|| {
@@ -313,6 +313,14 @@ const TURN_MARK: &str = "\u{0}turn";
 fn claims_of(texts: &[(String, Option<String>)]) -> Vec<AgentClaim> {
     let turns: Vec<&[(String, Option<String>)]> = texts.split(|(t, _)| t == TURN_MARK).collect();
     for turn in turns.iter().rev() {
+        // the turn's final message is the agent's summary; progress notes before it only count when it
+        // claims nothing
+        if let Some((t, ts)) = turn.iter().rev().find(|(t, _)| !t.trim().is_empty()) {
+            let last = extract_claims([(t.as_str(), ts.as_deref())], CLAIMS_MAX);
+            if !last.is_empty() {
+                return last;
+            }
+        }
         let claims = extract_claims(turn.iter().map(|(t, ts)| (t.as_str(), ts.as_deref())), CLAIMS_MAX);
         if !claims.is_empty() {
             return claims;
@@ -416,6 +424,19 @@ struct ToolCall {
     name: Value,
     input: Value,
     ts: Option<String>,
+    /// The shell's folder when the call ran (Claude Code keeps a `cd` across calls).
+    cwd: Option<String>,
+}
+
+/// `cmd` as run from `at`: prefixed with `cd <at> &&` when that is not the session's own folder, so a check
+/// run in a subfolder or another checkout is told apart from one run at the session's root.
+fn in_dir(cmd: &str, at: Option<&str>, session: Option<&str>) -> String {
+    match (at.map(strip_file_url), session) {
+        (Some(a), Some(s)) if !a.is_empty() && a.trim_end_matches('/') != s.trim_end_matches('/') => {
+            format!("cd {} && {cmd}", shell_quote(&a))
+        }
+        _ => cmd.to_string(),
+    }
 }
 
 struct ToolResult {
@@ -474,7 +495,7 @@ pub fn parse_claude_session(path: impl AsRef<Path>) -> io::Result<SessionRecord>
                                 side_order.push(id.to_string());
                             }
                             let input = or(get(b, "input"), &Value::Null).clone();
-                            side_edits.insert(id.to_string(), ToolCall { name: get(b, "name").clone(), input, ts: ts.clone() });
+                            side_edits.insert(id.to_string(), ToolCall { name: get(b, "name").clone(), input, ts: ts.clone(), cwd: None });
                         }
                 }
             } else if typ == "user" {
@@ -496,7 +517,7 @@ pub fn parse_claude_session(path: impl AsRef<Path>) -> io::Result<SessionRecord>
                 if btype == Some("tool_use") {
                     if let Some(id) = get(b, "id").as_str() {
                         let input = or(get(b, "input"), &Value::Null).clone();
-                        pending.insert(id.to_string(), ToolCall { name: get(b, "name").clone(), input, ts: ts.clone() });
+                        pending.insert(id.to_string(), ToolCall { name: get(b, "name").clone(), input, ts: ts.clone(), cwd: non_empty_str(get(&e, "cwd")).map(String::from) });
                         order.push(id.to_string());
                     }
                 } else if btype == Some("text")
@@ -533,6 +554,8 @@ pub fn parse_claude_session(path: impl AsRef<Path>) -> io::Result<SessionRecord>
         let name = call.name.as_str().unwrap_or("");
         if CLAUDE_COMMAND_TOOLS.contains(&name) {
             let Some(cmd) = get(inp, "command").as_str() else { continue };
+            let cmd = in_dir(cmd, call.cwd.as_deref(), rec.cwd.as_deref());
+            let cmd = cmd.as_str();
             let Some(res) = res else {
                 rec.commands.push(CommandRun {
                     command: cmd.to_string(),
@@ -700,6 +723,21 @@ pub fn codex_output_exit(output: &Value) -> (Option<i64>, String) {
     (code, text)
 }
 
+/// A Codex `exec` script: the commands it ran (run keys), the shell session it polled with `write_stdin`,
+/// and the files its literal `apply_patch` calls change.
+#[derive(Default)]
+struct ExecScript {
+    keys: Vec<String>,
+    /// one `exec_command` and nothing else that prints a tool result, so the printed result is its own
+    alone: bool,
+    stdin: Option<i64>,
+    patches: Vec<(String, String)>,
+}
+
+fn shell_quote(s: &str) -> String {
+    if s.chars().all(|c| c.is_alphanumeric() || "/._-~+@:,".contains(c)) { s.to_string() } else { format!("'{}'", s.replace('\'', "'\\''")) }
+}
+
 #[derive(Default)]
 struct CodexCall {
     patch: bool,
@@ -788,6 +826,12 @@ pub fn parse_codex_session(path: impl AsRef<Path>) -> io::Result<SessionRecord> 
     let mut texts: Vec<(String, Option<String>)> = Vec::new();
     let mut count: u64 = 0;
     let mut anon: u64 = 0;
+    let mut scripts: HashMap<String, ExecScript> = HashMap::new();
+    // what `exec` scripts ran, used only when the rollout logs no CommandExecution / FileChange items
+    let mut script_cmds = CodexCmds::default();
+    let mut script_edits: Vec<(String, String, Option<String>)> = Vec::new();
+    // shell sessions still running after their `exec_command` returned: session id -> run key
+    let mut live: HashMap<i64, String> = HashMap::new();
 
     let mut add_edit = |cwd: Option<&str>, p: &str, kind: &str, ts: Option<String>, source: &str| {
         let full = abs_in(p, cwd);
@@ -898,6 +942,67 @@ pub fn parse_codex_session(path: impl AsRef<Path>) -> io::Result<SessionRecord> 
                     calls.insert(cid.to_string(), CodexCall { patch: true, files: patch_files_value(body), has_cmd: false });
                 }
             }
+        } else if sub == "custom_tool_call" && get(pl, "name").as_str() == Some("exec") {
+            let Some(cid) = get(pl, "call_id").as_str() else { return true };
+            let src = py_str_or_empty(get(pl, "input"));
+            let execs = crate::codex_exec::calls(&src, "exec_command");
+            let stdin = crate::codex_exec::calls(&src, "write_stdin");
+            let mut sc = ExecScript { alone: execs.len() == 1 && stdin.is_empty(), ..Default::default() };
+            for (n, c) in execs.iter().enumerate() {
+                // a command or folder computed at run time is unknown: leave it out rather than guess
+                let Some(cmd) = c.str("cmd").filter(|t| !t.trim().is_empty()) else { continue };
+                if c.dynamic("workdir") {
+                    continue;
+                }
+                let text = match c.str("workdir").filter(|w| !w.is_empty()) {
+                    Some(w) => format!("cd {} && {cmd}", shell_quote(w)),
+                    None => cmd.to_string(),
+                };
+                let key = if execs.len() == 1 { cid.to_string() } else { format!("{cid}#{n}") };
+                script_cmds.put(key.clone(), new_run(text, None, CommandStatus::Unknown, ts.clone(), None, String::new(), "codex:exec", Some(key.clone())), false);
+                sc.keys.push(key);
+            }
+            if execs.is_empty() && stdin.len() == 1 {
+                sc.stdin = stdin[0].int("session_id");
+            }
+            for p in crate::codex_exec::calls(&src, "apply_patch") {
+                let body = match (&p.positional, p.str("input"), p.str("patch")) {
+                    (Some(crate::codex_exec::JsVal::Str(b)), _, _) => b.clone(),
+                    (_, Some(b), _) | (_, _, Some(b)) => b.to_string(),
+                    _ => continue,
+                };
+                sc.patches.extend(patch_files(&body));
+            }
+            scripts.insert(cid.to_string(), sc);
+        } else if sub == "custom_tool_call_output" && get(pl, "call_id").as_str().is_some_and(|c| scripts.contains_key(c)) {
+            let cid = get(pl, "call_id").as_str().unwrap_or_default();
+            let sc = scripts.remove(cid).unwrap_or_default();
+            let (completed, json) = crate::codex_exec::script_result(get(pl, "output"));
+            let json = json.unwrap_or(Value::Null);
+            let code = get(&json, "exit_code").as_i64();
+            let session = get(&json, "session_id").as_i64();
+            let text = py_str_or_empty(get(&json, "output"));
+            let finish = |cmds: &mut CodexCmds, key: &str, code: i64| {
+                let run = new_run(String::new(), Some(code), status_for_exit(Some(code)), None, ts.clone(), excerpt(&text), "codex:exec", Some(key.to_string()));
+                cmds.put(key.to_string(), run, false);
+            };
+            if completed && sc.alone && let Some(key) = sc.keys.first() {
+                match (code, session) {
+                    (Some(c), _) => finish(&mut script_cmds, key, c),
+                    (None, Some(s)) => {
+                        live.insert(s, key.clone());
+                    }
+                    _ => {}
+                }
+            }
+            if completed && let (Some(s), Some(c)) = (sc.stdin, code)
+                && let Some(key) = live.remove(&s)
+            {
+                finish(&mut script_cmds, &key, c);
+            }
+            if completed {
+                script_edits.extend(sc.patches.iter().map(|(p, k)| (p.clone(), k.clone(), ts.clone())));
+            }
         } else if sub == "custom_tool_call" {
             if let Some(cid) = get(pl, "call_id").as_str()
                 && get(pl, "name").as_str() == Some("apply_patch") {
@@ -933,6 +1038,15 @@ pub fn parse_codex_session(path: impl AsRef<Path>) -> io::Result<SessionRecord> 
     })?;
 
     rec.raw_event_count = count;
+    // Codex logs each command an `exec` script runs as its own item too; the script text is the fallback
+    if cmds.map.is_empty() {
+        cmds = script_cmds;
+    }
+    if edits.is_empty() {
+        for (p, kind, at) in script_edits {
+            edits.push(FileEdit { path: abs_in(&p, rec.cwd.as_deref()), kind, timestamp: at, source: "codex:apply_patch".into() });
+        }
+    }
     // items are logged when they finish; list them in the order they started
     let mut commands: Vec<CommandRun> = cmds.order.iter().filter_map(|k| cmds.map.remove(k)).collect();
     commands.sort_by(|a, b| {
@@ -984,8 +1098,9 @@ fn codex_event(
                         t1 = None;
                     }
                     let id = get(it, "id");
+                    let text = codex_command_text(get(it, "command"));
                     let run = new_run(
-                        codex_command_text(get(it, "command")),
+                        if text.is_empty() { text } else { in_dir(&text, get(it, "cwd").as_str(), rec.cwd.as_deref()) },
                         code,
                         status,
                         t0,
@@ -1509,4 +1624,90 @@ pub fn read_latest_session_with(
         ));
     };
     read_session(&hit.path, &hit.agent, true)
+}
+
+// ---------------------------------------------------------------- provider-neutral tool events
+
+static EVENT_EXIT: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)(?:process exited with code|exit(?:ed)? with (?:status|code)|exit code:?)\s*(-?[0-9]+)"));
+/// Tools that change a file; their event `summary` is `<Tool> <path>`.
+const EVENT_EDIT_TOOLS: [&str; 9] = ["Edit", "Write", "MultiEdit", "NotebookEdit", "edit", "write", "replace", "str_replace", "apply_patch"];
+
+/// Parse a provider-neutral tool event log, for agents whose own session files cannot be read (ACP agents,
+/// Antigravity, OpenCode...). One JSON object per line, files in order (a rotated `.jsonl.1` first):
+///
+/// - `{"kind":"user","ts":..}` starts a turn; `{"kind":"text","text":..}` is the agent's prose
+/// - `{"kind":"tool","id":..,"name":..,"command":..,"summary":..,"ts":..}` a tool call; one with a
+///   `command` is a shell command, an edit tool's `summary` is `Edit <path>`
+/// - `{"kind":"tool_result","id":..,"error":bool,"text":..,"ts":..}` its result; the exit code is read from
+///   `exited with code N` / `Exit code N` in the text, else `error: true` means it failed and anything
+///   else leaves the exit code unknown
+/// - `{"kind":"session","session":..}` the agent's own session id
+///
+/// Lines that do not parse are skipped. Errors only when no file can be opened.
+pub fn parse_tool_events<P: AsRef<Path>>(paths: &[P], agent: &str) -> io::Result<SessionRecord> {
+    let first = paths.first().map(|p| p.as_ref().to_path_buf()).unwrap_or_default();
+    let mut rec = SessionRecord::new(agent, file_stem(&first), first.to_string_lossy());
+    let mut runs: Vec<CommandRun> = Vec::new();
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+    let mut texts: Vec<(String, Option<String>)> = Vec::new();
+    let mut opened = false;
+    for p in paths {
+        let res = for_each_jsonl(p.as_ref(), |e| {
+            let ts = str_ts(&e, "ts").or_else(|| str_ts(&e, "timestamp"));
+            if present(&ts) {
+                rec.started_at = earlier(rec.started_at.take(), ts.clone());
+                rec.updated_at = later(rec.updated_at.take(), ts.clone());
+            }
+            match get(&e, "kind").as_str().unwrap_or("") {
+                "session" => {
+                    if let Some(s) = non_empty_str(get(&e, "session")) {
+                        rec.session_id = s.to_string();
+                    }
+                }
+                "user" => texts.push((TURN_MARK.to_string(), ts)),
+                "text" => texts.push((py_str_or_empty(get(&e, "text")), ts)),
+                "tool" => {
+                    let id = py_str_or_empty(get(&e, "id"));
+                    let name = get(&e, "name").as_str().unwrap_or("");
+                    if let Some(cmd) = non_empty_str(get(&e, "command")) {
+                        by_id.insert(id.clone(), runs.len());
+                        runs.push(new_run(cmd.to_string(), None, CommandStatus::Unknown, ts, None, String::new(), "events:tool", Some(id)));
+                    } else if EVENT_EDIT_TOOLS.contains(&name)
+                        && let Some(path) = py_str_or_empty(get(&e, "summary")).split_once(' ').map(|(_, p)| p.trim().to_string())
+                        && !path.is_empty()
+                    {
+                        rec.edits.push(FileEdit { path, kind: "update".into(), timestamp: ts, source: "events:tool".into() });
+                    }
+                }
+                "tool_result" => {
+                    let Some(&i) = by_id.get(&py_str_or_empty(get(&e, "id"))) else { return true };
+                    let text = py_str_or_empty(get(&e, "text"));
+                    let code = EVENT_EXIT
+                        .captures(head_chars(&text, 3000))
+                        .or_else(|| EVENT_EXIT.captures(tail_chars(&text, 1500)))
+                        .and_then(|c| c[1].parse::<i64>().ok());
+                    let run = &mut runs[i];
+                    run.exit_code = code;
+                    run.status = match code {
+                        Some(_) => status_for_exit(code),
+                        None if is_true(get(&e, "error")) => CommandStatus::Failed,
+                        None => CommandStatus::Unknown,
+                    };
+                    run.ended_at = ts;
+                    run.output_excerpt = excerpt(&text);
+                }
+                _ => {}
+            }
+            true
+        });
+        opened |= res.is_ok();
+    }
+    if !opened {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "no event log could be opened"));
+    }
+    rec.commands = runs;
+    rec.claims = claims_of(&texts);
+    finish(&mut rec);
+    Ok(rec)
 }

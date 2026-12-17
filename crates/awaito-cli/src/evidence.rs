@@ -486,7 +486,7 @@ pub fn collect_git_info(cwd: &str, pr_base: Option<&str>) -> GitInfo {
     }
 
     let mut newest: Option<(f64, &String)> = None;
-    for rel in info.dirty_files.iter().take(DIRTY_MTIME_SCAN_MAX) {
+    for rel in info.dirty_files.iter().filter(|f| !is_doc_file(f)).take(DIRTY_MTIME_SCAN_MAX) {
         let Ok(meta) = std::fs::metadata(Path::new(&root).join(rel)) else { continue };
         let Ok(mtime) = meta.modified() else { continue };
         let m = match mtime.duration_since(std::time::UNIX_EPOCH) {
@@ -529,7 +529,7 @@ pub const KIND_PATTERNS: &[(&str, &str)] = &[
     (
         "format",
         concat!(
-            r"\bprettier\b.*--check\b|\bblack\b.*--check\b|\bruff\s+format\b.*--check\b|\bcargo\s+fmt\b.*--check",
+            r"\bprettier\b.*--check\b|\bblack\b.*--check\b|\bruff\s+format\b.*--check\b|\bcargo\s+fmt\b.*--check|\brustfmt\b.*--check",
             r"|\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?format:check\b|\bgofmt\s+-l\b|\bbiome\s+format\b"
         ),
     ),
@@ -871,6 +871,14 @@ pub fn exit_code_note(segs: &[String], ops: &[String], idx: usize) -> (Option<St
                 continue;
             }
             ";" if word(nxt) == "done" => "runs in a loop, so only the last run's exit code counts".to_string(),
+            // `check; rc=$?; ...; exit $rc`: the command exits with the check's own code
+            ";" if SAVE_STATUS.captures(nxt.trim()).is_some_and(|c| {
+                segs.last().and_then(|l| EXIT_VAR.captures(l.trim())).is_some_and(|e| e[1] == c[1])
+                    && !segs[k + 2..segs.len() - 1].iter().any(|s| assigned(s).contains(&c[1].to_string()))
+            }) =>
+            {
+                return (None, j);
+            }
             ";" => {
                 if EXIT_ZERO.is_match(nxt.trim()) {
                     "`; exit 0` hides the exit code".to_string()
@@ -891,17 +899,52 @@ re!(
     concat!(
         r"^\s*(?:sudo\s+)?(?:npm|pnpm|yarn|bun|pip3?|pipx|uv(?:\s+pip)?|poetry|cargo|go|brew|apt(?:-get)?",
         r"|gem|composer|dotnet)\s+(?:install|add|i|ci|get|remove|uninstall|update|upgrade|sync|",
-        r"init|create|new)\b"
+        r"init|create|new)\b|\bnpx\s+(?:--?\S+\s+)*shadcn(?:@\S+)?\s+(?:add|init)\b"
     )
 );
 
 /// The kind of check a segment runs, or None (read-only inspection, installs, anything else).
 pub fn classify_segment(segment: &str) -> Option<&'static str> {
-    if read_only(&first_token(segment)) || INSTALL.is_match(segment) {
+    if read_only(&first_token(segment)) || INSTALL.is_match(segment) || LOOKUP.is_match(segment) {
         return None;
     }
-    KIND_PATTERNS.iter().find(|(_, pat)| py_search(pat, segment)).map(|(kind, _)| *kind)
+    // `node --check x.js`, `bash -n x.sh`, `python -m py_compile x.py` only parse the file
+    if SYNTAX_ONLY.is_match(segment) {
+        return Some("check");
+    }
+    if NO_RUN.is_match(segment) {
+        return Some("build");
+    }
+    if NODE_TEST.is_match(segment) {
+        return Some("test");
+    }
+    let kind = KIND_PATTERNS.iter().find(|(_, pat)| py_search(pat, segment)).map(|(kind, _)| *kind)?;
+    // `verify`/`smoke` as a word, flag (`--verify`) or test name (`ui.sh app-smoke`), not the end of a folder
+    // name in a path such as `/tmp/shadcn-smoke/x`
+    let in_name = |at: usize| {
+        let before = &segment.as_bytes()[..at];
+        let word = segment[..at].rsplit(char::is_whitespace).next().unwrap_or("");
+        let after = segment[at..].split(char::is_whitespace).next().unwrap_or("");
+        before.len() >= 2
+            && before[before.len() - 1] == b'-'
+            && before[before.len() - 2].is_ascii_alphanumeric()
+            && (word.contains('/') || after.contains('/'))
+    };
+    if kind == "verify" && !VERIFY_WORD.find_iter(segment).any(|m| !in_name(m.start())) {
+        return None;
+    }
+    Some(kind)
 }
+
+// `command -v ruff`, `type cargo`, `hash node`: asks whether a tool exists, runs nothing
+re!(LOOKUP, r"^\s*(?:command\s+-[vV]|type|hash|which)\b");
+re!(
+    SYNTAX_ONLY,
+    r"^\s*(?:\S*/)?(?:node\s+(?:-\S+\s+)*(?:--check|-c)\b|(?:ba|z|da)?sh\s+-n\b|python3?\s+-m\s+py_compile\b)"
+);
+re!(NO_RUN, r"\bcargo\s+(?:test|nextest\s+run)\b.*\s--no-run\b");
+re!(NODE_TEST, r"\b(?:node|bun|deno)\s+(?:-\S+\s+)*--test\b|\s--test-threads\b");
+re!(VERIFY_WORD, r"\b(?:verify|smoke|selftest|self-test)\b");
 
 /// What a command checks: its kind, the expected check it runs, why its exit code cannot be trusted, and
 /// the text to show on the card (the check segment and any pipe after it, never the rest of a long
@@ -924,28 +967,40 @@ pub struct CheckMatch<'a> {
     pub unset: Vec<String>,
     /// Variables the check expands that an earlier segment of this command sets.
     pub set_here: Vec<String>,
+    /// The `note` holds only when the command failed: exit 0 proves the check passed (`set -e` before it,
+    /// or several checks joined by `&&`).
+    pub ok_if_zero: bool,
+    /// `check; echo "EXIT=$?"`: the text before `$?`, so the check's exit code can be read from the output.
+    pub echo_prefix: Option<String>,
+    /// Literal values set earlier in the command for variables the check expands (`B=/a/x.app; codesign "$B"`),
+    /// so runs on different values stay apart.
+    pub values: Vec<(String, String)>,
 }
 
-/// The check a command runs, or None when it is not a check (read-only inspection, editing, git...).
+/// The check a command runs, or None when it is not a check (read-only inspection, editing, git...). With
+/// several checks in one command, the one matching an expected check, else the last ([`command_checks`]
+/// lists them all).
 pub fn command_check<'a>(command: &str, expected: &'a [ExpectedCheck]) -> Option<CheckMatch<'a>> {
+    let mut all = command_checks(command, expected);
+    let pos = all.iter().position(|m| m.expected.is_some()).or(all.len().checked_sub(1))?;
+    Some(all.swap_remove(pos))
+}
+
+/// Every check a command runs, in order: `tsc --noEmit | tail; eslint src | tail; vitest run` gives three.
+pub fn command_checks<'a>(command: &str, expected: &'a [ExpectedCheck]) -> Vec<CheckMatch<'a>> {
     let command = clean_command(command);
     let (segs, ops) = shell_split_ops(&command);
-    let mut best: Option<(String, Option<&'a ExpectedCheck>, usize)> = None;
-    let mut inner_hit: Option<CheckMatch<'a>> = None;
+    let mut hits: Vec<(String, Option<&'a ExpectedCheck>, usize, Option<CheckMatch<'a>>)> = Vec::new();
     for (i, seg) in segs.iter().enumerate() {
         if read_only(&first_token(seg)) || CONSTRUCT_WORDS.contains(&word(seg).as_str()) {
             continue;
         }
-        if let Some(inner) = shell_c_inner(seg).filter(|t| t.trim() != command.trim())
-            && let Some(m) = command_check(&inner, expected)
-        {
-            let found_exp = m.expected.is_some();
-            best = Some((m.kind.clone(), m.expected, i));
-            inner_hit = Some(m);
-            if found_exp {
-                break;
+        if let Some(inner) = shell_c_inner(seg).filter(|t| t.trim() != command.trim()) {
+            let inner = command_checks(&inner, expected);
+            if !inner.is_empty() {
+                hits.extend(inner.into_iter().map(|m| (m.kind.clone(), m.expected, i, Some(m))));
+                continue;
             }
-            continue;
         }
         let exp = expected.iter().find(|e| e.kind != "preview" && e.matches(seg));
         let kind = match exp {
@@ -953,21 +1008,51 @@ pub fn command_check<'a>(command: &str, expected: &'a [ExpectedCheck]) -> Option
             None => classify_segment(seg).map(String::from),
         };
         if let Some(kind) = kind.filter(|k| !k.is_empty()) {
-            best = Some((kind, exp, i));
-            inner_hit = None;
-            if exp.is_some() {
-                break;
-            }
+            hits.push((kind, exp, i, None));
         }
     }
-    let (kind, exp, idx) = best?;
-    let (note, last) = exit_code_note(&segs, &ops, idx);
-    let rerun = rerun_of(&segs, idx);
+    let idxs: Vec<usize> = hits.iter().map(|h| h.2).collect();
+    hits.into_iter().map(|(kind, exp, idx, inner)| match_at(&segs, &ops, &idxs, kind, exp, idx, inner)).collect()
+}
+
+re!(SAVE_STATUS, r"^(?:local\s+|export\s+)?([A-Za-z_][A-Za-z0-9_]*)=\$\?$");
+re!(EXIT_VAR, r#"^exit\s+"?\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?"?$"#);
+re!(ERREXIT, r"^\s*set\s+(?:[-+][A-Za-z]+\s+)*(?:-[A-Za-z]*e[A-Za-z]*\b|-o\s+errexit\b)");
+re!(ECHO_STATUS, r#"^echo\s+(?:-\w+\s+)*["']?([^"'$\s]*)["']?\$\?"#);
+
+/// One check at segment `idx`; `checks` holds the segment of every check in the command.
+fn match_at<'a>(
+    segs: &[String],
+    ops: &[String],
+    checks: &[usize],
+    kind: String,
+    exp: Option<&'a ExpectedCheck>,
+    idx: usize,
+    inner_hit: Option<CheckMatch<'a>>,
+) -> CheckMatch<'a> {
+    let (mut note, last) = exit_code_note(segs, ops, idx);
+    let mut ok_if_zero = false;
+    if let Some(n) = &note {
+        // under `set -e` the script stops at the first failure, so exit 0 means this check passed
+        let errexit = segs[..idx].iter().any(|s| ERREXIT.is_match(s));
+        let pipe = n.starts_with("output piped") || n.starts_with("a later pipe");
+        let blocked = ["used as an", "negated", "runs only when", "runs in the background", "`|| "].iter().any(|b| n.starts_with(b));
+        ok_if_zero = errexit && !blocked && (!pipe || segs[..idx].iter().any(|s| PIPEFAIL.is_match(s)));
+    } else if checks.iter().any(|&j| j != idx && segs.get(j).is_some() && chained(ops, idx.min(j), idx.max(j))) {
+        // `a && b`: exit 0 means both passed, a failure does not say which
+        note = Some("another check joined by `&&` may have failed instead".into());
+        ok_if_zero = true;
+    }
+    // `check; echo "exit=$?"` prints the check's own exit code
+    let echo_prefix = (ops.get(idx).map(String::as_str) == Some(";") && last == idx)
+        .then(|| segs.get(idx + 1).and_then(|n| ECHO_STATUS.captures(n.trim())).map(|c| c[1].to_string()))
+        .flatten();
+    let rerun = rerun_of(segs, idx);
     let set_before: HashSet<String> = segs[..idx].iter().flat_map(|p| assigned(p)).collect();
     let used = vars_used(&segs[idx]);
     let unset: Vec<String> =
         used.iter().filter(|v| !KNOWN_ENV.contains(&v.as_str()) && !set_before.contains(*v)).cloned().collect();
-    let loop_var = loop_of(&segs, idx).filter(|(v, _)| used.contains(v));
+    let loop_var = loop_of(segs, idx).filter(|(v, _)| used.contains(v));
     let set_here: Vec<String> =
         used.iter().filter(|v| set_before.contains(*v) && loop_var.as_ref().is_none_or(|(l, _)| l != *v)).cloned().collect();
     let expand = |shown: &str| -> Vec<(String, Option<String>)> {
@@ -981,6 +1066,7 @@ pub fn command_check<'a>(command: &str, expected: &'a [ExpectedCheck]) -> Option
             })
             .collect()
     };
+    let values = literal_values(&segs[..idx], &set_here);
     let cds: Vec<String> = segs[..idx]
         .iter()
         .filter_map(|p| {
@@ -992,7 +1078,10 @@ pub fn command_check<'a>(command: &str, expected: &'a [ExpectedCheck]) -> Option
         // the wrapper's exit code is the script's: a problem inside the script comes first
         let cds = [cds, m.cds.clone()].concat();
         let each = expand(&m.shown);
-        return Some(CheckMatch { note: m.note.or(note), rerun, cds, each, unset, set_here, ..m });
+        let ok_if_zero = if m.note.is_some() { m.ok_if_zero } else { ok_if_zero };
+        let echo_prefix = m.echo_prefix.clone().or(echo_prefix);
+        let values = if m.values.is_empty() { values } else { m.values.clone() };
+        return CheckMatch { note: m.note.clone().or(note), rerun, cds, each, unset, set_here, ok_if_zero, echo_prefix, values, ..m };
     }
     let shown = segs[idx..=last]
         .iter()
@@ -1001,7 +1090,12 @@ pub fn command_check<'a>(command: &str, expected: &'a [ExpectedCheck]) -> Option
         .collect::<Vec<_>>()
         .join(" | ");
     let each = expand(&shown);
-    Some(CheckMatch { kind, expected: exp, note, shown, rerun, cds, each, unset, set_here })
+    CheckMatch { kind, expected: exp, note, shown, rerun, cds, each, unset, set_here, ok_if_zero, echo_prefix, values }
+}
+
+/// True when segments `a` and `b` (a < b) are joined by `&&` alone, so `b` runs only after `a` passed.
+fn chained(ops: &[String], a: usize, b: usize) -> bool {
+    (a..b).all(|k| ops.get(k).map(String::as_str) == Some("&&"))
 }
 
 re!(LOOP_VALUE, r"^[A-Za-z0-9_./@:+-]+$");
@@ -1144,6 +1238,41 @@ fn assigned(seg: &str) -> Vec<String> {
         it.next();
     }
     it.take_while(|w| ASSIGN.is_match(w)).filter_map(|w| w.split('=').next().map(String::from)).collect()
+}
+
+/// The last literal value each of `vars` gets in `segs` (`B=/a/x.app`, `export B="x"`); a value built from
+/// other variables or command output is left out.
+fn literal_values(segs: &[String], vars: &[String]) -> Vec<(String, String)> {
+    let mut out: HashMap<&str, String> = HashMap::new();
+    for seg in segs {
+        let ws = shell_words(seg);
+        let mut it = ws.iter().peekable();
+        if it.peek().is_some_and(|w| *w == "export" || *w == "local") {
+            it.next();
+        }
+        for w in it.take_while(|w| ASSIGN.is_match(w)) {
+            let Some((name, val)) = w.split_once('=') else { continue };
+            if let Some(v) = vars.iter().find(|v| *v == name) {
+                if val.contains(['$', '`']) || val.starts_with('(') {
+                    out.remove(v.as_str());
+                } else {
+                    out.insert(v.as_str(), unquote(val));
+                }
+            }
+        }
+    }
+    let mut v: Vec<(String, String)> = out.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    v.sort();
+    v
+}
+
+/// `v` as one shell word.
+fn shell_quote(v: &str) -> String {
+    if !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+:=@,".contains(c)) {
+        v.to_string()
+    } else {
+        format!("'{}'", v.replace('\'', "'\\''"))
+    }
 }
 
 /// The command as shown on a card row: leading `VAR=value` words dropped so the check itself fits.
@@ -1809,9 +1938,48 @@ fn same_sha(a: Option<&str>, b: Option<&str>) -> bool {
     }
 }
 
-fn effective_last_edit(session: Option<&SessionRecord>, git: &GitInfo) -> (Option<String>, Option<String>) {
-    let mut edit = session.and_then(|s| nonempty(&s.last_edit_at)).map(String::from);
+/// Notes and docs: editing them does not change what a check tests.
+pub fn is_doc_file(path: &str) -> bool {
+    let p = path.replace('\\', "/").to_ascii_lowercase();
+    let name = p.rsplit('/').next().unwrap_or(&p);
+    [".md", ".mdx", ".markdown", ".rst", ".adoc"].iter().any(|e| name.ends_with(e))
+        || p.starts_with("handover/")
+        || p.contains("/handover/")
+        || ["license", "licence", "changelog", "authors"].contains(&name)
+}
+
+/// The repository a folder belongs to (the nearest parent holding `.git`), or None.
+fn repo_of(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors().find(|a| a.join(".git").exists()).map(Path::to_path_buf)
+}
+
+/// The last change to code in `repo`: the agent's own edits there (notes and docs left out), or a newer
+/// uncommitted file on disk when `repo` is the card's repository. Edits in another repository do not count.
+fn effective_last_edit(
+    session: Option<&SessionRecord>,
+    git: &GitInfo,
+    repo: &Path,
+    root: &Path,
+) -> (Option<String>, Option<String>) {
+    let base = session.and_then(|s| nonempty(&s.cwd)).map(PathBuf::from).unwrap_or_else(|| root.to_path_buf());
+    let mut edit: Option<String> = None;
+    for e in session.map(|s| s.edits.as_slice()).unwrap_or(&[]) {
+        let p = Path::new(&e.path);
+        let abs = if p.is_absolute() { p.to_path_buf() } else { base.join(p) };
+        if is_doc_file(&e.path) || !abs.starts_with(repo) {
+            continue;
+        }
+        if tsv(e.timestamp.as_deref()) > tsv(edit.as_deref()) {
+            edit = e.timestamp.clone();
+        }
+    }
+    if session.is_some_and(|s| s.edits.is_empty()) && repo == root {
+        edit = session.and_then(|s| nonempty(&s.last_edit_at)).map(String::from);
+    }
     let mut source = edit.as_ref().map(|_| "agent edit".to_string());
+    if repo != root {
+        return (edit, source);
+    }
     if let Some(disk) = nonempty(&git.latest_dirty_mtime_iso) {
         let start = session.and_then(|s| nonempty(&s.started_at)).map_or(f64::NEG_INFINITY, |s| tsv(Some(s)));
         let d = tsv(Some(disk));
@@ -1956,13 +2124,74 @@ pub fn check_identity(shown: &str) -> String {
             out.pop();
         }
     }
-    out.iter()
+    let words: Vec<String> = out
+        .iter()
         .map(|t| {
             let w = unquote(t);
             if w.is_empty() || w.contains(char::is_whitespace) { format!("\"{w}\"") } else { w }
         })
-        .collect::<Vec<_>>()
-        .join(" ")
+        .collect();
+    canonical_order(words).join(" ")
+}
+
+/// Value-taking cargo flags: `-p x` is one unit when flags are put in order.
+const CARGO_VALUE_FLAGS: &[&str] = &[
+    "-p", "--package", "--bin", "--test", "--bench", "--example", "--features", "-F", "--manifest-path", "--target",
+    "--target-dir", "-j", "--jobs", "--profile", "--exclude", "--config", "-Z",
+];
+/// Linters whose files and flags can come in any order.
+const ANY_ORDER: &[&str] = &[
+    "ruff", "eslint", "prettier", "biome", "black", "flake8", "pylint", "mypy", "pyright", "stylelint", "shellcheck",
+    "rustfmt", "isort",
+];
+
+/// Flags and arguments in a fixed order where order does not change what runs: `cargo test --locked
+/// --offline -p a` and `cargo test -p a --offline --locked` are the same check, as are `ruff check b a` and
+/// `ruff check a b`.
+fn canonical_order(words: Vec<String>) -> Vec<String> {
+    let Some(first) = words.first().map(String::as_str) else { return words };
+    if first == "cargo" {
+        // `cargo [+toolchain] sub ...`; arguments after `--` go to the test binary and keep their order
+        let Some(sub) = words.iter().skip(1).position(|w| !w.starts_with(['-', '+'])).map(|p| p + 1) else {
+            return words;
+        };
+        let end = words.iter().position(|w| w == "--").unwrap_or(words.len());
+        if end <= sub {
+            return words;
+        }
+        let mut units: Vec<String> = Vec::new();
+        let mut pos: Vec<String> = Vec::new();
+        let mut i = sub + 1;
+        while i < end {
+            let w = &words[i];
+            if CARGO_VALUE_FLAGS.contains(&w.as_str()) && i + 1 < end {
+                units.push(format!("{w} {}", words[i + 1]));
+                i += 2;
+            } else if w.starts_with('-') {
+                units.push(w.clone());
+                i += 1;
+            } else {
+                pos.push(w.clone());
+                i += 1;
+            }
+        }
+        units.sort();
+        let mut out: Vec<String> = words[..=sub].to_vec();
+        out.extend(pos);
+        out.extend(units);
+        out.extend(words[end..].iter().cloned());
+        return out;
+    }
+    let tool = first.rsplit('/').next().unwrap_or(first);
+    if ANY_ORDER.contains(&tool) {
+        let keep = if words.get(1).is_some_and(|w| ["check", "format", "lint", "ci"].contains(&w.as_str())) { 2 } else { 1 };
+        let mut rest: Vec<String> = words[keep.min(words.len())..].to_vec();
+        rest.sort();
+        let mut out = words[..keep.min(words.len())].to_vec();
+        out.extend(rest);
+        return out;
+    }
+    words
 }
 
 const CARGO_NOISE: &[&str] = &["--quiet", "-q", "--verbose", "-v", "--nocapture"];
@@ -2024,29 +2253,56 @@ pub fn build_evidence_with(
     let root = PathBuf::from(nonempty(&git.repo_root).unwrap_or(cwd));
     let expected = expected.unwrap_or_else(|| detect_expected_checks(&root, pr));
     let generated = now.filter(|n| !n.is_empty()).map(String::from).unwrap_or_else(now_iso);
-    let (edit_at, edit_source) = effective_last_edit(session, &git);
-    let edit_v = tsv(edit_at.as_deref());
+    let (edit_at, edit_source) = effective_last_edit(session, &git, &root, &root);
 
+    // One entry per check a command ran: a loop body counts once per loop value, and a command running
+    // several checks (`tsc | tail; eslint src; vitest run`) gives one entry per check.
+    let mut found: Vec<(CommandRun, CheckMatch, String, Option<String>, String, String)> = Vec::new();
+    for c in session.map(|s| s.commands.as_slice()).unwrap_or(&[]) {
+        let all = command_checks(&c.command, &expected);
+        // `check; echo "EXIT=$?"` prints each check's own code: the n-th check with a prefix reads the n-th
+        // printed code, and only when the counts agree (a cut-off output says nothing)
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        for mut m in all.iter().cloned() {
+            let mut run = c.clone();
+            if let Some(p) = m.echo_prefix.clone() {
+                let nth = *seen.entry(p.clone()).and_modify(|n| *n += 1).or_insert(0);
+                let want = all.iter().filter(|o| o.echo_prefix.as_deref() == Some(p.as_str())).count();
+                let re = Regex::new(&format!(r"(?m)^\s*{}\s*(-?[0-9]+)\s*$", regex::escape(&p))).expect("escaped");
+                let codes: Vec<i64> = re.captures_iter(&c.output_excerpt).filter_map(|x| x[1].parse().ok()).collect();
+                if codes.len() == want
+                    && let Some(&code) = codes.get(nth)
+                {
+                    run.exit_code = Some(code);
+                    run.status = if code == 0 { CommandStatus::Passed } else { CommandStatus::Failed };
+                    m.note = None;
+                }
+            }
+            if m.ok_if_zero && run.exit_code == Some(0) && run.status != CommandStatus::Unknown {
+                m.note = None;
+            }
+            let variants = if m.each.is_empty() { vec![(m.shown.clone(), m.rerun.clone())] } else { m.each.clone() };
+            for (shown, rerun) in variants {
+                let src = if shown.is_empty() { c.command.clone() } else { shown.clone() };
+                let raw = one_line(&check_identity(&src), 200);
+                let filled = m.values.iter().fold(src, |t, (k, v)| fill_var(&t, k, &shell_quote(v)));
+                let ident = one_line(&check_identity(&filled), 200);
+                // the row shows the value (`codesign --verify /a/X.app`), so runs on two values read apart
+                let shown = if m.values.is_empty() || shown.is_empty() { shown } else { filled };
+                found.push((run.clone(), m.clone(), shown, rerun, ident, raw));
+            }
+        }
+    }
     // Group check commands by what they check; the latest run of each decides its bucket.
     let mut groups: Vec<Group> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
-    // One entry per check a command ran: a loop body counts once per loop value.
-    let mut found: Vec<(&CommandRun, CheckMatch, String, Option<String>, String)> = Vec::new();
-    for c in session.map(|s| s.commands.as_slice()).unwrap_or(&[]) {
-        let Some(m) = command_check(&c.command, &expected) else { continue };
-        let variants = if m.each.is_empty() { vec![(m.shown.clone(), m.rerun.clone())] } else { m.each.clone() };
-        for (shown, rerun) in variants {
-            let ident = one_line(&check_identity(if shown.is_empty() { &c.command } else { &shown }), 200);
-            found.push((c, m.clone(), shown, rerun, ident));
-        }
-    }
     // `codesign "$B"` failing in a command that never set `$B`, when other runs of it set `$B` themselves,
     // ran with an empty value: it says nothing about the code
     let set_vars: HashSet<(&str, &str)> =
-        found.iter().flat_map(|(_, m, _, _, id)| m.set_here.iter().map(move |v| (id.as_str(), v.as_str()))).collect();
-    for (c, m, shown, rerun, ident) in &found {
+        found.iter().flat_map(|(_, m, _, _, _, raw)| m.set_here.iter().map(move |v| (raw.as_str(), v.as_str()))).collect();
+    for (c, m, shown, rerun, ident, raw) in &found {
         let failed = c.status == CommandStatus::Failed || c.exit_code.is_some_and(|x| x != 0);
-        if failed && m.unset.iter().any(|v| set_vars.contains(&(ident.as_str(), v.as_str()))) {
+        if failed && m.unset.iter().any(|v| set_vars.contains(&(raw.as_str(), v.as_str()))) {
             continue;
         }
         // a folder that is gone (a throwaway checkout) cannot be rerun; its runs count with the repo's own
@@ -2117,15 +2373,23 @@ pub fn build_evidence_with(
             entry.reason = Some(n.clone());
             unv_of.push((unverified.len(), gi));
             unverified.push(entry);
-        } else if edit_at.is_some() && tsv(start) < edit_v {
-            let mut when = fmt_time(start, false);
+        } else if let Some((g_at, g_src)) = {
+            // edits count only in the repository the check ran in
+            let repo = (!g.base.is_empty()).then(|| repo_of(Path::new(&g.base))).flatten().unwrap_or_else(|| root.clone());
+            let (at, src) = if repo == root { (edit_at.clone(), edit_source.clone()) } else { effective_last_edit(session, &git, &repo, &root) };
+            at.filter(|a| tsv(start) < tsv(Some(a))).map(|a| (a, src))
+        } {
+            let edit_v = tsv(Some(&g_at));
+            // show the day when the run and the edit fall on different days
+            let days = (tsv(start).div_euclid(86_400.0) - edit_v.div_euclid(86_400.0)).abs() >= 1.0;
+            let mut when = fmt_time(start, days);
             if let (Some(_), Some(end)) = (nonempty(&c.started_at), nonempty(&c.ended_at))
                 && tsv(Some(end)) >= edit_v
             {
-                when = format!("{when} to {}", fmt_time(Some(end), false));
+                when = format!("{when} to {}", fmt_time(Some(end), days));
             }
-            let mut reason = format!("ran {when}, code changed {}", fmt_time(edit_at.as_deref(), false));
-            if let Some(src) = edit_source.as_deref().filter(|s| *s != "agent edit") {
+            let mut reason = format!("ran {when}, code changed {}", fmt_time(Some(&g_at), days));
+            if let Some(src) = g_src.as_deref().filter(|s| *s != "agent edit") {
                 reason.push_str(&format!(" ({src})"));
             }
             entry.reason = Some(reason);

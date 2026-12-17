@@ -222,8 +222,8 @@ fn codex_modern_edits() {
 fn codex_modern_claims() {
     let r = codex().modern;
     let texts: Vec<&str> = r.claims.iter().map(|c| c.text.as_str()).collect();
-    assert_eq!(texts.iter().filter(|t| **t == "Fixed checkout, GOAT.").count(), 1);
-    assert!(texts.contains(&"`node checkout.test.js` passes."));
+    // the turn's final message is the summary: progress notes before it are left out when it claims anything
+    assert_eq!(texts, ["`node checkout.test.js` passes."]);
 }
 
 #[test]
@@ -638,4 +638,120 @@ fn repo_checkouts_lists_main_and_worktrees() {
     let got: Vec<PathBuf> = got.iter().map(|p| canon(p)).collect();
     assert_eq!(got, vec![canon(&d.repo), canon(&a), canon(&b)]);
     assert!(awaito_sessions::hooks::repo_checkouts(&d.tmp.path().join("nope").to_string_lossy()).is_empty());
+}
+
+/// Codex's `exec` tool: JavaScript scripts calling `tools.exec_command`, `tools.write_stdin` and
+/// `tools.apply_patch` (Codex 0.177).
+#[test]
+fn codex_exec_scripts() {
+    use serde_json::json;
+    let call = |ts: &str, id: &str, src: &str| Row::J(json!({"timestamp": ts, "type": "response_item",
+        "payload": {"type": "custom_tool_call", "call_id": id, "name": "exec", "input": src}}));
+    let out = |ts: &str, id: &str, printed: &str| Row::J(json!({"timestamp": ts, "type": "response_item",
+        "payload": {"type": "custom_tool_call_output", "call_id": id, "output": [
+            {"type": "input_text", "text": "Script completed\nWall time 0.2 seconds\nOutput:\n"},
+            {"type": "input_text", "text": printed}]}}));
+    let rows = vec![
+        Row::J(json!({"timestamp": "2026-12-16T10:00:00Z", "type": "session_meta", "payload": {"id": "01ex", "cwd": CWD}})),
+        call("2026-12-16T10:01:00Z", "c1", "text(await tools.exec_command({cmd:'cargo test --quiet',max_output_tokens:4000}))"),
+        out("2026-12-16T10:01:05Z", "c1", r#"{"chunk_id":"a","exit_code":101,"output":"test result: FAILED"}"#),
+        call("2026-12-16T10:02:00Z", "c2", "text(await tools.exec_command({cmd:\"npm test\", workdir:'/r/web app', yield_time_ms:1000}))"),
+        out("2026-12-16T10:02:01Z", "c2", r#"{"chunk_id":"b","session_id":77,"output":"running"}"#),
+        call("2026-12-16T10:02:30Z", "c3", "text(await tools.write_stdin({session_id:77,chars:''}))"),
+        out("2026-12-16T10:02:31Z", "c3", r#"{"chunk_id":"c","session_id":77,"output":"still"}"#),
+        call("2026-12-16T10:03:00Z", "c4", "text(await tools.write_stdin({session_id:77,chars:''}))"),
+        out("2026-12-16T10:03:01Z", "c4", r#"{"chunk_id":"d","exit_code":0,"output":"12 passed"}"#),
+        // computed command: left out
+        call("2026-12-16T10:04:00Z", "c5", "const b='x';text(await tools.exec_command({cmd:`cd ${b}; cargo build`}))"),
+        out("2026-12-16T10:04:01Z", "c5", r#"{"exit_code":0,"output":""}"#),
+        // two commands at once: both seen, exit codes unknown
+        call("2026-12-16T10:05:00Z", "c6", "text(await Promise.all([tools.exec_command({cmd:'cargo clippy'}),tools.exec_command({cmd:'ls'})]))"),
+        out("2026-12-16T10:05:01Z", "c6", "[...]"),
+        // the script post-processes the result: exit code unknown
+        call("2026-12-16T10:06:00Z", "c7", "const r=await tools.exec_command({cmd:'pytest -q'});text(r.output.slice(-200))"),
+        out("2026-12-16T10:06:01Z", "c7", "3 passed"),
+        call("2026-12-16T10:07:00Z", "c8", "text(await tools.apply_patch(`*** Begin Patch\n*** Update File: src/a.rs\n@@\n-a\n+b\n*** End Patch`))"),
+        out("2026-12-16T10:07:01Z", "c8", "Success"),
+    ];
+    let tmp = tempfile::tempdir().unwrap();
+    let r = parse_codex_session(write_jsonl(&tmp.path().join("rollout-2026-12-16T10-00-00-01ex.jsonl"), &rows)).unwrap();
+    let got: Vec<(&str, Option<i64>)> = r.commands.iter().map(|c| (c.command.as_str(), c.exit_code)).collect();
+    assert_eq!(got, [
+        ("cargo test --quiet", Some(101)),
+        ("cd '/r/web app' && npm test", Some(0)),
+        ("cargo clippy", None),
+        ("ls", None),
+        ("pytest -q", None),
+    ]);
+    assert_eq!(r.commands[1].ended_at.as_deref(), Some("2026-12-16T10:03:01Z"));
+    assert_eq!(r.edits.len(), 1);
+    assert!(r.edits[0].path.ends_with("src/a.rs"));
+}
+
+/// A command run in another folder than the session's keeps that folder: Claude Code carries a `cd` across
+/// calls (each line has its `cwd`), and Codex items carry their own `cwd`.
+#[test]
+fn commands_keep_the_folder_they_ran_in() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let use_ = |id: &str, cwd: &str, cmd: &str, ts: &str| Row::J(json!({"type": "assistant", "cwd": cwd, "sessionId": "s1", "timestamp": ts,
+        "message": {"role": "assistant", "content": [{"type": "tool_use", "id": id, "name": "Bash", "input": {"command": cmd}}]}}));
+    let res = |id: &str, ts: &str| Row::J(json!({"type": "user", "timestamp": ts, "sessionId": "s1",
+        "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": "ok"}]}}));
+    let rows = vec![
+        use_("t1", "/r", "cargo test", "2026-12-16T10:00:00Z"), res("t1", "2026-12-16T10:00:05Z"),
+        use_("t2", "/r/engine", "cargo test", "2026-12-16T10:01:00Z"), res("t2", "2026-12-16T10:01:05Z"),
+        use_("t3", "/r/my dir", "ls", "2026-12-16T10:02:00Z"), res("t3", "2026-12-16T10:02:05Z"),
+    ];
+    let r = parse_claude_session(write_jsonl(&tmp.path().join("s1.jsonl"), &rows)).unwrap();
+    let got: Vec<&str> = r.commands.iter().map(|c| c.command.as_str()).collect();
+    assert_eq!(got, ["cargo test", "cd /r/engine && cargo test", "cd '/r/my dir' && ls"]);
+
+    let item = |id: &str, cwd: &str, ts: &str| Row::J(json!({"timestamp": ts, "type": "event_msg", "payload": {"type": "item_completed",
+        "item": {"type": "CommandExecution", "id": id, "command": ["/bin/zsh", "-lc", "npm test"], "cwd": cwd, "status": "completed", "exit_code": "0"}}}));
+    let rows = vec![
+        Row::J(json!({"timestamp": "2026-12-16T10:00:00Z", "type": "session_meta", "payload": {"id": "01cw", "cwd": "/r"}})),
+        item("e1", "file:///r", "2026-12-16T10:01:00Z"),
+        item("e2", "file:///r/web", "2026-12-16T10:02:00Z"),
+    ];
+    let r = parse_codex_session(write_jsonl(&tmp.path().join("rollout-2026-12-16T10-00-00-01cw.jsonl"), &rows)).unwrap();
+    let got: Vec<&str> = r.commands.iter().map(|c| c.command.as_str()).collect();
+    assert_eq!(got, ["npm test", "cd /r/web && npm test"]);
+}
+
+/// Stavell's provider-neutral event log (ACP agents, Antigravity...): shell commands with exit codes read
+/// from the result text, edits from edit tools, claims from the latest turn.
+#[test]
+fn tool_event_logs() {
+    use awaito_sessions::parse_tool_events;
+    use serde_json::json;
+    let rows = vec![
+        Row::J(json!({"kind": "user", "text": "fix it", "ts": "2026-12-11T03:20:00Z"})),
+        Row::J(json!({"kind": "session", "session": "agy-1", "provider": "agy", "ts": "2026-12-11T03:20:01Z"})),
+        Row::J(json!({"kind": "tool", "id": "c1", "name": "Bash", "command": "npm test", "ts": "2026-12-11T03:21:00Z"})),
+        Row::J(json!({"kind": "tool_result", "id": "c1", "error": false, "text": "Command exited with code 1.\n\nCommand output:\n1 failed", "ts": "2026-12-11T03:21:05Z"})),
+        Row::J(json!({"kind": "tool", "id": "e1", "name": "Edit", "summary": "Edit /r/src/a.ts", "ts": "2026-12-11T03:22:00Z"})),
+        Row::J(json!({"kind": "tool", "id": "c2", "name": "Bash", "command": "npm test", "ts": "2026-12-11T03:23:00Z"})),
+        Row::J(json!({"kind": "tool_result", "id": "c2", "error": false, "text": "Exit code 0\n12 passed", "ts": "2026-12-11T03:23:05Z"})),
+        Row::J(json!({"kind": "tool", "id": "c3", "name": "Bash", "command": "npm run lint", "ts": "2026-12-11T03:24:00Z"})),
+        Row::J(json!({"kind": "tool_result", "id": "c3", "error": true, "text": "boom", "ts": "2026-12-11T03:24:05Z"})),
+        Row::J(json!({"kind": "tool", "id": "c4", "name": "Bash", "command": "npm run build", "ts": "2026-12-11T03:25:00Z"})),
+        Row::J(json!({"kind": "tool_result", "id": "c4", "error": false, "text": "built", "ts": "2026-12-11T03:25:05Z"})),
+        Row::Raw("not json"),
+        Row::J(json!({"kind": "text", "text": "All tests pass now.", "ts": "2026-12-11T03:26:00Z"})),
+    ];
+    let tmp = tempfile::tempdir().unwrap();
+    let p = write_jsonl(&tmp.path().join("thr-abc.jsonl"), &rows);
+    let r = parse_tool_events(&[tmp.path().join("thr-abc.jsonl.1"), p], "agy").unwrap();
+    let got: Vec<(&str, Option<i64>, CommandStatus)> = r.commands.iter().map(|c| (c.command.as_str(), c.exit_code, c.status)).collect();
+    assert_eq!(got, [
+        ("npm test", Some(1), CommandStatus::Failed),
+        ("npm test", Some(0), CommandStatus::Passed),
+        ("npm run lint", None, CommandStatus::Failed),
+        ("npm run build", None, CommandStatus::Unknown),
+    ]);
+    assert_eq!(r.session_id, "agy-1");
+    assert_eq!(r.last_edit_at.as_deref(), Some("2026-12-11T03:22:00Z"));
+    assert_eq!(r.claims.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), ["All tests pass now."]);
+    assert!(parse_tool_events(&[tmp.path().join("missing.jsonl")], "agy").is_err());
 }
