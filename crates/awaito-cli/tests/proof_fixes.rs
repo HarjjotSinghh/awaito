@@ -60,12 +60,16 @@ fn identity_ignores_env_redirects_and_pipes() {
     let a = check_identity("PATH=$HOME/.cargo/bin:$PATH cargo test --quiet > /tmp/r.log 2>&1");
     let b = check_identity("cargo test --quiet | tail -5");
     let c = check_identity("cargo test --quiet 2>&1");
-    assert_eq!(a, "cargo test --quiet");
+    assert_eq!(a, "cargo test");
     assert_eq!(a, b);
     assert_eq!(a, c);
     assert_eq!(check_identity("timeout 300 node app/tests/a.js 2>&1"), "node app/tests/a.js");
     assert_eq!(check_identity("agent-browser-mcp --script -- node app/tests/a.js | tail"), "node app/tests/a.js");
-    assert_eq!(check_identity("cargo test -- --nocapture"), "cargo test -- --nocapture");
+    assert_eq!(check_identity("cargo test -- --nocapture"), "cargo test");
+    assert_eq!(check_identity("cargo test --test card live -- --ignored --nocapture"), "cargo test --test card live -- --ignored");
+    // quoting styles of one path are one check
+    assert_eq!(check_identity(r#"codesign --verify "/a b/c.app""#), check_identity(r"codesign --verify /a\ b/c.app"));
+    assert_eq!(check_identity(r#"codesign "$B""#), "codesign $B");
 }
 
 #[test]
@@ -218,4 +222,70 @@ fn rerun_keeps_the_assignments_its_variables_need() {
     assert!(r("agent-browser-mcp --script -- sh -c 'STAVELL_CHROMIUM=$AGENT_BROWSER_EXECUTABLE node app/tests/a.js'").is_some());
     // HOME and PATH come from the environment
     assert!(r("PATH=$HOME/.cargo/bin:$PATH cargo test --quiet").is_some());
+}
+
+#[test]
+fn loop_bodies_count_once_per_value() {
+    let c = "cd /repo && for t in a b; do node app/tests/$t.js > /tmp/$t.log 2>&1; echo; done";
+    let m = command_check(c, &[]).unwrap();
+    let each: Vec<(&str, Option<&str>)> = m.each.iter().map(|(s, r)| (s.as_str(), r.as_deref())).collect();
+    assert_eq!(
+        each,
+        [
+            ("node app/tests/a.js > /tmp/a.log 2>&1", Some("cd /repo && node app/tests/a.js > /tmp/a.log 2>&1")),
+            ("node app/tests/b.js > /tmp/b.log 2>&1", Some("cd /repo && node app/tests/b.js > /tmp/b.log 2>&1")),
+        ]
+    );
+    // a glob or expansion in the list is not expanded
+    assert!(command_check("for t in a*; do node app/tests/$t.js; done", &[]).unwrap().each.is_empty());
+    let sess = session(
+        vec![
+            run(c, Some(0), "2026-12-04T14:10:00Z"),
+            run("cd /repo && node app/tests/a.js", Some(0), "2026-12-04T14:20:00Z"),
+        ],
+        None,
+    );
+    let e = build(&sess, None, git_info(), Vec::new());
+    assert_eq!(e.ran.len(), 1, "{:?}", e.ran);
+    assert_eq!(e.ran[0].command.as_deref(), Some("node app/tests/a.js"));
+    assert_eq!(e.ran[0].runs, 2);
+    assert_eq!(e.unverified.len(), 1, "{:?}", e.unverified);
+    assert_eq!(e.unverified[0].command.as_deref(), Some("node app/tests/b.js"));
+    assert_eq!(e.unverified[0].rerun.as_deref(), Some("cd /repo && node app/tests/b.js > /tmp/b.log 2>&1"));
+}
+
+#[test]
+fn a_failure_from_an_unset_variable_is_dropped() {
+    let sess = session(
+        vec![
+            run(r#"B=/x/S.app && codesign --verify "$B""#, Some(0), "2026-12-04T14:10:00Z"),
+            run(r#"codesign --verify "$B""#, Some(1), "2026-12-04T14:20:00Z"),
+            run(r#"codesign --verify "$C""#, Some(1), "2026-12-04T14:21:00Z"),
+        ],
+        None,
+    );
+    let e = build(&sess, None, git_info(), Vec::new());
+    let ran: Vec<(&str, Option<i64>)> = e.ran.iter().map(|r| (r.command.as_deref().unwrap_or(""), r.exit_code)).collect();
+    // `$B` is set by its own runs, so the run without it proves nothing; nothing ever sets `$C`, so it stays
+    assert_eq!(ran, [(r#"codesign --verify "$B""#, Some(0)), (r#"codesign --verify "$C""#, Some(1))]);
+}
+
+#[test]
+fn runs_in_a_gone_folder_count_with_the_repo() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_string_lossy().to_string();
+    write(tmp.path(), "app/tests/t.js", "");
+    let sess = session(
+        vec![
+            run("cd /tmp/stv-gone-xyz && node app/tests/t.js | tail", Some(0), "2026-12-04T14:10:00Z"),
+            run(&format!("cd {root} && node app/tests/t.js"), Some(0), "2026-12-04T14:20:00Z"),
+        ],
+        None,
+    );
+    let mut git = git_info();
+    git.repo_root = Some(root.clone());
+    let e = awaito_cli::evidence::build_evidence(&root, Some(&sess), None, Some(git), Some(Vec::new()), Some(NOW));
+    assert!(e.unverified.is_empty(), "{:?}", e.unverified);
+    assert_eq!(e.ran.len(), 1);
+    assert_eq!(e.ran[0].runs, 2);
 }

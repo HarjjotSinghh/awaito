@@ -917,6 +917,13 @@ pub struct CheckMatch<'a> {
     pub rerun: Option<String>,
     /// `cd` targets before the check, in order (`cd repo && cd app` gives ["repo", "app"]).
     pub cds: Vec<String>,
+    /// A loop body using the loop variable, one entry per value: (shown, rerun) with the value filled in.
+    /// `for t in a b; do node t/$t.js; done` runs `node t/a.js` and `node t/b.js`.
+    pub each: Vec<(String, Option<String>)>,
+    /// Variables the check expands that nothing before it in this command sets (environment ones excepted).
+    pub unset: Vec<String>,
+    /// Variables the check expands that an earlier segment of this command sets.
+    pub set_here: Vec<String>,
 }
 
 /// The check a command runs, or None when it is not a check (read-only inspection, editing, git...).
@@ -956,6 +963,24 @@ pub fn command_check<'a>(command: &str, expected: &'a [ExpectedCheck]) -> Option
     let (kind, exp, idx) = best?;
     let (note, last) = exit_code_note(&segs, &ops, idx);
     let rerun = rerun_of(&segs, idx);
+    let set_before: HashSet<String> = segs[..idx].iter().flat_map(|p| assigned(p)).collect();
+    let used = vars_used(&segs[idx]);
+    let unset: Vec<String> =
+        used.iter().filter(|v| !KNOWN_ENV.contains(&v.as_str()) && !set_before.contains(*v)).cloned().collect();
+    let loop_var = loop_of(&segs, idx).filter(|(v, _)| used.contains(v));
+    let set_here: Vec<String> =
+        used.iter().filter(|v| set_before.contains(*v) && loop_var.as_ref().is_none_or(|(l, _)| l != *v)).cloned().collect();
+    let expand = |shown: &str| -> Vec<(String, Option<String>)> {
+        let Some((v, values)) = &loop_var else { return Vec::new() };
+        values
+            .iter()
+            .map(|val| {
+                let mut one = segs.to_vec();
+                one[idx] = strip_body_words(&fill_var(&segs[idx], v, val));
+                (fill_var(shown, v, val), rerun_of(&one, idx))
+            })
+            .collect()
+    };
     let cds: Vec<String> = segs[..idx]
         .iter()
         .filter_map(|p| {
@@ -966,7 +991,8 @@ pub fn command_check<'a>(command: &str, expected: &'a [ExpectedCheck]) -> Option
     if let Some(m) = inner_hit {
         // the wrapper's exit code is the script's: a problem inside the script comes first
         let cds = [cds, m.cds.clone()].concat();
-        return Some(CheckMatch { note: m.note.or(note), rerun, cds, ..m });
+        let each = expand(&m.shown);
+        return Some(CheckMatch { note: m.note.or(note), rerun, cds, each, unset, set_here, ..m });
     }
     let shown = segs[idx..=last]
         .iter()
@@ -974,7 +1000,41 @@ pub fn command_check<'a>(command: &str, expected: &'a [ExpectedCheck]) -> Option
         .map(|(n, s)| if n == 0 { strip_body_words(s) } else { s.split_whitespace().collect::<Vec<_>>().join(" ") })
         .collect::<Vec<_>>()
         .join(" | ");
-    Some(CheckMatch { kind, expected: exp, note, shown, rerun, cds })
+    let each = expand(&shown);
+    Some(CheckMatch { kind, expected: exp, note, shown, rerun, cds, each, unset, set_here })
+}
+
+re!(LOOP_VALUE, r"^[A-Za-z0-9_./@:+-]+$");
+
+/// The open `for NAME in a b c` loop around segment `idx`: its variable and plain values (no globs or
+/// expansions; at most 50).
+fn loop_of(segs: &[String], idx: usize) -> Option<(String, Vec<String>)> {
+    let mut depth = 0;
+    for j in (0..idx).rev() {
+        match word(&segs[j]).as_str() {
+            "done" => depth += 1,
+            "for" | "while" | "until" | "select" if depth > 0 => depth -= 1,
+            "for" => {
+                let ws = shell_words(&segs[j]);
+                if ws.get(2).map(String::as_str) != Some("in") {
+                    return None;
+                }
+                let values: Vec<String> = ws[3..].to_vec();
+                let plain = !values.is_empty() && values.len() <= 50 && values.iter().all(|v| LOOP_VALUE.is_match(v));
+                return plain.then(|| (ws[1].clone(), values));
+            }
+            "while" | "until" | "select" => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `text` with `$var` and `${var}` replaced by `value`.
+fn fill_var(text: &str, var: &str, value: &str) -> String {
+    let v = regex::escape(var);
+    let re = regex::Regex::new(&format!(r"\$\{{{v}\}}|\${v}\b")).expect("a valid pattern");
+    re.replace_all(text, regex::NoExpand(value)).into_owned()
 }
 
 re!(ASSIGN, r"^[A-Za-z_][A-Za-z0-9_]*=");
@@ -984,12 +1044,20 @@ pub fn shell_words(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
-    for ch in s.chars() {
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
         match quote {
             Some(q) => {
                 cur.push(ch);
                 if ch == q {
                     quote = None;
+                }
+            }
+            // `a\ b` is one word
+            None if ch == '\\' => {
+                cur.push(ch);
+                if let Some(n) = chars.next() {
+                    cur.push(n);
                 }
             }
             None if ch == '\'' || ch == '"' => {
@@ -1856,7 +1924,43 @@ pub fn check_identity(shown: &str) -> String {
             return check_identity(&rest);
         }
     }
-    out.join(" ")
+    // `"a b"`, `'a b'` and `a\ b` are the same word; cargo's output flags do not change what is checked
+    let cargo = out.first() == Some(&"cargo");
+    if cargo {
+        out.retain(|t| !CARGO_NOISE.contains(t));
+        if out.last() == Some(&"--") {
+            out.pop();
+        }
+    }
+    out.iter()
+        .map(|t| {
+            let w = unquote(t);
+            if w.is_empty() || w.contains(char::is_whitespace) { format!("\"{w}\"") } else { w }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+const CARGO_NOISE: &[&str] = &["--quiet", "-q", "--verbose", "-v", "--nocapture"];
+
+/// A shell word with its quotes and backslash escapes removed (`"a b"`, `'a b'`, `a\ b` all give `a b`).
+fn unquote(t: &str) -> String {
+    let mut out = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = t.chars();
+    while let Some(ch) = chars.next() {
+        match (quote, ch) {
+            (None, '\'') | (None, '"') => quote = Some(ch),
+            (Some(q), c) if c == q => quote = None,
+            (None, '\\') | (Some('"'), '\\') => {
+                if let Some(n) = chars.next() {
+                    out.push(n);
+                }
+            }
+            (_, c) => out.push(c),
+        }
+    }
+    out
 }
 
 type Run<'s> = (&'s CommandRun, Option<String>, String, Option<String>);
@@ -1902,11 +2006,28 @@ pub fn build_evidence_with(
     // Group check commands by what they check; the latest run of each decides its bucket.
     let mut groups: Vec<Group> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
+    // One entry per check a command ran: a loop body counts once per loop value.
+    let mut found: Vec<(&CommandRun, CheckMatch, String, Option<String>, String)> = Vec::new();
     for c in session.map(|s| s.commands.as_slice()).unwrap_or(&[]) {
         let Some(m) = command_check(&c.command, &expected) else { continue };
-        let ident = one_line(&check_identity(if m.shown.is_empty() { &c.command } else { &m.shown }), 200);
-        let base_dir = cd_base(&m.cds, &root);
-        if m.expected.is_none() && script_gone(&ident, base_dir.as_deref().unwrap_or(&root)) {
+        let variants = if m.each.is_empty() { vec![(m.shown.clone(), m.rerun.clone())] } else { m.each.clone() };
+        for (shown, rerun) in variants {
+            let ident = one_line(&check_identity(if shown.is_empty() { &c.command } else { &shown }), 200);
+            found.push((c, m.clone(), shown, rerun, ident));
+        }
+    }
+    // `codesign "$B"` failing in a command that never set `$B`, when other runs of it set `$B` themselves,
+    // ran with an empty value: it says nothing about the code
+    let set_vars: HashSet<(&str, &str)> =
+        found.iter().flat_map(|(_, m, _, _, id)| m.set_here.iter().map(move |v| (id.as_str(), v.as_str()))).collect();
+    for (c, m, shown, rerun, ident) in &found {
+        let failed = c.status == CommandStatus::Failed || c.exit_code.is_some_and(|x| x != 0);
+        if failed && m.unset.iter().any(|v| set_vars.contains(&(ident.as_str(), v.as_str()))) {
+            continue;
+        }
+        // a folder that is gone (a throwaway checkout) cannot be rerun; its runs count with the repo's own
+        let base_dir = cd_base(&m.cds, &root).map(|b| if b.is_dir() || !root.is_dir() { b } else { root.clone() });
+        if m.expected.is_none() && script_gone(ident, base_dir.as_deref().unwrap_or(&root)) {
             continue; // a throwaway script that is gone proves nothing about the code now
         }
         let base = base_dir.map(|b| b.to_string_lossy().trim_end_matches('/').to_string()).unwrap_or_default();
@@ -1915,10 +2036,10 @@ pub fn build_evidence_with(
             None => format!("cmd:{base}\u{0}{ident}"),
         };
         let gi = *index.entry(key).or_insert_with(|| {
-            groups.push(Group { exp: m.expected.cloned(), kind: m.kind.clone(), ident, base, runs: Vec::new() });
+            groups.push(Group { exp: m.expected.cloned(), kind: m.kind.clone(), ident: ident.clone(), base, runs: Vec::new() });
             groups.len() - 1
         });
-        groups[gi].runs.push((c, m.note, m.shown, m.rerun));
+        groups[gi].runs.push((c, m.note.clone(), shown.clone(), rerun.clone()));
     }
 
     let mut ran: Vec<CheckEntry> = Vec::new();
