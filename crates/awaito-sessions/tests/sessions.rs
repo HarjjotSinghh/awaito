@@ -762,3 +762,13 @@ fn headings_are_not_claims() {
     let got: Vec<String> = awaito_sessions::sessions::extract_claims([(text, None)], 10).into_iter().map(|c| c.text).collect();
     assert_eq!(got, ["All 12 tests pass."]);
 }
+
+#[test]
+fn quoted_text_is_not_a_claim() {
+    let text = "Cargo rows \"ran 12:58, code changed 13:06\": correct.\n\n\
+                The header \u{201C}No checks ran\u{201D} was misleading.\n\n\
+                Agent says picked up my heading `What I ran`.\n\n\
+                `npm test` passes.\n\nRan \"cargo test\" twice, both green.";
+    let got: Vec<String> = awaito_sessions::sessions::extract_claims([(text, None)], 10).into_iter().map(|c| c.text).collect();
+    assert_eq!(got, ["`npm test` passes.", "Ran \"cargo test\" twice, both green."]);
+}

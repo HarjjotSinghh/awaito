@@ -219,6 +219,8 @@ static CLAIM_NEGATED: LazyLock<Regex> = LazyLock::new(|| {
     re(r"(?i)(?:\b(?:not|never|unverified|untested|unable|without|cannot)\b|n't\b|\bof\s+\w+\s+passes\b)")
 });
 static CODE_FENCE: LazyLock<Regex> = LazyLock::new(|| re(r"(?s)```.*?```"));
+static QUOTED: LazyLock<Regex> = LazyLock::new(|| re("\"[^\"\n]{1,240}\"|\u{201C}[^\u{201D}\n]{1,240}\u{201D}"));
+static BACKTICKED: LazyLock<Regex> = LazyLock::new(|| re(r"`[^`\n]+`"));
 static LIST_MARKER: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*(?:[-*+]|\d+[.)])\s+"));
 static EMPHASIS: LazyLock<Regex> = LazyLock::new(|| re(r"[*_]{1,3}([^*_]+)[*_]{1,3}"));
 static HEADING: LazyLock<Regex> = LazyLock::new(|| re(r"^#+\s*"));
@@ -296,7 +298,11 @@ where
             if bold_line || r.starts_with('#') || s.ends_with(':') {
                 continue;
             }
-            if !CLAIM_VERB.is_match(&s) || CLAIM_FUTURE.is_match(&s) || CLAIM_NEGATED.is_match(&s) {
+            // words inside quotes are someone else's text (a quoted reason, a heading, an example), not a claim:
+            // `"ran 12:58, code changed 13:06": correct` claims nothing; a command in backticks keeps its place
+            let probe = QUOTED.replace_all(&s, "\"\"");
+            let probe = BACKTICKED.replace_all(&probe, "`x`");
+            if !CLAIM_VERB.is_match(&probe) || CLAIM_FUTURE.is_match(&probe) || CLAIM_NEGATED.is_match(&probe) {
                 continue;
             }
             if !seen.insert(s.to_lowercase()) {
