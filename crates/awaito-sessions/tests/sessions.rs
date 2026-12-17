@@ -755,3 +755,10 @@ fn tool_event_logs() {
     assert_eq!(r.claims.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), ["All tests pass now."]);
     assert!(parse_tool_events(&[tmp.path().join("missing.jsonl")], "agy").is_err());
 }
+
+#[test]
+fn headings_are_not_claims() {
+    let text = "**What I ran**\n\n## Tests ran\n\nChecks that ran:\n\nAll 12 tests pass.";
+    let got: Vec<String> = awaito_sessions::sessions::extract_claims([(text, None)], 10).into_iter().map(|c| c.text).collect();
+    assert_eq!(got, ["All 12 tests pass."]);
+}

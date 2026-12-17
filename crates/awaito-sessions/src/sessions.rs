@@ -290,6 +290,12 @@ where
             if !(8..=240).contains(&n) || s.starts_with('|') || s.starts_with('>') {
                 continue;
             }
+            // a heading (`**What I ran**`, `## Checks`, `Tests run:`) labels a section; it claims nothing
+            let r = raw.trim();
+            let bold_line = r.len() > 4 && r.starts_with("**") && r.trim_end_matches(':').ends_with("**");
+            if bold_line || r.starts_with('#') || s.ends_with(':') {
+                continue;
+            }
             if !CLAIM_VERB.is_match(&s) || CLAIM_FUTURE.is_match(&s) || CLAIM_NEGATED.is_match(&s) {
                 continue;
             }
