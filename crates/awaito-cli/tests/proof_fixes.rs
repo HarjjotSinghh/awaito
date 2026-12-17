@@ -3,7 +3,7 @@
 
 mod common;
 
-use awaito_cli::evidence::{check_identity, command_check, covers, display_command, script_gone};
+use awaito_cli::evidence::{cd_base, check_identity, command_check, covers, display_command, script_gone};
 use awaito_sessions::parse_claude_session;
 use common::*;
 
@@ -82,7 +82,8 @@ fn clean_rerun_supersedes_piped_runs() {
     let e = build(&sess, None, git_info(), Vec::new());
     assert_eq!(e.ran.len(), 1, "{:?}", e.ran);
     assert_eq!(e.ran[0].runs, 3);
-    assert_eq!(e.ran[0].command.as_deref(), Some("node app/tests/a.js > /tmp/a.log 2>&1"));
+    assert_eq!(e.ran[0].command.as_deref(), Some("node app/tests/a.js"));
+    assert_eq!(e.ran[0].rerun.as_deref(), Some("node app/tests/a.js > /tmp/a.log 2>&1"));
     assert_eq!(e.unverified.len(), 1);
     assert_eq!(e.unverified[0].runs, 1);
 }
@@ -134,6 +135,12 @@ fn rows_show_the_check_and_rerun_runs_it_alone() {
     );
     assert_eq!(display_command(&m.shown), "node app/tests/proof-card.js");
     assert_eq!(display_command("STV_SHOTS='/a/Stavell QA' X=1 node t.js"), "node t.js");
+    assert_eq!(display_command("cargo clippy --all-targets > /tmp/c.log 2>&1"), "cargo clippy --all-targets");
+    assert_eq!(display_command("cargo test 2>&1 | tail -5"), "cargo test | tail -5");
+    let two = command_check("cd /repo && cd app/src-tauri && cargo test --quiet > /tmp/t.log 2>&1", &[]).unwrap();
+    assert_eq!(two.cds, ["/repo", "app/src-tauri"]);
+    assert_eq!(cd_base(&two.cds, std::path::Path::new("/x")).unwrap(), std::path::Path::new("/repo/app/src-tauri"));
+    assert_eq!(two.rerun.as_deref(), Some("cd /repo && cd app/src-tauri && cargo test --quiet > /tmp/t.log 2>&1"));
     let loop_body = command_check("for t in a b; do node app/tests/$t.js; done", &[]).unwrap();
     assert_eq!(loop_body.rerun, None);
 }

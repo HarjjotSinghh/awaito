@@ -915,6 +915,8 @@ pub struct CheckMatch<'a> {
     /// The check alone, runnable: `cd`/variable segments before it plus the check's own segment. None for
     /// a loop or `if` body and for text with heredocs or inline code stripped out.
     pub rerun: Option<String>,
+    /// `cd` targets before the check, in order (`cd repo && cd app` gives ["repo", "app"]).
+    pub cds: Vec<String>,
 }
 
 /// The check a command runs, or None when it is not a check (read-only inspection, editing, git...).
@@ -954,9 +956,17 @@ pub fn command_check<'a>(command: &str, expected: &'a [ExpectedCheck]) -> Option
     let (kind, exp, idx) = best?;
     let (note, last) = exit_code_note(&segs, &ops, idx);
     let rerun = rerun_of(&segs, idx);
+    let cds: Vec<String> = segs[..idx]
+        .iter()
+        .filter_map(|p| {
+            let ws = shell_words(p);
+            (ws.first().map(String::as_str) == Some("cd")).then(|| ws.get(1).cloned()).flatten()
+        })
+        .collect();
     if let Some(m) = inner_hit {
         // the wrapper's exit code is the script's: a problem inside the script comes first
-        return Some(CheckMatch { note: m.note.or(note), rerun, ..m });
+        let cds = [cds, m.cds.clone()].concat();
+        return Some(CheckMatch { note: m.note.or(note), rerun, cds, ..m });
     }
     let shown = segs[idx..=last]
         .iter()
@@ -964,7 +974,7 @@ pub fn command_check<'a>(command: &str, expected: &'a [ExpectedCheck]) -> Option
         .map(|(n, s)| if n == 0 { strip_body_words(s) } else { s.split_whitespace().collect::<Vec<_>>().join(" ") })
         .collect::<Vec<_>>()
         .join(" | ");
-    Some(CheckMatch { kind, expected: exp, note, shown, rerun })
+    Some(CheckMatch { kind, expected: exp, note, shown, rerun, cds })
 }
 
 re!(ASSIGN, r"^[A-Za-z_][A-Za-z0-9_]*=");
@@ -1026,7 +1036,19 @@ fn rerun_of(segs: &[String], idx: usize) -> Option<String> {
 pub fn display_command(shown: &str) -> String {
     let words = shell_words(shown);
     let start = words.iter().position(|t| !ASSIGN.is_match(t)).unwrap_or(0);
-    words[start..].join(" ")
+    let mut out: Vec<&str> = Vec::new();
+    let mut i = start;
+    while i < words.len() {
+        let t = words[i].as_str();
+        if REDIRECT.is_match(t) {
+            let bare = t.trim_start_matches(|c: char| c.is_ascii_digit() || c == '&').trim_start_matches('>').is_empty();
+            i += if bare { 2 } else { 1 };
+            continue;
+        }
+        out.push(t);
+        i += 1;
+    }
+    out.join(" ")
 }
 
 re!(SCRIPT_PATH, r#"^['"]?([^$'"\s]*?([\w.-]+\.(?:[cm]?[jt]sx?|py|sh|rb)))['"]?$"#);
@@ -1038,22 +1060,36 @@ pub fn script_of(identity: &str) -> Option<(String, String)> {
     })
 }
 
-/// The folder a command `cd`s into first (absolute, against `root`), or None.
-pub fn cd_base(command: &str, root: &Path) -> Option<PathBuf> {
-    let (segs, _) = shell_split_ops(&clean_command(command));
-    let first = shell_words(segs.first()?);
-    if first.first().map(String::as_str) != Some("cd") {
-        return None;
-    }
-    let dir = first.get(1)?.trim_matches(|c| c == '"' || c == '\'');
-    if dir.contains('$') && !dir.starts_with("$HOME") {
-        return None;
-    }
+/// The folder a check ran in after its `cd`s (absolute, against `root`), or None without a `cd`. A target
+/// built from a variable other than `$HOME` is unknown, so the result is None.
+pub fn cd_base(cds: &[String], root: &Path) -> Option<PathBuf> {
     let home = std::env::var("HOME").unwrap_or_default();
-    Some(match dir.strip_prefix("~/").or_else(|| dir.strip_prefix("$HOME/")) {
-        Some(rest) => Path::new(&home).join(rest),
-        None => root.join(dir),
-    })
+    let mut at: Option<PathBuf> = None;
+    for d in cds {
+        let d = d.trim_matches(|c| c == '"' || c == '\'');
+        let rest = d.strip_prefix("~/").or_else(|| d.strip_prefix("$HOME/"));
+        if rest.is_none() && d.contains('$') {
+            return None;
+        }
+        let here = at.clone().unwrap_or_else(|| root.to_path_buf());
+        let next = match rest {
+            Some(r) => Path::new(&home).join(r),
+            None => here.join(d),
+        };
+        // `a/../b` and `./x` read as the same folder as `b` and `x`
+        let mut clean = PathBuf::new();
+        for c in next.components() {
+            match c {
+                std::path::Component::ParentDir => {
+                    clean.pop();
+                }
+                std::path::Component::CurDir => {}
+                other => clean.push(other),
+            }
+        }
+        at = Some(clean);
+    }
+    at
 }
 
 /// True when the script or cargo test target a check ran no longer exists (a throwaway debug script).
@@ -1823,7 +1859,7 @@ pub fn build_evidence_with(
     for c in session.map(|s| s.commands.as_slice()).unwrap_or(&[]) {
         let Some(m) = command_check(&c.command, &expected) else { continue };
         let ident = one_line(&check_identity(if m.shown.is_empty() { &c.command } else { &m.shown }), 200);
-        let base_dir = cd_base(&c.command, &root);
+        let base_dir = cd_base(&m.cds, &root);
         if m.expected.is_none() && script_gone(&ident, base_dir.as_deref().unwrap_or(&root)) {
             continue; // a throwaway script that is gone proves nothing about the code now
         }
