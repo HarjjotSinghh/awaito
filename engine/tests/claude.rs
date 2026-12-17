@@ -2317,13 +2317,13 @@ fn test_subagent_steps_prompt_and_result() {
     let side = |parent: &str, content: Value| {
         json!({"type": "assistant",
         "parent_tool_use_id": parent,
-        "message": {"role": "assistant", "model": "claude-fake", "content": content}})
+        "message": {"role": "assistant", "model": "claude-haiku-5-5", "content": content}})
     };
     let prompt = wired(&[
         main(
             json!([{"type": "tool_use", "id": "toolu_a", "name": "Agent", "input": {
             "description": "Audit the auth tests", "subagent_type": "Explore",
-            "prompt": "Find why the auth tests fail."}}]),
+            "prompt": "Find why the auth tests fail.", "model": "haiku"}}]),
         ),
         json!({"type": "system", "subtype": "task_started", "task_id": "t1", "tool_use_id": "toolu_a",
                "task_type": "local_agent", "description": "Audit the auth tests"}),
@@ -2377,6 +2377,9 @@ fn test_subagent_steps_prompt_and_result() {
     assert_eq!(a["result"], "Found 3 failing tests in auth.ts");
     assert_eq!(a["action"], "Reading auth.ts");
     assert_eq!(subs[1]["result"], "No routes.");
+    // the model each subagent ran on comes from its own frames; the asked-for one from the Agent input
+    assert_eq!((a["model"].as_str(), a["requested"].as_str()), (Some("claude-haiku-5-5"), Some("haiku")));
+    assert_eq!((subs[1]["model"].as_str(), subs[1].get("requested")), (Some("claude-haiku-5-5"), None));
     let evs = c.events(&r.id);
     let tool = evs
         .iter()

@@ -329,6 +329,8 @@ struct ProcState {
     /// subagent started, held until it does (at most `ORPHANS_MAX` parents x `ORPHAN_FRAMES_MAX`).
     known: HashSet<String>,
     task_sub: HashMap<String, String>,
+    /// The model each subagent's own messages report (`message.model`), sent once per change.
+    sub_model: HashMap<String, String>,
     orphans: HashMap<String, Vec<Value>>,
     /// A compaction started (`status: compacting`) and has not ended.
     compacting: bool,
@@ -405,6 +407,7 @@ impl Default for ProcState {
             window: None,
             ctx_used: 0,
             known: HashSet::new(),
+            sub_model: HashMap::new(),
             task_sub: HashMap::new(),
             orphans: HashMap::new(),
             compacting: false,
@@ -1133,6 +1136,21 @@ fn on_line(
         "assistant" => {
             let main = v.get("parent_tool_use_id").is_none_or(Value::is_null);
             let parent = str_of(v, "parent_tool_use_id").map(String::from);
+            // the model a subagent really runs on comes from its own messages, not the thread's
+            if let (Some(p), Some(m)) = (
+                &parent,
+                v.get("message")
+                    .and_then(|m| str_of(m, "model"))
+                    .filter(|m| !m.is_empty() && !m.starts_with('<')),
+            ) && st.sub_model.get(p).map(String::as_str) != Some(m)
+            {
+                if st.sub_model.len() >= ORPHANS_MAX * 4 {
+                    st.sub_model.clear();
+                }
+                st.sub_model.insert(p.clone(), m.to_string());
+                let ev = json!({"kind": "subagent", "id": p, "state": "running", "model": cut(m, 60)});
+                sidechain(&mut st, &mut out, p, ev);
+            }
             if main {
                 // claude sends the whole block before its `content_block_stop`: the final event
                 // below takes over from the streamed one
@@ -1391,6 +1409,10 @@ fn subagent_start(id: &str, input: &Value) -> Value {
     }
     if let Some(p) = str_of(input, "prompt").filter(|p| !p.trim().is_empty()) {
         ev["prompt"] = json!(cut(p, 2000));
+    }
+    // the model the main agent asked for (`model: "haiku"`), if it named one
+    if let Some(m) = pick("model") {
+        ev["requested"] = json!(cut(&m, 60));
     }
     ev
 }

@@ -3672,10 +3672,14 @@ pub fn subagents(cur: Option<&Value>, ev: &Map<String, Value>, at: &str) -> Opti
         .position(|s| s.get("id").and_then(Value::as_str) == Some(id));
     match (pos, state) {
         (None, "done" | "failed" | "stopped") => return None,
+        // a detail (the model) for a subagent this thread never started (a subagent's own subagent)
+        (None, _) if ev.get("name").is_none() && ev.get("type").is_none() && ev.get("model").is_some() => {
+            return None;
+        }
         (Some(i), _) => {
             // details (prompt, current action, result) merge in; an ended state never changes
             let before = list[i].clone();
-            for (k, n) in [("prompt", 2000), ("action", 160), ("result", 4000)] {
+            for (k, n) in [("prompt", 2000), ("action", 160), ("result", 4000), ("model", 60)] {
                 if let Some(v) = ev.get(k).and_then(Value::as_str).filter(|v| !v.is_empty()) {
                     list[i][k] = json!(chars(v, n));
                 }
@@ -3704,7 +3708,7 @@ pub fn subagents(cur: Option<&Value>, ev: &Map<String, Value>, at: &str) -> Opti
             {
                 s["type"] = json!(chars(t, 60));
             }
-            for (k, n) in [("prompt", 2000), ("action", 160)] {
+            for (k, n) in [("prompt", 2000), ("action", 160), ("model", 60), ("requested", 60)] {
                 if let Some(v) = ev.get(k).and_then(Value::as_str).filter(|v| !v.is_empty()) {
                     s[k] = json!(chars(v, n));
                 }
@@ -3740,6 +3744,21 @@ mod subagent_tests {
 
     fn ev(v: Value) -> Map<String, Value> {
         v.as_object().cloned().unwrap()
+    }
+
+    #[test]
+    fn model_merges_in_and_never_starts_a_subagent() {
+        let a = subagents(
+            None,
+            &ev(json!({"id": "t1", "name": "Scan", "state": "running", "requested": "haiku"})),
+            "T0",
+        );
+        let b = subagents(a.as_ref(), &ev(json!({"id": "t1", "state": "running", "model": "claude-haiku-5-5"})), "T1")
+            .unwrap();
+        assert_eq!(b[0]["model"], "claude-haiku-5-5");
+        assert_eq!(b[0]["requested"], "haiku");
+        assert_eq!(b[0]["state"], "running");
+        assert!(subagents(Some(&b), &ev(json!({"id": "t9", "state": "running", "model": "m"})), "T2").is_none());
     }
 
     #[test]
