@@ -65,6 +65,10 @@ pub struct CodexConfig {
     /// with "auto" gpt-6.2-sol still sends `summary: []` for short reasoning, so the default is
     /// "detailed". None leaves codex's own setting.
     pub reasoning_summary: Option<String>,
+    /// The desktop's `compaction.json`: `{<adapter name>: {autoCompactWindow: tokens}}` passes
+    /// `-c model_auto_compact_token_limit=<tokens>` to each new turn process. None leaves codex's
+    /// own default.
+    pub compaction_file: Option<PathBuf>,
 }
 
 impl Default for CodexConfig {
@@ -76,6 +80,7 @@ impl Default for CodexConfig {
             stop_grace: 5.0,
             codex_home: None,
             reasoning_summary: Some("detailed".into()),
+            compaction_file: None,
         }
     }
 }
@@ -142,6 +147,16 @@ fn error_kind(err: &Value) -> Option<String> {
         Value::Object(m) => m.keys().next().cloned(),
         _ => None,
     }
+}
+
+/// The auto-compact limit saved for adapter `name` in `file`, 100,000 to 1,000,000 tokens.
+fn auto_compact_limit(file: Option<&std::path::Path>, name: &str) -> Option<u64> {
+    let saved: Value = serde_json::from_slice(&std::fs::read(file?).ok()?).ok()?;
+    saved
+        .get(name)?
+        .get("autoCompactWindow")?
+        .as_u64()
+        .filter(|w| (100_000..=1_000_000).contains(w))
 }
 
 /// A `contextCompaction` item, from `item/started` or `item/completed`: reported once per item id.
@@ -880,8 +895,12 @@ impl CodexAdapter {
             _ => ("thread/start".to_string(), params),
         };
         let mut cmd = Command::new(&cfg.bin);
-        cmd.arg("app-server")
-            .args(&cfg.extra_args)
+        cmd.arg("app-server");
+        if let Some(w) = auto_compact_limit(cfg.compaction_file.as_deref(), &self.name) {
+            cmd.arg("-c")
+                .arg(format!("model_auto_compact_token_limit={w}"));
+        }
+        cmd.args(&cfg.extra_args)
             .current_dir(&spec.project_path)
             .envs(cfg.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::piped())

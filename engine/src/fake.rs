@@ -15,6 +15,8 @@
 //! - `ask:<type> ...`: emits a live request (permission, question or auth) and waits for respond or stop
 //! - `askmsg ...`: asks a question in plain text (response_capability message) and ends the turn
 //! - `pwd ...`: text "cwd: <project folder>", the folder the turn runs in
+//! - `bigctx:<1h|5m> ...`: a 250,000-token context, then finished ok with usage that wrote the
+//!   prompt cache for that lifetime (idle compaction tests)
 //!
 //! Turns run on a background thread unless the adapter is built with `sync: true`.
 //!
@@ -306,6 +308,17 @@ impl Fake {
             ev["capabilities"] = c;
         }
         emit(ev);
+        if let Some(ttl) = word.strip_prefix("bigctx:") {
+            emit(json!({"kind": "context", "used": 250_000, "window": 1_000_000, "source": "wire"}));
+            let made = if ttl == "5m" {
+                json!({"ephemeral_1h_input_tokens": 0, "ephemeral_5m_input_tokens": 900})
+            } else {
+                json!({"ephemeral_1h_input_tokens": 900, "ephemeral_5m_input_tokens": 0})
+            };
+            emit(json!({"kind": "finished", "ok": true, "text": "done", "stop_reason": "end_turn",
+                        "usage": {"input_tokens": 1, "cache_creation": made}}));
+            return;
+        }
         if p.starts_with("limitblock") {
             emit(
                 json!({"kind": "limit", "scope": "session", "reset_at": self.reset_at, "verified": true,

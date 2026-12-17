@@ -638,6 +638,7 @@ impl Daemon {
                     model: opt_str(p, "model")?.map(String::from),
                     effort: opt_str(p, "effort")?.map(String::from),
                     access: parse_named(p, "access", Access::parse, Access::names())?,
+                    idle_compact: false,
                 };
                 let rec = eng.send(req_str(p, "id")?, req_str(p, "text")?, args)?;
                 Ok(rec_json(self, rec))
@@ -1651,6 +1652,7 @@ pub fn main(args: &[String]) -> i32 {
         let cfg = ClaudeConfig {
             bin: claude_bin(o.claude.as_deref(), &home),
             ask,
+            compaction_file: Some(home.join("compaction.json")),
             ..ClaudeConfig::default()
         };
         if o.claude_accounts {
@@ -1679,6 +1681,7 @@ pub fn main(args: &[String]) -> i32 {
                 let cfg = CodexConfig {
                     env: vec![("PATH".to_string(), path_with(&bin))],
                     bin,
+                    compaction_file: Some(home.join("compaction.json")),
                     ..CodexConfig::default()
                 };
                 adapters.push(Arc::new(CodexAdapter::new(cfg)));
@@ -1718,6 +1721,7 @@ pub fn main(args: &[String]) -> i32 {
     let config = EngineConfig {
         items_dir: Some(home.join("items")),
         auto_continue: true,
+        compaction_file: Some(home.join("compaction.json")),
         ..EngineConfig::default()
     };
     if let Some(file) = &o.profiles {

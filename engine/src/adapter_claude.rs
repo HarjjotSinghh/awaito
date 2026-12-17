@@ -72,6 +72,10 @@ pub struct ClaudeConfig {
     /// thinking blocks reach the transcript as `thinking` events. Off, claude 2.1 sends thinking
     /// blocks with empty text and the adapter has nothing to show.
     pub thinking_summaries: bool,
+    /// The desktop's `compaction.json`: `{<adapter name>: {autoCompactWindow: tokens}}` sets
+    /// `CLAUDE_CODE_AUTO_COMPACT_WINDOW` for each new child. Read at every launch, so a change
+    /// applies from the thread's next process. None leaves claude's own default.
+    pub compaction_file: Option<PathBuf>,
 }
 
 /// The awaito MCP server (`core/mcp_server.py`) added to each Claude thread Awaito starts, so the agent
@@ -156,6 +160,7 @@ impl Default for ClaudeConfig {
             ask: None,
             control_timeout: 5.0,
             thinking_summaries: true,
+            compaction_file: None,
         }
     }
 }
@@ -646,8 +651,11 @@ impl ClaudeAdapter {
         cmd.args(&cfg.extra_args);
         cmd.current_dir(&spec.project_path);
         strip_session_markers(&mut cmd);
-        cmd.envs(cfg.env.iter().map(|(k, v)| (k, v)))
-            .stdin(Stdio::piped())
+        cmd.envs(cfg.env.iter().map(|(k, v)| (k, v)));
+        if let Some(w) = auto_compact_window(cfg.compaction_file.as_deref(), &self.name) {
+            cmd.env("CLAUDE_CODE_AUTO_COMPACT_WINDOW", w.to_string());
+        }
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         #[cfg(unix)]
@@ -1702,6 +1710,17 @@ fn finished(st: &mut ProcState, v: &Value) -> Value {
     st.api_status = None;
     st.turns_done += 1;
     ev
+}
+
+/// The auto-compact window saved for adapter `name` in `file`: 100,000 to 1,000,000 tokens, the
+/// range claude accepts. Anything else (no file, no entry, out of range) leaves claude's default.
+fn auto_compact_window(file: Option<&Path>, name: &str) -> Option<u64> {
+    let saved: Value = serde_json::from_slice(&std::fs::read(file?).ok()?).ok()?;
+    saved
+        .get(name)?
+        .get("autoCompactWindow")?
+        .as_u64()
+        .filter(|w| (100_000..=1_000_000).contains(w))
 }
 
 /// The `context` event for what `st` knows: the window claude reported (else assumed) and the
@@ -3416,5 +3435,22 @@ mod tests {
         let l = claude_models(&ClaudeConfig::default());
         eprintln!("{}", serde_json::to_string_pretty(&l).unwrap());
         assert!(l.len() > 3);
+    }
+
+    #[test]
+    fn auto_compact_window_reads_the_adapter_entry_in_range() {
+        let dir = std::env::temp_dir().join(format!("awaito-acw-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("compaction.json");
+        std::fs::write(
+            &f,
+            r#"{"claude-work":{"autoCompactWindow":256000},"claude":{"autoCompactWindow":5000}}"#,
+        )
+        .unwrap();
+        assert_eq!(auto_compact_window(Some(&f), "claude-work"), Some(256_000));
+        assert_eq!(auto_compact_window(Some(&f), "claude"), None); // below claude's minimum
+        assert_eq!(auto_compact_window(Some(&f), "claude-personal"), None);
+        assert_eq!(auto_compact_window(None, "claude-work"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

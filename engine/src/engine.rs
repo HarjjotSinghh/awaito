@@ -172,6 +172,11 @@ pub struct EngineConfig {
     /// stopped within `AUTO_CONTINUE_WITHIN`, had no open request and has a session to resume. The
     /// daemon turns it on; off by default so tests see the bare reconcile.
     pub auto_continue: bool,
+    /// `compaction.json` the desktop writes: per agent `{idle: "cache"|"off", autoCompactWindow?}`.
+    /// With `idle: "cache"` (the default for Claude agents) an idle thread over
+    /// `IDLE_COMPACT_MIN` tokens is sent `/compact` just before its prompt cache expires. None
+    /// turns idle compaction off.
+    pub compaction_file: Option<PathBuf>,
 }
 
 impl Default for EngineConfig {
@@ -182,6 +187,7 @@ impl Default for EngineConfig {
             clock: None,
             items_dir: None,
             auto_continue: false,
+            compaction_file: None,
         }
     }
 }
@@ -247,6 +253,9 @@ pub struct SendArgs {
     pub effort: Option<String>,
     /// A new access ceiling for the thread from this message on. None or equal: keep the record's.
     pub access: Option<Access>,
+    /// The engine sent this `/compact` itself because the thread sat idle with its prompt cache
+    /// about to expire (`Engine::idle_compact_due`). Marks the `user` event `idleCompact`.
+    pub idle_compact: bool,
 }
 
 impl SendArgs {
@@ -400,6 +409,8 @@ fn recover(rec: &Record, kind: &str, text: &str, patch: &mut Patch) {
 }
 
 struct Inner {
+    /// See `EngineConfig::compaction_file`.
+    compaction_file: Option<PathBuf>,
     store: Arc<ThreadStore>,
     epoch: String,
     clean_start: bool,
@@ -730,6 +741,7 @@ impl Engine {
             items_dir: config.items_dir,
             items_skip: Mutex::new(HashMap::new()),
             items_settled: Mutex::new(HashSet::new()),
+            compaction_file: config.compaction_file,
         }));
         let any = !adapters.is_empty();
         for a in adapters {
@@ -1615,6 +1627,9 @@ impl Engine {
         }
         if let Some(m) = mode {
             ev["mode"] = json!(m);
+        }
+        if args.idle_compact {
+            ev["idleCompact"] = json!(true);
         }
         if let Some(m) = &model {
             ev["model"] = json!(m);
@@ -2749,6 +2764,8 @@ impl Engine {
             }
             if only.is_none() && self.resume_due(&rec, now) {
                 out.resumed.push(rec.id.clone());
+            } else if only.is_none() {
+                self.idle_compact_due(&rec, now);
             }
             if rec.background_pending && !self.agent_alive(&rec) {
                 self.clear_background(&rec.id);
@@ -3014,6 +3031,84 @@ impl Engine {
         );
         if let Err(e) = self.send(&rec.id, RESUME_TEXT, SendArgs::default()) {
             let ev = json!({"kind": "auto_resume_failed", "code": e.code, "message": e.message});
+            let _ = self.0.store.append(&rec.id, ev);
+            return false;
+        }
+        true
+    }
+
+    /// The idle-compaction mode for `agent` from `compaction.json`: "cache" (the default for the
+    /// Claude agents) or "off". Other agents report no prompt-cache lifetime, so they stay off.
+    fn idle_mode(&self, agent: &str) -> bool {
+        let Some(file) = &self.0.compaction_file else {
+            return false;
+        };
+        if !matches!(agent, "claude" | "claude-work" | "claude-personal") {
+            return false;
+        }
+        let saved = std::fs::read(file)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        let mode = saved
+            .as_ref()
+            .and_then(|v| v.get(agent))
+            .and_then(|a| a.get("idle"))
+            .and_then(Value::as_str)
+            .unwrap_or("cache");
+        mode == "cache"
+    }
+
+    /// Send `/compact` to an idle Claude thread whose context is at least `IDLE_COMPACT_MIN` tokens
+    /// once its prompt cache is about to expire (`IDLE_COMPACT_LEAD` before `cacheAt + cacheTtl`),
+    /// so the summary is written from a warm cache and the next message does not pay to re-read
+    /// the whole context. Once per idle spell: `context.idleTried` keeps the `cacheAt` tried.
+    fn idle_compact_due(&self, rec: &Record, now: f64) -> bool {
+        let Some(c) = rec.context.as_ref() else {
+            return false;
+        };
+        let used = c.get("used").and_then(Value::as_u64).unwrap_or(0);
+        let ttl = c.get("cacheTtl").and_then(Value::as_f64).unwrap_or(0.0);
+        let Some(at_s) = c.get("cacheAt").and_then(Value::as_str) else {
+            return false;
+        };
+        let Some(at) = parse_iso(at_s) else {
+            return false;
+        };
+        let end = at + ttl;
+        if used < IDLE_COMPACT_MIN
+            || ttl <= 0.0
+            || now < end - idle_compact_lead(ttl)
+            || now > end - IDLE_COMPACT_LATEST
+            || c.get("idleTried").and_then(Value::as_str) == Some(at_s)
+            || rec.status != Status::Idle
+            || !rec.requests.is_empty()
+            || rec.background_pending
+            || rec.parent_thread_id.is_some()
+            || rec.hidden.is_some()
+            || rec.moved_to.is_some()
+            || rec.session.as_deref().is_none_or(str::is_empty)
+            || rec.last_user.trim() == "/compact"
+            || !self.idle_mode(&rec.agent)
+        {
+            return false;
+        }
+        let mut tried = c.clone();
+        tried["idleTried"] = json!(at_s);
+        // the desktop reads this to keep the compaction turn quiet (no finished alert)
+        tried["idleCompactAt"] = json!(iso(self.now()));
+        let _ = self.0.store.update(
+            &rec.id,
+            Patch {
+                context: Some(Some(tried)),
+                ..Patch::default()
+            },
+        );
+        let args = SendArgs {
+            idle_compact: true,
+            ..SendArgs::default()
+        };
+        if let Err(e) = self.send(&rec.id, "/compact", args) {
+            let ev = json!({"kind": "idle_compact_failed", "code": e.code, "message": e.message});
             let _ = self.0.store.append(&rec.id, ev);
             return false;
         }
@@ -3371,7 +3466,14 @@ impl Engine {
                 f.retry = Some(Some(r));
             }
             "context" => {
-                if let Some(c) = context(&ev, &iso(self.now())) {
+                if let Some(mut c) = context(&ev, &iso(self.now())) {
+                    // the prompt-cache lifetime outlives one model call (see `cache_stamp`), and the
+                    // idle-compaction marks outlive the compaction's own context events
+                    for k in ["cacheTtl", "idleTried", "idleCompactAt"] {
+                        if let Some(x) = rec.context.as_ref().and_then(|p| p.get(k)) {
+                            c[k] = x.clone();
+                        }
+                    }
                     f.context = Some(Some(c));
                 }
             }
@@ -3547,6 +3649,10 @@ impl Engine {
                     ));
                     Status::Error
                 };
+                let cur = f.context.clone().flatten().or_else(|| rec.context.clone());
+                if let Some(c) = cache_stamp(cur, ev.get("usage"), &iso(self.now())) {
+                    f.context = Some(Some(c));
+                }
                 if left == 0 {
                     let open: Vec<&str> = ev
                         .get("open_requests")
@@ -3619,6 +3725,45 @@ impl Engine {
 }
 
 /// `record.context` from a `context` event: `{used, window, threshold?, source, at}`.
+/// Idle threads below this many tokens are cheap to re-read cold, so they are not compacted
+/// (Claude Code's own idle compaction uses the same line).
+const IDLE_COMPACT_MIN: u64 = 200_000;
+/// Do not start an idle compaction this close to the expiry: claude may not resume in time.
+const IDLE_COMPACT_LATEST: f64 = 20.0;
+
+/// How long before the prompt cache expires an idle compaction starts: 5 minutes of a 1 hour
+/// cache, 90 seconds of a 5 minute one. The cache lifetime counts from the last model call, which
+/// ends a little before the turn does.
+fn idle_compact_lead(ttl: f64) -> f64 {
+    (ttl * 0.3).min(300.0)
+}
+
+/// `record.context` after a turn ended: `cacheTtl`, the prompt-cache lifetime the turn's
+/// `usage.cache_creation` shows (3600 or 300 seconds; a turn that only read the cache keeps the
+/// last one), and `cacheAt`, when the turn ended. None when no lifetime is known.
+fn cache_stamp(cur: Option<Value>, usage: Option<&Value>, at: &str) -> Option<Value> {
+    let mut c = cur?;
+    let made = |k: &str| {
+        usage
+            .and_then(|u| u.get("cache_creation"))
+            .and_then(|x| x.get(k))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            > 0
+    };
+    let ttl = if made("ephemeral_1h_input_tokens") {
+        3600
+    } else if made("ephemeral_5m_input_tokens") {
+        300
+    } else {
+        c.get("cacheTtl").and_then(Value::as_u64)?
+    };
+    usage?;
+    c["cacheTtl"] = json!(ttl);
+    c["cacheAt"] = json!(at);
+    Some(c)
+}
+
 fn context(ev: &Map<String, Value>, at: &str) -> Option<Value> {
     let used = ev.get("used").and_then(Value::as_u64)?;
     let window = ev

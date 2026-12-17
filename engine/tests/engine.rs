@@ -1247,3 +1247,88 @@ fn test_partial_notifications_are_throttled() {
     assert_eq!(partial_text(&t, &r.id), None);
     t.store().set_on_change(None);
 }
+
+/// An engine whose clock stands at `t0`, with one fake adapter named `name` and a
+/// `compaction.json` in the store folder.
+fn idle_engine(name: &str, t0: f64) -> (T, std::path::PathBuf) {
+    let b = Base::new();
+    let fake = fake(name);
+    let file = b.store.root().join("compaction.json");
+    let config = EngineConfig {
+        clock: Some(Arc::new(move || t0)),
+        compaction_file: Some(file.clone()),
+        ..EngineConfig::default()
+    };
+    let eng = Engine::with_config(b.store.clone(), vec![dyn_a(&fake)], config).unwrap();
+    (T { b, fake, eng }, file)
+}
+
+/// The prompts the engine sent `/compact` with (the user events it marked `idleCompact`).
+fn idle_compacts(t: &T, tid: &str) -> usize {
+    t.store()
+        .events(tid, None, None)
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "user" && e["idleCompact"] == true && e["text"] == "/compact")
+        .count()
+}
+
+fn big_thread(t: &T, agent: &str, ttl: &str) -> String {
+    let r = t
+        .eng
+        .start(agent, &t.b.proj, &format!("bigctx:{ttl} work"), StartArgs::default())
+        .unwrap();
+    assert!(t.eng.wait(&r.id, 5.0));
+    r.id
+}
+
+#[test]
+fn test_idle_thread_compacts_just_before_its_prompt_cache_expires() {
+    let t0 = 1_800_000_000.0_f64;
+    let (t, _file) = idle_engine("claude-work", t0);
+    let id = big_thread(&t, "claude-work", "1h");
+    let c = t.get(&id).context.unwrap();
+    assert_eq!((c["cacheTtl"].as_u64(), c["used"].as_u64()), (Some(3600), Some(250_000)));
+    // 1 hour cache: the window opens 5 minutes before it expires
+    t.eng.tick(Some(t0 + 3000.0), None);
+    assert_eq!(idle_compacts(&t, &id), 0);
+    t.eng.tick(Some(t0 + 3400.0), None);
+    assert!(t.eng.wait(&id, 5.0));
+    assert_eq!(idle_compacts(&t, &id), 1);
+    assert!(t.fake.calls().iter().any(|c| matches!(c, Call::Send { prompt, .. } if prompt == "/compact")));
+    // once per idle spell
+    t.eng.tick(Some(t0 + 3450.0), None);
+    assert!(t.eng.wait(&id, 5.0));
+    assert_eq!(idle_compacts(&t, &id), 1);
+}
+
+#[test]
+fn test_idle_compaction_follows_the_cache_lifetime_and_the_setting() {
+    let t0 = 1_800_000_000.0_f64;
+    let (t, file) = idle_engine("claude-work", t0);
+    // 5 minute cache: 90 seconds of lead
+    let short = big_thread(&t, "claude-work", "5m");
+    t.eng.tick(Some(t0 + 200.0), None);
+    assert_eq!(idle_compacts(&t, &short), 0);
+    t.eng.tick(Some(t0 + 230.0), None);
+    assert!(t.eng.wait(&short, 5.0));
+    assert_eq!(idle_compacts(&t, &short), 1);
+    // past the expiry it is too late: a cold read costs the same either way
+    let late = big_thread(&t, "claude-work", "5m");
+    t.eng.tick(Some(t0 + 290.0), None);
+    assert_eq!(idle_compacts(&t, &late), 0);
+    // switched off for this agent
+    fs::write(&file, r#"{"claude-work":{"idle":"off"}}"#).unwrap();
+    let off = big_thread(&t, "claude-work", "1h");
+    t.eng.tick(Some(t0 + 3400.0), None);
+    assert_eq!(idle_compacts(&t, &off), 0);
+}
+
+#[test]
+fn test_agents_without_a_cache_lifetime_never_idle_compact() {
+    let t0 = 1_800_000_000.0_f64;
+    let (t, _file) = idle_engine("fake", t0);
+    let id = big_thread(&t, "fake", "1h");
+    t.eng.tick(Some(t0 + 3400.0), None);
+    assert_eq!(idle_compacts(&t, &id), 0);
+}
