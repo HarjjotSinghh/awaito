@@ -2148,7 +2148,16 @@ const ANY_ORDER: &[&str] = &[
 /// Flags and arguments in a fixed order where order does not change what runs: `cargo test --locked
 /// --offline -p a` and `cargo test -p a --offline --locked` are the same check, as are `ruff check b a` and
 /// `ruff check a b`.
-fn canonical_order(words: Vec<String>) -> Vec<String> {
+fn canonical_order(mut words: Vec<String>) -> Vec<String> {
+    // a tool called through its install folder is the same tool: `/usr/bin/codesign`, `~/.cargo/bin/rustfmt` and
+    // `node_modules/.bin/eslint` are `codesign`, `rustfmt` and `eslint`; a script path keeps its folder
+    if let Some(w) = words.first_mut()
+        && let Some((dir, name)) = w.rsplit_once('/')
+        && (dir.ends_with("/bin") || dir.ends_with("/sbin") || dir.ends_with("/.bin") || dir == "~/.cargo/bin")
+        && !name.is_empty()
+    {
+        *w = name.to_string();
+    }
     let Some(first) = words.first().map(String::as_str) else { return words };
     if first == "cargo" {
         // `cargo [+toolchain] sub ...`; arguments after `--` go to the test binary and keep their order

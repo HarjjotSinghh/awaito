@@ -405,6 +405,12 @@ fn flag_order_does_not_split_a_check() {
     assert_ne!(check_identity("cargo test -- a b"), check_identity("cargo test -- b a"));
     assert_eq!(check_identity("ruff check b.py a.py"), check_identity("ruff check a.py b.py"));
     assert_ne!(check_identity("node a.js b"), check_identity("node b a.js"));
+    // the tool's install folder does not make another check; a script's folder does
+    assert_eq!(check_identity("/Users/me/.cargo/bin/rustfmt --check a.rs"), check_identity("rustfmt --check a.rs"));
+    assert_eq!(check_identity("~/.cargo/bin/cargo test"), check_identity("cargo test"));
+    assert_eq!(check_identity("/usr/bin/codesign --verify X.app"), check_identity("codesign --verify X.app"));
+    assert_eq!(check_identity("node_modules/.bin/eslint src"), check_identity("eslint src"));
+    assert_ne!(check_identity("./scripts/test.sh"), check_identity("test.sh"));
 }
 
 #[test]
