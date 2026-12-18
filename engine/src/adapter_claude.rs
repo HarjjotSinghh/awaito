@@ -286,7 +286,8 @@ struct ProcState {
     /// Outside a turn a change is sent as a `background` event, so the thread leaves "working"
     /// when the last background task ends, and never stays pending once claude is gone.
     bg_told: bool,
-    scoped: bool,
+    /// The desktop tool binding this child started with (`binding`). None: no binding.
+    binding: Option<String>,
     /// When the last stdout line came.
     last_line: Instant,
     interrupting: bool,
@@ -390,7 +391,7 @@ impl Default for ProcState {
             tasks: HashSet::new(),
             subs: HashMap::new(),
             bg_told: false,
-            scoped: false,
+            binding: None,
             last_line: Instant::now(),
             interrupting: false,
             stopping: false,
@@ -692,7 +693,7 @@ impl ClaudeAdapter {
             st.turn = true;
             st.access = spec.access;
             st.emit = Some(emit);
-            st.scoped = !crate::adapter::host(spec)?.is_null();
+            st.binding = binding(spec)?;
             st.model = spec.model.clone().filter(|m| !m.is_empty());
             st.effort = spec.effort.clone().filter(|e| !e.is_empty());
             st.mode = Some(mode.clone());
@@ -1474,6 +1475,25 @@ fn sidechain(st: &mut ProcState, out: &mut Vec<Value>, parent: &str, ev: Value) 
 /// How long background work must stay gone before the engine hears `background_pending: false`.
 const BG_SETTLE: Duration = Duration::from_millis(1500);
 
+/// What the desktop bound to a child: its host scope and the bytes of the MCP config it names.
+/// `--mcp-config` is read only at startup, so a turn restarts the child only when this changes,
+/// never just because a binding exists (that ended every turn's child and refused follow-ups
+/// while subagents ran).
+fn binding(spec: &RunSpec) -> Result<Option<String>, AdapterError> {
+    let host = crate::adapter::host(spec)?;
+    if host.is_null() {
+        return Ok(None);
+    }
+    let config = host["claudeConfig"]
+        .as_str()
+        .and_then(|p| std::fs::read(p).ok())
+        .unwrap_or_default();
+    Ok(Some(format!(
+        "{host}\n{}",
+        String::from_utf8_lossy(&config)
+    )))
+}
+
 /// Claude still works with no turn of ours: its own turn, an open ask, or a running task.
 fn bg_pending(st: &ProcState) -> bool {
     st.auto || !st.asks.is_empty() || !st.tasks.is_empty()
@@ -2037,16 +2057,19 @@ impl Adapter for ClaudeAdapter {
                 if st.turn {
                     return Err(AdapterError::failed("claude is still running a turn"));
                 }
-                if !crate::adapter::host(&spec)?.is_null() || st.scoped {
-                    if bg_pending(&st) {
-                        return Err(AdapterError::failed(
-                            "Wait for background work before attaching tools",
-                        ));
+                let want = binding(&spec)?;
+                if want != st.binding {
+                    if !bg_pending(&st) {
+                        switch_log(&spec, "restart", "tool binding changed");
+                        st.stopping = true; // its exit is ours, not a crash
+                        drop(st);
+                        self.reap(&p);
+                        return self.spawn(&spec, emit, true);
                     }
-                    st.stopping = true;
-                    drop(st);
-                    self.reap(&p);
-                    return self.spawn(&spec, emit, true);
+                    // Restarting would end the running subagents and open asks. Keep the child
+                    // and its tools; `st.binding` stays old, so a later turn restarts it.
+                    let why = "tool binding changed; background work runs";
+                    switch_log(&spec, "next child", why);
                 }
                 if st.runs_other(&spec) {
                     let pending = self.begin_switch(&p, &mut st, &spec);
