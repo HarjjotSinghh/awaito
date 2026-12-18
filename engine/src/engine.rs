@@ -172,7 +172,8 @@ pub struct EngineConfig {
     /// stopped within `AUTO_CONTINUE_WITHIN`, had no open request and has a session to resume. The
     /// daemon turns it on; off by default so tests see the bare reconcile.
     pub auto_continue: bool,
-    /// `compaction.json` the desktop writes: per agent `{idle: "cache"|"off", autoCompactWindow?}`.
+    /// `compaction.json` the desktop writes: per agent `{idle: "cache"|"off", autoCompactWindow?}`,
+    /// plus `noIdle: [thread id]` for threads the desktop archived.
     /// With `idle: "cache"` (the default for Claude agents) an idle thread over
     /// `IDLE_COMPACT_MIN` tokens is sent `/compact` just before its prompt cache expires. None
     /// turns idle compaction off.
@@ -3037,9 +3038,11 @@ impl Engine {
         true
     }
 
-    /// The idle-compaction mode for `agent` from `compaction.json`: "cache" (the default for the
-    /// Claude agents) or "off". Other agents report no prompt-cache lifetime, so they stay off.
-    fn idle_mode(&self, agent: &str) -> bool {
+    /// Idle compaction is on for `tid` (an `agent` thread) in `compaction.json`: the agent's mode is
+    /// "cache" (the default for the Claude agents, not "off") and the desktop did not list the
+    /// thread under `noIdle` (archived threads). Other agents report no prompt-cache lifetime, so
+    /// they stay off.
+    fn idle_on(&self, agent: &str, tid: &str) -> bool {
         let Some(file) = &self.0.compaction_file else {
             return false;
         };
@@ -3049,13 +3052,17 @@ impl Engine {
         let saved = std::fs::read(file)
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        let saved = saved.as_ref();
+        let skipped = saved
+            .and_then(|v| v.get("noIdle"))
+            .and_then(Value::as_array)
+            .is_some_and(|ids| ids.iter().any(|x| x.as_str() == Some(tid)));
         let mode = saved
-            .as_ref()
             .and_then(|v| v.get(agent))
             .and_then(|a| a.get("idle"))
             .and_then(Value::as_str)
             .unwrap_or("cache");
-        mode == "cache"
+        mode == "cache" && !skipped
     }
 
     /// Send `/compact` to an idle Claude thread whose context is at least `IDLE_COMPACT_MIN` tokens
@@ -3088,7 +3095,7 @@ impl Engine {
             || rec.moved_to.is_some()
             || rec.session.as_deref().is_none_or(str::is_empty)
             || rec.last_user.trim() == "/compact"
-            || !self.idle_mode(&rec.agent)
+            || !self.idle_on(&rec.agent, &rec.id)
         {
             return false;
         }

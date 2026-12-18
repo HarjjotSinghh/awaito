@@ -1325,6 +1325,22 @@ fn test_idle_compaction_follows_the_cache_lifetime_and_the_setting() {
 }
 
 #[test]
+fn test_archived_threads_never_idle_compact() {
+    let t0 = 1_800_000_000.0_f64;
+    let (t, file) = idle_engine("claude-work", t0);
+    let kept = big_thread(&t, "claude-work", "1h");
+    let archived = big_thread(&t, "claude-work", "1h");
+    fs::write(&file, format!(r#"{{"noIdle":["{archived}"]}}"#)).unwrap();
+    t.eng.tick(Some(t0 + 3400.0), None);
+    assert!(t.eng.wait(&kept, 5.0));
+    assert_eq!(idle_compacts(&t, &archived), 0);
+    assert_eq!(idle_compacts(&t, &kept), 1);
+    // the desktop sorts by the turn the compaction followed, so `idleTried` outlives the turn
+    let c = t.get(&kept).context.unwrap();
+    assert!(c["idleTried"].is_string() && c["idleCompactAt"].is_string());
+}
+
+#[test]
 fn test_agents_without_a_cache_lifetime_never_idle_compact() {
     let t0 = 1_800_000_000.0_f64;
     let (t, _file) = idle_engine("fake", t0);
