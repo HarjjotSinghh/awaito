@@ -835,6 +835,11 @@ fn main() {
         return;
     }
     log("argv", &json!(args));
+    let stavell: serde_json::Map<String, Value> = std::env::vars()
+        .filter(|(k, _)| k.starts_with("STAVELL_"))
+        .map(|(k, v)| (k, json!(v)))
+        .collect();
+    log("env", &Value::Object(stavell));
     let after = |flag: &str| {
         args.iter()
             .position(|a| a == flag)

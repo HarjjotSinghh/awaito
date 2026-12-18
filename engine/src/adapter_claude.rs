@@ -643,16 +643,16 @@ impl ClaudeAdapter {
                 json!({"showThinkingSummaries": true})
             ));
         }
-        if let Some(path) = crate::adapter::host(spec)?["claudeConfig"].as_str() {
+        let host = crate::adapter::host(spec)?;
+        if let Some(path) = host["claudeConfig"].as_str() {
             cmd.arg(format!("--mcp-config={path}"));
         }
-        if let Some(ask) = &cfg.ask {
-            cmd.args(ask.args(&spec.thread_id));
-        }
+        cmd.args(prompt_args(cfg.ask.as_ref(), host, &spec.thread_id));
         cmd.args(&cfg.extra_args);
         cmd.current_dir(&spec.project_path);
         strip_session_markers(&mut cmd);
         cmd.envs(cfg.env.iter().map(|(k, v)| (k, v)));
+        cmd.envs(host_env(host));
         if let Some(w) = auto_compact_window(cfg.compaction_file.as_deref(), &self.name) {
             cmd.env("CLAUDE_CODE_AUTO_COMPACT_WINDOW", w.to_string());
         }
@@ -1157,7 +1157,8 @@ fn on_line(
                     st.sub_model.clear();
                 }
                 st.sub_model.insert(p.clone(), m.to_string());
-                let ev = json!({"kind": "subagent", "id": p, "state": "running", "model": cut(m, 60)});
+                let ev =
+                    json!({"kind": "subagent", "id": p, "state": "running", "model": cut(m, 60)});
                 sidechain(&mut st, &mut out, p, ev);
             }
             if main {
@@ -1492,6 +1493,47 @@ fn binding(spec: &RunSpec) -> Result<Option<String>, AdapterError> {
         "{host}\n{}",
         String::from_utf8_lossy(&config)
     )))
+}
+
+/// The ask tool's arguments plus the desktop's `appendPrompt` (who and where this thread is, Stavell
+/// orchestration v2 B). Claude takes one `--append-system-prompt`, so both texts share it.
+fn prompt_args(ask: Option<&AskTool>, host: &Value, thread_id: &str) -> Vec<String> {
+    let extra = host["appendPrompt"]
+        .as_str()
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
+    let mut args = ask.map(|a| a.args(thread_id)).unwrap_or_default();
+    let Some(extra) = extra else { return args };
+    match args
+        .iter_mut()
+        .find(|a| a.starts_with("--append-system-prompt="))
+    {
+        Some(a) => {
+            a.push(' ');
+            a.push_str(extra);
+        }
+        None => args.push(format!("--append-system-prompt={extra}")),
+    }
+    args
+}
+
+/// Environment the desktop asks for: `STAVELL_*` names with string values only, so a binding can
+/// never change PATH, the account directory or anything else the engine set.
+fn host_env(host: &Value) -> Vec<(String, String)> {
+    host["env"]
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .filter(|(k, _)| {
+                    k.starts_with("STAVELL_")
+                        && k.len() <= 64
+                        && k.bytes()
+                            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                })
+                .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Claude still works with no turn of ours: its own turn, an open ask, or a running task.
@@ -3288,8 +3330,8 @@ mod tests {
         let (ask, event) = request_event("r", &req);
         assert_eq!(event["payload"]["onceOnly"], true);
         let answer = |choice| {
-            answer_line("r", &ask, &Answer::new(choice), Access::Supervised)
-                ["response"]["response"].clone()
+            answer_line("r", &ask, &Answer::new(choice), Access::Supervised)["response"]["response"]
+                .clone()
         };
         assert_eq!(answer(Decision::Accept)["behavior"], "allow");
         let persistent = answer(Decision::AcceptForSession);

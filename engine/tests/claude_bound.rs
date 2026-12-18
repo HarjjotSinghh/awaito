@@ -19,6 +19,8 @@ use serde_json::{Value, json};
 
 /// The MCP config each test binds, by project path (tests run in parallel).
 static BOUND: Mutex<Vec<(String, PathBuf)>> = Mutex::new(Vec::new());
+/// Extra host keys per project path (appendPrompt, env).
+static EXTRA: Mutex<Vec<(String, Value)>> = Mutex::new(Vec::new());
 
 fn same(a: &str, b: &str) -> bool {
     let canon = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| p.into());
@@ -32,7 +34,15 @@ fn install_policy() {
             bound
                 .iter()
                 .find(|(p, _)| same(p, &rec.project.path))
-                .map(|(_, f)| json!({"claudeConfig": f}))
+                .map(|(p, f)| {
+                    let mut scope = json!({"claudeConfig": f});
+                    if let Some((_, extra)) = EXTRA.lock().unwrap().iter().find(|(q, _)| q == p) {
+                        for (k, v) in extra.as_object().unwrap() {
+                            scope[k] = v.clone();
+                        }
+                    }
+                    scope
+                })
         }),
         matches_account: |_, _| true,
     });
@@ -204,4 +214,36 @@ fn test_changed_binding_waits_for_background_work() {
         "{:?}",
         c.kinds(&r.id)
     );
+}
+
+/// Stavell orchestration v2 B: the desktop tells the agent who and where it is, once, through
+/// `--append-system-prompt`, and hands `STAVELL_*` variables to the child (nothing else).
+#[test]
+fn test_host_prompt_and_env_reach_claude() {
+    let c = C::new();
+    EXTRA.lock().unwrap().push((
+        c.b.proj.clone(),
+        json!({"appendPrompt": "You run inside Stavell, thread thr-x.",
+               "env": {"STAVELL_THREAD_ID": "thr-x", "PATH": "/evil", "STAVELL_bad": "1", "STAVELL_N": 3}}),
+    ));
+    let r = c
+        .eng
+        .start("claude", &c.b.proj, "hello", StartArgs::default())
+        .unwrap();
+    c.wait(&r.id);
+    let argv = &c.argvs()[0];
+    let prompts: Vec<_> = argv
+        .iter()
+        .filter(|a| a.starts_with("--append-system-prompt="))
+        .collect();
+    assert_eq!(prompts.len(), 1, "{argv:?}");
+    assert!(prompts[0].ends_with("You run inside Stavell, thread thr-x."));
+    let env: Vec<Value> = std::fs::read_to_string(&c.log)
+        .unwrap()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|e| e["what"] == "env")
+        .map(|e| e["v"].clone())
+        .collect();
+    assert_eq!(env[0], json!({"STAVELL_THREAD_ID": "thr-x"}));
 }
