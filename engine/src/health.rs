@@ -120,7 +120,12 @@ fn status_kind(status: u64) -> Option<&'static str> {
 pub fn classify_text(msg: &str) -> &'static str {
     let m = msg.to_ascii_lowercase();
     let has = |ws: &[&str]| ws.iter().any(|w| m.contains(w));
-    if has(&["out of credits", "insufficient credits"]) {
+    if has(&[
+        "out of credits",
+        "insufficient credits",
+        "payment required",
+        "balance exhausted",
+    ]) {
         "budget"
     } else if has(&[
         "usage limit",

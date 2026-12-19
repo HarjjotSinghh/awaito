@@ -125,6 +125,32 @@ fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str)
 }
 
+/// The words a JSON-RPC error carries for a person. Agents such as Grok Build send
+/// `"Internal error"` and put the real reason (`402 Payment Required: usage balance
+/// exhausted`) in `data`, so the detail wins over a generic JSON-RPC name.
+fn rpc_error_text(e: &Value) -> Option<String> {
+    let msg = str_of(e, "message").map(str::trim).filter(|m| !m.is_empty());
+    let data = &e["data"];
+    let detail = data
+        .as_str()
+        .or_else(|| str_of(data, "message"))
+        .or_else(|| str_of(data, "details"))
+        .or_else(|| str_of(data, "error"))
+        .map(str::trim)
+        .filter(|d| !d.is_empty() && Some(*d) != msg);
+    let generic = msg.is_none_or(|m| {
+        matches!(
+            m.to_ascii_lowercase().as_str(),
+            "internal error" | "server error" | "invalid params" | "invalid request" | "error"
+        )
+    });
+    match (msg, detail) {
+        (Some(m), Some(d)) if !generic => Some(cut(&format!("{m}: {d}"), 400)),
+        (_, Some(d)) => Some(cut(d, 400)),
+        (m, None) => m.map(str::to_owned),
+    }
+}
+
 fn cut(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
         return s.to_string();
@@ -486,8 +512,7 @@ impl ProcState {
             }
             _ => {
                 let msg = err
-                    .and_then(|e| str_of(e, "message"))
-                    .map(String::from)
+                    .and_then(rpc_error_text)
                     .or_else(|| self.error.clone())
                     .unwrap_or_else(|| match reason {
                         Some("refusal") => "ACP agent refused to continue the turn".to_string(),
@@ -893,9 +918,20 @@ impl AcpAdapter {
         // sessions carry no host binding and retain their existing access modes.
         let scope = crate::adapter::host(spec)?;
         if !scope["route"].is_null() {
-            if spec.access != Access::Supervised || self.orchestration_route().as_ref()!=Some(&scope["route"]) ||
-               scope["profile"]!=self.name || spec.model.as_deref().is_none_or(str::is_empty) {
-                return Err(AdapterError::failed("Stavell provider or access changed"));
+            // Say which check failed: "provider or access changed" left the user guessing.
+            let why = if spec.access != Access::Supervised {
+                Some("Stavell tools for this agent need Supervised access. Switch the thread to Supervised, or start it again")
+            } else if scope["profile"] != self.name {
+                Some("Stavell tools were granted to a different agent. Start a new thread for this one")
+            } else if self.orchestration_route().as_ref() != Some(&scope["route"]) {
+                Some("This agent's launcher changed since Stavell granted its tools. Start a new thread")
+            } else if spec.model.as_deref().is_none_or(str::is_empty) {
+                Some("Pick a model for this agent: Stavell tools need one")
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                return Err(AdapterError::failed(why));
             }
         } else if crate::adapter::bound(scope)
             && (self.name != "agy"
@@ -1611,7 +1647,7 @@ fn on_line(p: &Proc, v: &Value) -> (Option<Emit>, Vec<Value>) {
                 }
                 Call::Open(m) => {
                     if let Some(e) = err {
-                        let msg = str_of(e, "message").unwrap_or("no reply").to_string();
+                        let msg = rpc_error_text(e).unwrap_or_else(|| "no reply".into());
                         if m == "session/resume" && !st.stopping {
                             // agy's own advice: a session it cannot resume may still load
                             let sid = st.session.clone();
@@ -1701,7 +1737,7 @@ fn on_line(p: &Proc, v: &Value) -> (Option<Emit>, Vec<Value>) {
                 }
                 Call::Config(key, value) => {
                     if let Some(e) = err {
-                        let msg = str_of(e, "message").unwrap_or("refused");
+                        let msg = rpc_error_text(e).unwrap_or_else(|| "refused".into());
                         if st.turn {
                             st.error = Some(format!("ACP agent refused {key} {value}: {msg}"));
                             out.extend(st.finished(None, None));
@@ -2552,6 +2588,19 @@ mod tests {
         assert_eq!(payload["onceOnly"], true);
         assert_eq!(lock(&p.st).asks.values().next().unwrap().options.len(), 2);
         assert!(ask(5).is_empty());
+    }
+
+    #[test]
+    fn rpc_errors_keep_the_real_reason_from_data() {
+        // Grok Build, 19 Dec: the user only ever saw "Internal error".
+        let grok = json!({"code":-32603,"message":"Internal error","data":{"message":"API error (status 402 Payment Required): Grok Build usage balance exhausted","http_status":402}});
+        let text = rpc_error_text(&grok).unwrap();
+        assert!(text.starts_with("API error (status 402") && !text.contains("Internal"));
+        assert_eq!(crate::health::classify_text(&text), "budget");
+        assert_eq!(rpc_error_text(&json!({"message":"Unauthorized: run agy login"})).unwrap(), "Unauthorized: run agy login");
+        assert_eq!(rpc_error_text(&json!({"message":"Bad model","data":"no such id"})).unwrap(), "Bad model: no such id");
+        assert_eq!(rpc_error_text(&json!({"message":"Internal error"})).unwrap(), "Internal error");
+        assert!(rpc_error_text(&json!({})).is_none());
     }
 
     #[test]
