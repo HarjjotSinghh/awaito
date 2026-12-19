@@ -169,6 +169,11 @@ fn main() {
         return;
     }
     log("argv", json!(args));
+    let stavell: serde_json::Map<String, Value> = std::env::vars()
+        .filter(|(k, _)| k.starts_with("STAVELL_"))
+        .map(|(k, v)| (k, json!(v)))
+        .collect();
+    log("env", Value::Object(stavell));
     let home = std::env::var("CODEX_HOME").unwrap_or_else(|_| "/tmp/fake-codex".into());
     let mut replay: Option<Replay> = None;
     let mut model = "gpt-6.2-sol".to_string();

@@ -652,7 +652,7 @@ impl ClaudeAdapter {
         cmd.current_dir(&spec.project_path);
         strip_session_markers(&mut cmd);
         cmd.envs(cfg.env.iter().map(|(k, v)| (k, v)));
-        cmd.envs(host_env(host));
+        cmd.envs(crate::adapter::host_env(host));
         if let Some(w) = auto_compact_window(cfg.compaction_file.as_deref(), &self.name) {
             cmd.env("CLAUDE_CODE_AUTO_COMPACT_WINDOW", w.to_string());
         }
@@ -1515,25 +1515,6 @@ fn prompt_args(ask: Option<&AskTool>, host: &Value, thread_id: &str) -> Vec<Stri
         None => args.push(format!("--append-system-prompt={extra}")),
     }
     args
-}
-
-/// Environment the desktop asks for: `STAVELL_*` names with string values only, so a binding can
-/// never change PATH, the account directory or anything else the engine set.
-fn host_env(host: &Value) -> Vec<(String, String)> {
-    host["env"]
-        .as_object()
-        .map(|m| {
-            m.iter()
-                .filter(|(k, _)| {
-                    k.starts_with("STAVELL_")
-                        && k.len() <= 64
-                        && k.bytes()
-                            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-                })
-                .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_owned())))
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 /// Claude still works with no turn of ours: its own turn, an open ask, or a running task.

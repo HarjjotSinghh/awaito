@@ -36,6 +36,25 @@ pub(crate) fn host(spec: &RunSpec) -> Result<&Value, AdapterError> {
     Ok(scope)
 }
 
+/// Environment the desktop asks for: `STAVELL_*` names with string values only, so a binding can
+/// never change PATH, the account directory or anything else the engine set.
+pub(crate) fn host_env(host: &Value) -> Vec<(String, String)> {
+    host["env"]
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .filter(|(k, _)| {
+                    k.starts_with("STAVELL_")
+                        && k.len() <= 64
+                        && k.bytes()
+                            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                })
+                .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Called by the adapter, from any thread, once per event.
 pub type Emit = Arc<dyn Fn(Value) + Send + Sync>;
 

@@ -878,6 +878,15 @@ impl CodexAdapter {
         if let Some(servers) = scope.get("servers") {
             params["config"] = json!({"mcp_servers": servers});
         }
+        // who and where this thread is (Stavell orchestration gaps B); codex takes it as
+        // developer instructions on start, resume and fork alike
+        if let Some(p) = scope["appendPrompt"]
+            .as_str()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            params["developerInstructions"] = json!(p);
+        }
         let opener = match session {
             // a fork's first turn: codex branches the source thread in this child, then runs it
             Some(s) if resume && parse_fork_session(s).is_some() => {
@@ -903,6 +912,7 @@ impl CodexAdapter {
         cmd.args(&cfg.extra_args)
             .current_dir(&spec.project_path)
             .envs(cfg.env.iter().map(|(k, v)| (k, v)))
+            .envs(crate::adapter::host_env(scope))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

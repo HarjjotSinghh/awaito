@@ -245,5 +245,8 @@ fn test_host_prompt_and_env_reach_claude() {
         .filter(|e| e["what"] == "env")
         .map(|e| e["v"].clone())
         .collect();
-    assert_eq!(env[0], json!({"STAVELL_THREAD_ID": "thr-x"}));
+    // only the bound names arrive (a test run inside Stavell may inherit other STAVELL_* names)
+    let got = &env[0];
+    assert_eq!(got["STAVELL_THREAD_ID"], "thr-x");
+    assert!(got.get("STAVELL_bad").is_none() && got.get("STAVELL_N").is_none());
 }
