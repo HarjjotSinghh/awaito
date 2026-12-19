@@ -266,6 +266,8 @@ struct ProcState {
     asks: HashMap<String, Ask>,
     /// The message being streamed (`messageId`) and its text so far.
     msg_id: Option<String>,
+    /// The message being streamed is fx's startup diagnostic, sent as a notice, not a reply.
+    fx_notice: bool,
     // OpenCode streams automatic summaries and continuations as ordinary messages.
     replies_since_tool: HashSet<String>,
     forced_shutdown: bool,
@@ -291,6 +293,9 @@ struct ProcState {
     error: Option<String>,
     clock: ModelClock,
 }
+
+/// How fx opens the diagnostic message it sends when a skill folder fails to load.
+const FX_SKILL_WARNING: &str = "skill discovery warning: candidate \"";
 
 fn fx_model(value: &str) -> Option<(&str, &str)> {
     let (backend, model) = value.split_once(':')?;
@@ -329,6 +334,11 @@ impl ProcState {
         self.msg_id = None;
         let t = std::mem::take(&mut self.buf);
         let t = t.trim();
+        if std::mem::take(&mut self.fx_notice) {
+            let body = t.strip_prefix("skill discovery warning: ").unwrap_or(t);
+            return Some(json!({"kind": "notice", "severity": "warning",
+                "title": "Skill discovery warning", "message": body}));
+        }
         if t.is_empty() {
             return None;
         }
@@ -1943,8 +1953,16 @@ fn on_line(p: &Proc, v: &Value) -> (Option<Emit>, Vec<Value>) {
                         st.msg_id = mid;
                     }
                     if let Some(t) = u.get("content").and_then(|c| str_of(c, "text")) {
+                        // fx sends a skipped-skill warning as its own message before the reply.
+                        // Only that exact opening, and only with a message id to end it.
+                        if st.profile == AcpProfile::Fx && st.buf.is_empty() && st.msg_id.is_some()
+                            && t.starts_with(FX_SKILL_WARNING) {
+                            st.fx_notice = true;
+                        }
                         st.buf.push_str(t);
-                        out.extend(partial("text", &st.buf));
+                        if !st.fx_notice {
+                            out.extend(partial("text", &st.buf));
+                        }
                     }
                 }
                 "plan" => {
@@ -2924,6 +2942,47 @@ mod tests {
         assert_eq!(kinds(&evs), ["text", "thinking", "finished"]);
         assert_eq!(evs[1]["text"], "hmm");
         assert_eq!(evs[2]["text"], "hi");
+    }
+
+    /// fx's skipped-skill warning (its own message, before the reply) becomes one notice; the
+    /// reply stays the turn's text. The same text from another profile, or a reply that only
+    /// mentions it, is left alone.
+    #[test]
+    fn fx_skill_warning_is_a_notice_not_the_reply() {
+        let warn = "skill discovery warning: candidate \"/x/skills/demo\" was skipped because its metadata is invalid (malformed_quote); relaunch with FX_TRACE=1 to write a trace log";
+        let run = |profile: AcpProfile, first: &str| {
+            let p = bare();
+            lock(&p.st).profile = profile;
+            let upd = |id: &str, t: &str| {
+                json!({"jsonrpc": "2.0", "method": "session/update",
+                       "params": {"sessionId": SID, "update": {"sessionUpdate": "agent_message_chunk",
+                           "messageId": id, "content": {"type": "text", "text": t}}}})
+            };
+            let mut all = vec![];
+            for v in [
+                upd("w1", first),
+                upd("w1", "\n\n[context] skill descriptions shortened: 450; source=compiled default\n"),
+                upd("r1", "\nok"),
+                json!({"jsonrpc": "2.0", "id": 1, "result": {"stopReason": "end_turn"}}),
+            ] {
+                all.extend(on_line(&p, &v).1);
+            }
+            all
+        };
+        let all = run(AcpProfile::Fx, warn);
+        assert!(all.iter().all(|e| !e.to_string().contains("skill discovery warning: candidate")
+            || e["kind"] == "notice"), "{all:?}");
+        let evs = logged(all);
+        assert_eq!(kinds(&evs), ["notice", "text", "finished"]);
+        assert_eq!(evs[0]["severity"], "warning");
+        assert!(str_of(&evs[0], "message").unwrap().starts_with("candidate \"/x/skills/demo\""));
+        assert!(str_of(&evs[0], "message").unwrap().ends_with("source=compiled default"));
+        assert_eq!(evs[1]["text"], "ok");
+
+        let other = logged(run(AcpProfile::Antigravity, warn));
+        assert_eq!(kinds(&other), ["text", "text", "finished"]);
+        let mention = logged(run(AcpProfile::Fx, "The skill discovery warning: candidate line is noise."));
+        assert_eq!(kinds(&mention), ["text", "text", "finished"]);
     }
 
     #[test]
