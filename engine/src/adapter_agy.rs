@@ -919,8 +919,10 @@ impl AcpAdapter {
         let scope = crate::adapter::host(spec)?;
         if !scope["route"].is_null() {
             // Say which check failed: "provider or access changed" left the user guessing.
-            let why = if spec.access != Access::Supervised {
-                Some("Stavell tools for this agent need Supervised access. Switch the thread to Supervised, or start it again")
+            // Every write through the relay asks the user first (bridge::intercept),
+            // whatever the thread's own access, so Full access adds nothing there.
+            let why = if spec.access == Access::ReadOnly {
+                Some("Stavell tools are not offered to read-only threads")
             } else if scope["profile"] != self.name {
                 Some("Stavell tools were granted to a different agent. Start a new thread for this one")
             } else if self.orchestration_route().as_ref() != Some(&scope["route"]) {
@@ -2417,6 +2419,29 @@ mod tests {
         spec.access=Access::Supervised;
         spec.model=Some("claude-opus-5-5".into());
         assert!(adapter.validate(&spec).is_err());
+    }
+
+    #[test]
+    fn a_relay_route_runs_at_full_access_but_not_read_only() {
+        // 19 Dec: Full-access Antigravity and Grok threads were refused their tools.
+        let adapter = AcpAdapter::new(AgyConfig {
+            bin: std::env::current_exe().unwrap(),
+            ..AgyConfig::default()
+        });
+        let route = adapter.orchestration_route().unwrap();
+        let mut spec = RunSpec {
+            thread_id: "qa".into(), project_path: "/tmp".into(), prompt: "test".into(),
+            session: None, model: Some("gemini-4-neon".into()), effort: None,
+            options: Map::new(), access: Access::Full, parent_thread_id: None,
+        };
+        spec.options.insert(crate::adapter::HOST.into(),
+            json!({"profile":"agy","route":route,"relay":{"grant":"g","instructions":"i"}}));
+        assert!(adapter.validate(&spec).is_ok());
+        spec.access = Access::Supervised;
+        assert!(adapter.validate(&spec).is_ok());
+        spec.access = Access::ReadOnly;
+        let e = adapter.validate(&spec).unwrap_err().to_string();
+        assert!(e.contains("read-only"), "{e}");
     }
 
     use std::sync::Mutex as M;
