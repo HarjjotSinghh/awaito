@@ -142,6 +142,11 @@ fn main() {
         );
     }
     log("argv", json!(args));
+    let stavell: serde_json::Map<String, Value> = std::env::vars()
+        .filter(|(k, _)| k.starts_with("STAVELL_"))
+        .map(|(k, v)| (k, json!(v)))
+        .collect();
+    log("env", Value::Object(stavell));
     let mut replay: Option<Replay> = None;
     let mut sid = SESSION.to_string();
     let mut cfg: Vec<(String, String)> = vec![

@@ -55,6 +55,16 @@ pub(crate) fn host_env(host: &Value) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
+/// Whether the desktop bound this turn to anything beyond the identity text and
+/// `STAVELL_*` env every Stavell thread gets. An empty or malformed scope still counts,
+/// so it is refused rather than read as "no binding".
+pub(crate) fn bound(host: &Value) -> bool {
+    match host.as_object() {
+        Some(m) => m.is_empty() || m.keys().any(|k| k != "appendPrompt" && k != "env"),
+        None => !host.is_null(),
+    }
+}
+
 /// Called by the adapter, from any thread, once per event.
 pub type Emit = Arc<dyn Fn(Value) + Send + Sync>;
 

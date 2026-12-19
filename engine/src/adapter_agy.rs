@@ -897,7 +897,7 @@ impl AcpAdapter {
                scope["profile"]!=self.name || spec.model.as_deref().is_none_or(str::is_empty) {
                 return Err(AdapterError::failed("Stavell provider or access changed"));
             }
-        } else if !scope.is_null()
+        } else if crate::adapter::bound(scope)
             && (self.name != "agy"
                 || self.profile != AcpProfile::Antigravity
                 || spec.access != Access::Supervised
@@ -1042,6 +1042,7 @@ impl AcpAdapter {
         cmd.args(&cfg.extra_args)
             .current_dir(&spec.project_path)
             .envs(cfg.env.iter().map(|(k, v)| (k, v)))
+            .envs(crate::adapter::host_env(crate::adapter::host(spec)?))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1095,7 +1096,18 @@ impl AcpAdapter {
             }
             st.loading = opener.0 == "session/load";
             st.opener = Some(opener);
-            st.queued = Some(self.turn_of(spec));
+            let mut first = self.turn_of(spec);
+            // Who and where this thread is (Stavell DECK.836), once per child: ACP has no
+            // system prompt, so it leads the first turn the child sees.
+            if let Some(intro) = crate::adapter::host(spec)
+                .ok()
+                .and_then(|s| s["appendPrompt"].as_str())
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            {
+                first.prompt = format!("{intro}\n\n{}", first.prompt);
+            }
+            st.queued = Some(first);
             let init = st.rpc(
                 "initialize",
                 json!({"protocolVersion": 1,
