@@ -1,6 +1,7 @@
 //! ISO-8601 parsing and formatting in pure std (ported from `engine/src/time.rs`, same rules as Python
 //! `datetime.fromisoformat` with naive times read as UTC).
 
+use std::borrow::Cow;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Seconds since the Unix epoch.
@@ -54,7 +55,11 @@ pub fn parse_iso(s: &str) -> Option<f64> {
     if s.is_empty() {
         return None;
     }
-    let s = s.replace('Z', "+00:00");
+    // A last `Z` is read as the offset it stands for; one anywhere else (rare) takes the replacement as written.
+    let s = match s.find('Z') {
+        Some(i) if i + 1 < s.len() => Cow::Owned(s.replace('Z', "+00:00")),
+        _ => Cow::Borrowed(s),
+    };
     let b = s.as_bytes();
     let mut p = Parser { b, i: 0 };
     let year = p.digits(4)? as i64;
@@ -169,11 +174,15 @@ impl Parser<'_> {
         Some((h, mi, se, frac))
     }
 
-    /// +HH[:MM[:SS[.ffffff]]] or -...; returns (whole seconds, fraction) east of UTC.
+    /// +HH[:MM[:SS[.ffffff]]] or -..., or Z; returns (whole seconds, fraction) east of UTC.
     fn offset(&mut self) -> Option<(i64, f64)> {
         let sign = match self.peek()? {
             b'+' => 1,
             b'-' => -1,
+            b'Z' => {
+                self.i += 1;
+                return Some((0, 0.0));
+            }
             _ => return None,
         };
         self.i += 1;
@@ -238,6 +247,18 @@ mod tests {
         for bad in ["", "soon", "2026-13-01", "2026-02-30", "2026-11-15T25:00", "2026-11-15T00:00:00Zjunk"] {
             assert_eq!(parse_iso(bad), None, "{bad}");
         }
+    }
+
+    /// `Z` anywhere reads as `+00:00` put in its place, as in the Python reader.
+    #[test]
+    fn parse_iso_reads_z_as_an_offset() {
+        for s in ["2026-11-15T00:00:00Z", "2026-11-15T01Z", "2026-11-15T01:02Z", " 2026-11-15T00:00:00.25Z ", "2026-11-15Z", "Z", "2026-11-15TZ",
+                  "2026-11-15Z00:00", "2026-11-15T00:00:00ZZ", "2026-11-15T00:00:00Z ", "2026-11-15T00:00:00+01:00Z", "2026-11-15T00:00:00z",
+                  "2026-11-15T00:00:00Z:30", "2026-11-15T00:00:00+Z", "2026-11-15T00:00:00.Z", "20261115T000000Z", "2026-11-15T00:00:00 Z"] {
+            assert_eq!(parse_iso(s), parse_iso(&s.replace('Z', "+00:00")), "{s}");
+        }
+        assert_eq!(parse_iso("2026-11-15T00:00:00Z"), parse_iso("2026-11-15"));
+        assert_eq!(parse_iso("2026-11-15T00:00:00Z:30"), parse_iso("2026-11-15T00:00:00+00:00:30"));
     }
 
     #[test]

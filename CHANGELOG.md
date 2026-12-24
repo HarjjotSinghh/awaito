@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+
+- Long Claude Code and Codex sessions are read faster and with less memory. What Awaito reads from them is the same.
+
 ## [0.1.0] - 2026-12-09
 
 ### Added

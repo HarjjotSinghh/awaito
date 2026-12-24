@@ -7,6 +7,7 @@
 pub mod codex_exec;
 pub mod discover;
 pub mod hooks;
+mod jsonl;
 pub mod models;
 pub mod paths;
 mod pyjson;

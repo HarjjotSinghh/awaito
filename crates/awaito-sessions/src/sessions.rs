@@ -11,21 +11,24 @@
 //!
 //! Files are read line by line; nothing loads a whole transcript into memory.
 
+use crate::jsonl::{Keep, for_each_jsonl};
 use crate::models::{AgentClaim, CommandRun, CommandStatus, FileEdit, SessionRecord, TodoItem, status_for_exit};
 use crate::paths::{
     AgentFolders, claude_project_dir_candidates, codex_sessions_dir, expand_user, find_repo_root, hook_sessions_dir, is_within,
     mtime, normalize_cwd, strip_file_url,
 };
 use crate::pyjson::{
-    NULL, as_str, for_each_jsonl, get, head_chars, int_or_none, is_false, is_true, non_empty_str, or, or_chain,
-    py_str, py_str_or_empty, tail_chars, truthy,
+    NULL, as_str, get, head_chars, int_or_none, is_false, is_true, non_empty_str, or, or_chain, py_str,
+    py_str_or_empty, py_text, tail_chars, truthy,
 };
 use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::LazyLock;
 
 /// Longest output excerpt kept per command (characters).
@@ -137,6 +140,36 @@ pub fn earlier(a: Option<String>, b: Option<String>) -> Option<String> {
     if ts_key(b.as_deref()) < ts_key(a.as_deref()) { b } else { a }
 }
 
+/// A session's time range: [`earlier`] and [`later`] over every line, each time parsed once.
+struct Span {
+    start: Option<String>,
+    start_key: f64,
+    end: Option<String>,
+    end_key: f64,
+}
+
+impl Span {
+    fn new() -> Self {
+        Span { start: None, start_key: f64::NEG_INFINITY, end: None, end_key: f64::NEG_INFINITY }
+    }
+
+    fn add(&mut self, ts: &Option<String>) {
+        let key = ts_key(ts.as_deref());
+        self.add_start(ts, key);
+        if !present(&self.end) || (present(ts) && key > self.end_key) {
+            self.end.clone_from(ts);
+            self.end_key = key;
+        }
+    }
+
+    fn add_start(&mut self, ts: &Option<String>, key: f64) {
+        if !present(&self.start) || (present(ts) && key < self.start_key) {
+            self.start.clone_from(ts);
+            self.start_key = key;
+        }
+    }
+}
+
 /// Mask secrets in command output (`[redacted]`, lower case, as the Python reader writes it).
 pub fn redact(text: &str) -> String {
     SECRET.replace_all(text, "[redacted]").into_owned()
@@ -149,23 +182,53 @@ pub fn excerpt(text: &str) -> String {
 
 /// [`excerpt`] with a custom length.
 pub fn excerpt_n(text: &str, n: usize) -> String {
-    if text.is_empty() {
-        return String::new();
-    }
-    let r = redact(&text.replace("\r\n", "\n"));
-    let t = r.trim();
-    if t.chars().count() <= n {
-        return t.to_string();
-    }
     let head = n / 3;
     let tail = n.saturating_sub(head + 5);
-    format!("{}\n...\n{}", head_chars(t, head).trim_end(), tail_chars(t, tail).trim_start())
+    let join = |a: &str, b: &str| format!("{}\n...\n{}", head_chars(a, head).trim_end(), tail_chars(b, tail).trim_start());
+    // only the two ends of a long text are shown, so only they need masking
+    if let Some((start, end)) = text_ends(text, n) {
+        let (start, end) = (masked(start), masked(end));
+        let (a, b) = (start.trim(), end.trim());
+        let (na, nb) = (a.chars().count(), b.chars().count());
+        // masking or trimming can leave an end too short to fill the excerpt: then read the whole text
+        if na >= head && nb >= tail && na + nb > n {
+            return join(a, b);
+        }
+    }
+    let r = masked(text);
+    let t = r.trim();
+    if head_chars(t, n).len() < t.len() { join(t, t) } else { t.to_string() }
+}
+
+/// `text` with `\n` line ends and its secrets masked.
+fn masked(text: &str) -> Cow<'_, str> {
+    let text = if text.contains("\r\n") { Cow::Owned(text.replace("\r\n", "\n")) } else { Cow::Borrowed(text) };
+    let hidden = match SECRET.replace_all(&text, "[redacted]") {
+        Cow::Owned(s) => Some(s),
+        Cow::Borrowed(_) => None,
+    };
+    hidden.map_or(text, Cow::Owned)
+}
+
+/// The start and the end of a long text, at least `min` bytes each and not overlapping, cut where they mask
+/// the same alone as inside it. None when the text is short or has no such place.
+fn text_ends(text: &str, min: usize) -> Option<(&str, &str)> {
+    let b = text.as_bytes();
+    // A `SECRET` match holds white space only beside its `=` or `:`, or beside more white space. So none
+    // reaches across a lone space or newline between two other visible characters.
+    let plain = |c: u8| c.is_ascii_graphic() && !matches!(c, b'=' | b':');
+    let safe = |i: &usize| matches!(b[*i], b' ' | b'\n') && plain(b[*i - 1]) && plain(b[*i + 1]);
+    let min = min.max(2);
+    let last = b.len().checked_sub(min)?;
+    let start = (min..last).find(safe)?;
+    let end = (start..last).rev().find(safe)?;
+    Some((&text[..start], &text[end..]))
 }
 
 /// Text of a tool_result / message `content`: a string, or a list of text blocks.
-fn text_of(content: &Value) -> String {
+fn text_of(content: &Value) -> Cow<'_, str> {
     match content {
-        Value::String(s) => s.clone(),
+        Value::String(s) => Cow::Borrowed(s),
         Value::Array(items) => {
             let mut parts: Vec<&str> = Vec::new();
             for b in items {
@@ -179,9 +242,9 @@ fn text_of(content: &Value) -> String {
                     _ => {}
                 }
             }
-            parts.join("\n")
+            if let [one] = parts[..] { Cow::Borrowed(one) } else { Cow::Owned(parts.join("\n")) }
         }
-        _ => String::new(),
+        _ => Cow::Borrowed(""),
     }
 }
 
@@ -192,6 +255,16 @@ fn first_line(s: &str) -> &str {
         .find(|(_, c)| matches!(c, '\n' | '\r' | '\x0b' | '\x0c' | '\x1c' | '\x1d' | '\x1e' | '\u{85}' | '\u{2028}' | '\u{2029}'))
         .map_or(s.len(), |(i, _)| i);
     &s[..end]
+}
+
+/// The exit code `pattern` finds in the first `head` characters of `text`, else in its last `tail`.
+fn exit_near_ends(pattern: &Regex, text: &str, head: usize, tail: usize) -> Option<i64> {
+    let start = head_chars(text, head);
+    let found = pattern.captures(start).or_else(|| {
+        // the whole text was searched already
+        if start.len() == text.len() { None } else { pattern.captures(tail_chars(text, tail)) }
+    });
+    found.and_then(|c| c[1].parse().ok())
 }
 
 fn exit_line(s: &str) -> Option<i64> {
@@ -320,20 +393,34 @@ where
 /// Marks where a new user turn starts in the collected agent texts.
 const TURN_MARK: &str = "\u{0}turn";
 
+/// What the agent wrote, with its time, and a [`TURN_MARK`] at each user turn.
+#[derive(Default)]
+struct AgentTexts(Vec<(Rc<str>, Option<String>)>);
+
+impl AgentTexts {
+    /// Codex logs each message as two rows in a row, so a repeat shares the text before it.
+    fn push(&mut self, text: &str, ts: Option<String>) {
+        let text = match self.0.last() {
+            Some((last, _)) if **last == *text => Rc::clone(last),
+            _ => Rc::from(text),
+        };
+        self.0.push((text, ts));
+    }
+}
+
 /// Claims from the latest user turn that made any, so the card does not mix what the agent said about
 /// older work with the current turn.
-fn claims_of(texts: &[(String, Option<String>)]) -> Vec<AgentClaim> {
-    let turns: Vec<&[(String, Option<String>)]> = texts.split(|(t, _)| t == TURN_MARK).collect();
-    for turn in turns.iter().rev() {
+fn claims_of(texts: &AgentTexts) -> Vec<AgentClaim> {
+    for turn in texts.0.rsplit(|(t, _)| **t == *TURN_MARK) {
         // the turn's final message is the agent's summary; progress notes before it only count when it
         // claims nothing
         if let Some((t, ts)) = turn.iter().rev().find(|(t, _)| !t.trim().is_empty()) {
-            let last = extract_claims([(t.as_str(), ts.as_deref())], CLAIMS_MAX);
+            let last = extract_claims([(&**t, ts.as_deref())], CLAIMS_MAX);
             if !last.is_empty() {
                 return last;
             }
         }
-        let claims = extract_claims(turn.iter().map(|(t, ts)| (t.as_str(), ts.as_deref())), CLAIMS_MAX);
+        let claims = extract_claims(turn.iter().map(|(t, ts)| (&**t, ts.as_deref())), CLAIMS_MAX);
         if !claims.is_empty() {
             return claims;
         }
@@ -355,6 +442,54 @@ fn is_user_prompt(e: &Value, blocks: Option<&Vec<Value>>, content: &Value) -> bo
 }
 
 // ---------------------------------------------------------------- Claude Code
+
+/// What [`parse_claude_session`] reads of a transcript line. A field it starts to use goes here too.
+const CLAUDE_LINE: Keep = Keep::Fields(&[
+    ("timestamp", Keep::All),
+    ("type", Keep::All),
+    ("sessionId", Keep::All),
+    ("cwd", Keep::All),
+    ("gitBranch", Keep::All),
+    ("isMeta", Keep::All),
+    ("isSidechain", Keep::All),
+    ("message", Keep::Fields(&[("content", CLAUDE_BLOCK)])),
+    (
+        "toolUseResult",
+        Keep::Fields(&[
+            ("type", Keep::All),
+            ("stdout", Keep::All),
+            ("stderr", Keep::All),
+            ("exitCode", Keep::All),
+            ("exit_code", Keep::All),
+            ("returnCode", Keep::All),
+            ("return_code", Keep::All),
+            ("backgroundTaskId", Keep::All),
+            ("interrupted", Keep::All),
+            ("returnCodeInterpretation", Keep::All),
+        ]),
+    ),
+]);
+const CLAUDE_BLOCK: Keep = Keep::Fields(&[
+    ("type", Keep::All),
+    ("id", Keep::All),
+    ("name", Keep::All),
+    ("text", Keep::All),
+    ("tool_use_id", Keep::All),
+    ("is_error", Keep::All),
+    ("content", CONTENT_TEXT),
+    (
+        "input",
+        Keep::Fields(&[
+            ("command", Keep::All),
+            ("file_path", Keep::All),
+            ("notebook_path", Keep::All),
+            ("path", Keep::All),
+            ("todos", Keep::Fields(&[("content", Keep::All), ("text", Keep::All), ("status", Keep::All)])),
+        ]),
+    ),
+]);
+/// What [`text_of`] reads.
+const CONTENT_TEXT: Keep = Keep::Fields(&[("text", Keep::All)]);
 
 /// (exit_code, status, note) for one Claude Code Bash tool_result.
 fn claude_exit(block: &Value, tur: &Value, text: &str) -> (Option<i64>, CommandStatus, String) {
@@ -403,16 +538,16 @@ fn claude_exit(block: &Value, tur: &Value, text: &str) -> (Option<i64>, CommandS
     (None, CommandStatus::Unknown, "no exit code in transcript".into())
 }
 
-fn claude_output(tur: &Value, text: &str) -> String {
+fn claude_output<'a>(tur: &'a Value, text: &'a str) -> Cow<'a, str> {
     if tur.is_object() && (tur.get("stdout").is_some() || tur.get("stderr").is_some()) {
-        let out = py_str_or_empty(get(tur, "stdout"));
-        let err = py_str_or_empty(get(tur, "stderr"));
-        let both = if err.is_empty() { out } else { format!("{out}\n{err}") };
+        let out = py_text(get(tur, "stdout"));
+        let err = py_text(get(tur, "stderr"));
+        let both = if err.is_empty() { out } else { Cow::Owned(format!("{out}\n{err}")) };
         if !both.trim().is_empty() {
             return both;
         }
     }
-    text.to_string()
+    Cow::Borrowed(text)
 }
 
 fn str_ts(e: &Value, key: &str) -> Option<String> {
@@ -451,11 +586,36 @@ fn in_dir(cmd: &str, at: Option<&str>, session: Option<&str>) -> String {
     }
 }
 
+/// What the session needs of a tool result, so its output is not held until the end of the file.
 struct ToolResult {
-    block: Value,
-    tur: Value,
-    text: String,
+    exit_code: Option<i64>,
+    status: CommandStatus,
+    note: String,
+    excerpt: String,
+    is_error: bool,
+    /// `create` or `update` for a file the tool wrote.
+    kind: Option<&'static str>,
     ts: Option<String>,
+}
+
+impl ToolResult {
+    fn read(block: &Value, tur: &Value, ts: Option<String>) -> Self {
+        let text = text_of(get(block, "content"));
+        let (exit_code, status, note) = claude_exit(block, tur, &text);
+        ToolResult {
+            exit_code,
+            status,
+            note,
+            excerpt: excerpt(&claude_output(tur, &text)),
+            is_error: is_true(get(block, "is_error")),
+            kind: match get(tur, "type").as_str() {
+                Some("create") => Some("create"),
+                Some("update") => Some("update"),
+                _ => None,
+            },
+            ts,
+        }
+    }
 }
 
 /// Parse a Claude Code transcript (`<config>/projects/<slug>/<session>.jsonl`). Errors only when the file
@@ -467,19 +627,20 @@ pub fn parse_claude_session(path: impl AsRef<Path>) -> io::Result<SessionRecord>
     let mut pending: HashMap<String, ToolCall> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
     let mut results: HashMap<String, ToolResult> = HashMap::new();
-    let mut texts: Vec<(String, Option<String>)> = Vec::new();
+    let mut texts = AgentTexts::default();
     let mut todos: Option<Vec<TodoItem>> = None;
     let mut side_order: Vec<String> = Vec::new();
     let mut side_edits: HashMap<String, ToolCall> = HashMap::new();
-    let mut side_results: HashMap<String, (Value, Option<String>)> = HashMap::new();
+    // whether each subagent tool failed, and when it ended
+    let mut side_results: HashMap<String, (bool, Option<String>)> = HashMap::new();
+    let mut span = Span::new();
     let mut count: u64 = 0;
-    for_each_jsonl(path, |e| {
+    for_each_jsonl(path, CLAUDE_LINE, |e| {
         count += 1;
         let ts = str_ts(&e, "timestamp");
         let typ = get(&e, "type").as_str().unwrap_or("");
         if present(&ts) && matches!(typ, "user" | "assistant" | "system" | "attachment") {
-            rec.started_at = earlier(rec.started_at.take(), ts.clone());
-            rec.updated_at = later(rec.updated_at.take(), ts.clone());
+            span.add(&ts);
         }
         if let Some(sid) = non_empty_str(get(&e, "sessionId"))
             && rec.session_id == stem {
@@ -514,7 +675,7 @@ pub fn parse_claude_session(path: impl AsRef<Path>) -> io::Result<SessionRecord>
                 for b in blocks.into_iter().flatten() {
                     if get(b, "type").as_str() == Some("tool_result")
                         && let Some(id) = get(b, "tool_use_id").as_str() {
-                            side_results.insert(id.to_string(), (b.clone(), ts.clone()));
+                            side_results.insert(id.to_string(), (is_true(get(b, "is_error")), ts.clone()));
                         }
                 }
             }
@@ -534,28 +695,23 @@ pub fn parse_claude_session(path: impl AsRef<Path>) -> io::Result<SessionRecord>
                     }
                 } else if btype == Some("text")
                     && let Some(t) = get(b, "text").as_str() {
-                        texts.push((t.to_string(), ts.clone()));
+                        texts.push(t, ts.clone());
                     }
             }
         } else if typ == "user" {
             if is_user_prompt(&e, blocks, content) {
-                texts.push((TURN_MARK.to_string(), ts.clone()));
+                texts.push(TURN_MARK, ts.clone());
             }
             for b in blocks.into_iter().flatten() {
                 if get(b, "type").as_str() == Some("tool_result")
                     && let Some(id) = get(b, "tool_use_id").as_str() {
-                        let r = ToolResult {
-                            block: b.clone(),
-                            tur: get(&e, "toolUseResult").clone(),
-                            text: text_of(get(b, "content")),
-                            ts: ts.clone(),
-                        };
-                        results.insert(id.to_string(), r);
+                        results.insert(id.to_string(), ToolResult::read(b, get(&e, "toolUseResult"), ts.clone()));
                     }
             }
         }
         true
     })?;
+    (rec.started_at, rec.updated_at) = (span.start, span.end);
     rec.raw_event_count = count;
 
     for tid in &order {
@@ -582,15 +738,14 @@ pub fn parse_claude_session(path: impl AsRef<Path>) -> io::Result<SessionRecord>
                 });
                 continue;
             };
-            let (code, status, note) = claude_exit(&res.block, &res.tur, &res.text);
-            let mut out = excerpt(&claude_output(&res.tur, &res.text));
-            if !note.is_empty() && status != CommandStatus::Passed {
+            let (note, mut out) = (&res.note, res.excerpt.clone());
+            if !note.is_empty() && res.status != CommandStatus::Passed {
                 out = if out.is_empty() { format!("[{note}]") } else { format!("[{note}] {out}") };
             }
             rec.commands.push(CommandRun {
                 command: cmd.to_string(),
-                exit_code: code,
-                status,
+                exit_code: res.exit_code,
+                status: res.status,
                 started_at: t0,
                 ended_at: res.ts.clone(),
                 output_excerpt: out,
@@ -600,15 +755,10 @@ pub fn parse_claude_session(path: impl AsRef<Path>) -> io::Result<SessionRecord>
             });
         } else if let Some(kind) = claude_edit_kind(name) {
             let Some(p) = edit_path(inp) else { continue };
-            if res.is_some_and(|r| is_true(get(&r.block, "is_error"))) {
+            if res.is_some_and(|r| r.is_error) {
                 continue; // edit failed: file unchanged
             }
-            let mut kind = kind.to_string();
-            if let Some(r) = res
-                && let Some(t @ ("create" | "update")) = get(&r.tur, "type").as_str()
-                    && r.tur.is_object() {
-                        kind = t.to_string();
-                    }
+            let kind = res.and_then(|r| r.kind).unwrap_or(kind).to_string();
             let when = match res {
                 Some(r) if present(&r.ts) => r.ts.clone(),
                 _ => t0,
@@ -633,7 +783,7 @@ pub fn parse_claude_session(path: impl AsRef<Path>) -> io::Result<SessionRecord>
         let inp = if call.input.is_object() { &call.input } else { &NULL };
         let Some(p) = edit_path(inp) else { continue };
         let res = side_results.get(tid);
-        if res.is_some_and(|(b, _)| is_true(get(b, "is_error"))) {
+        if res.is_some_and(|(failed, _)| *failed) {
             continue; // edit failed: file unchanged
         }
         let when = match res {
@@ -660,6 +810,56 @@ fn finish(rec: &mut SessionRecord) {
 }
 
 // ---------------------------------------------------------------- Codex
+
+/// What [`parse_codex_session`] reads of a rollout line. A field it starts to use goes here too. One list
+/// serves the line and its `payload`, because very old rollouts put the payload's fields at the top level.
+static CODEX_LINE: [(&str, Keep); 29] = [
+    ("payload", Keep::Fields(&CODEX_LINE)),
+    ("timestamp", Keep::All),
+    ("type", Keep::All),
+    ("id", Keep::All),
+    // session_meta, turn_context
+    ("session_id", Keep::All),
+    ("cwd", Keep::All),
+    ("git", Keep::Fields(&[("branch", Keep::All)])),
+    // response_item
+    ("role", Keep::All),
+    ("content", CONTENT_TEXT),
+    ("name", Keep::All),
+    ("call_id", Keep::All),
+    ("arguments", Keep::All),
+    ("action", Keep::All),
+    ("input", Keep::All),
+    ("output", Keep::All),
+    // event_msg
+    ("item", CODEX_ITEM),
+    ("started_at_ms", Keep::All),
+    ("completed_at_ms", Keep::All),
+    ("completed_at", Keep::All),
+    ("command", Keep::All),
+    ("exit_code", Keep::All),
+    ("aggregated_output", Keep::All),
+    ("formatted_output", Keep::All),
+    ("stdout", Keep::All),
+    ("stderr", Keep::All),
+    ("changes", CODEX_CHANGES),
+    ("success", Keep::All),
+    ("message", Keep::All),
+    ("last_agent_message", Keep::All),
+];
+const CODEX_ITEM: Keep = Keep::Fields(&[
+    ("type", Keep::All),
+    ("id", Keep::All),
+    ("status", Keep::All),
+    ("exit_code", Keep::All),
+    ("cwd", Keep::All),
+    ("command", Keep::All),
+    ("aggregated_output", Keep::All),
+    ("changes", CODEX_CHANGES),
+    ("content", CONTENT_TEXT),
+]);
+/// Each changed path with its `type`, and the names of its other keys: [`change_kinds`] reads the first.
+const CODEX_CHANGES: Keep = Keep::Every(&Keep::Every(&Keep::Nothing, &[("type", Keep::All)]), &[]);
 
 /// (path, kind) for each file in an apply_patch body; kind is add, update, delete or move.
 pub fn patch_files(patch: &str) -> Vec<(String, String)> {
@@ -709,8 +909,14 @@ fn codex_command_text(cmd: &Value) -> String {
 
 /// (exit_code, text) from a Codex function_call_output / custom_tool_call_output payload.
 pub fn codex_output_exit(output: &Value) -> (Option<i64>, String) {
+    let (code, text) = output_exit(output);
+    (code, text.into_owned())
+}
+
+/// [`codex_output_exit`] without a copy of the text where it can borrow it.
+fn output_exit(output: &Value) -> (Option<i64>, Cow<'_, str>) {
     if output.is_object() {
-        let text = py_str_or_empty(or(get(output, "output"), get(output, "content")));
+        let text = py_text(or(get(output, "output"), get(output, "content")));
         let meta = get(output, "metadata");
         let mut code = if meta.is_object() { int_or_none(get(meta, "exit_code")) } else { None };
         if code.is_none() {
@@ -724,15 +930,14 @@ pub fn codex_output_exit(output: &Value) -> (Option<i64>, String) {
             let t = s.trim();
             if t.starts_with('{')
                 && let Ok(obj @ Value::Object(_)) = serde_json::from_str::<Value>(t) {
-                    return codex_output_exit(&obj);
+                    let (code, text) = codex_output_exit(&obj);
+                    return (code, Cow::Owned(text));
                 }
-            s.clone()
+            Cow::Borrowed(s.as_str())
         }
-        _ => String::new(),
+        _ => Cow::Borrowed(""),
     };
-    let found = PROC_EXIT.captures(head_chars(&text, 4000)).or_else(|| PROC_EXIT.captures(tail_chars(&text, 2000)));
-    let code = found.and_then(|c| c[1].parse::<i64>().ok());
-    (code, text)
+    (exit_near_ends(&PROC_EXIT, &text, 4000, 2000), text)
 }
 
 /// A Codex `exec` script: the commands it ran (run keys), the shell session it polled with `write_stdin`,
@@ -771,20 +976,25 @@ fn new_run(
     CommandRun { command, exit_code, status, started_at, ended_at, output_excerpt, source: source.into(), tool_id, head: None }
 }
 
-/// Codex commands keyed by call id, in first-seen order.
+/// Codex commands in first-seen order, and where each call id's command is.
 #[derive(Default)]
 struct CodexCmds {
-    map: HashMap<String, CommandRun>,
-    order: Vec<String>,
+    runs: Vec<CommandRun>,
+    index: HashMap<String, usize>,
 }
 
 impl CodexCmds {
+    fn get(&self, key: &str) -> Option<&CommandRun> {
+        self.index.get(key).map(|&at| &self.runs[at])
+    }
+
     fn put(&mut self, key: String, run: CommandRun, prefer: bool) {
-        let Some(old) = self.map.get_mut(&key) else {
-            self.order.push(key.clone());
-            self.map.insert(key, run);
+        let Some(&at) = self.index.get(&key) else {
+            self.index.insert(key, self.runs.len());
+            self.runs.push(run);
             return;
         };
+        let old = &mut self.runs[at];
         // merge: keep any seen exit code and the widest time range
         if run.exit_code.is_some() && (old.exit_code.is_none() || prefer) {
             old.exit_code = run.exit_code;
@@ -835,7 +1045,8 @@ pub fn parse_codex_session(path: impl AsRef<Path>) -> io::Result<SessionRecord> 
     let mut patch_changes: HashMap<String, Vec<(String, String)>> = HashMap::new();
     let mut edits: Vec<FileEdit> = Vec::new();
     let mut edit_keys: HashSet<(String, Option<String>)> = HashSet::new();
-    let mut texts: Vec<(String, Option<String>)> = Vec::new();
+    let mut texts = AgentTexts::default();
+    let mut span = Span::new();
     let mut count: u64 = 0;
     let mut anon: u64 = 0;
     let mut scripts: HashMap<String, ExecScript> = HashMap::new();
@@ -853,7 +1064,7 @@ pub fn parse_codex_session(path: impl AsRef<Path>) -> io::Result<SessionRecord> 
         edits.push(FileEdit { path: full, kind: kind.into(), timestamp: ts, source: source.into() });
     };
 
-    for_each_jsonl(path, |e| {
+    for_each_jsonl(path, Keep::Fields(&CODEX_LINE), |e| {
         count += 1;
         let ts = str_ts(&e, "timestamp");
         let typ_v = get(&e, "type");
@@ -873,8 +1084,7 @@ pub fn parse_codex_session(path: impl AsRef<Path>) -> io::Result<SessionRecord> 
         let Some(pl) = pl else { return true };
         let typ = typ.unwrap_or("");
         if present(&ts) && matches!(typ, "response_item" | "event_msg" | "turn_context" | "session_meta") {
-            rec.started_at = earlier(rec.started_at.take(), ts.clone());
-            rec.updated_at = later(rec.updated_at.take(), ts.clone());
+            span.add(&ts);
         }
         let sub = get(pl, "type").as_str().unwrap_or("\u{0}");
         match typ {
@@ -890,7 +1100,7 @@ pub fn parse_codex_session(path: impl AsRef<Path>) -> io::Result<SessionRecord> 
                     rec.branch = Some(b.to_string());
                 }
                 if let Some(t) = get(pl, "timestamp").as_str() {
-                    rec.started_at = earlier(rec.started_at.take(), Some(t.to_string()));
+                    span.add_start(&Some(t.to_string()), ts_key(Some(t)));
                 }
                 return true;
             }
@@ -909,9 +1119,9 @@ pub fn parse_codex_session(path: impl AsRef<Path>) -> io::Result<SessionRecord> 
             _ => return true,
         }
         if sub == "message" && get(pl, "role").as_str() == Some("user") {
-            texts.push((TURN_MARK.to_string(), ts.clone()));
+            texts.push(TURN_MARK, ts.clone());
         } else if sub == "message" && get(pl, "role").as_str() == Some("assistant") {
-            texts.push((text_of(get(pl, "content")), ts.clone()));
+            texts.push(&text_of(get(pl, "content")), ts.clone());
         } else if sub == "function_call" || sub == "local_shell_call" {
             let fallback = Value::String(if sub == "local_shell_call" { "local_shell".into() } else { String::new() });
             let name_v = or(get(pl, "name"), &fallback);
@@ -1024,14 +1234,16 @@ pub fn parse_codex_session(path: impl AsRef<Path>) -> io::Result<SessionRecord> 
         } else if sub == "function_call_output" || sub == "custom_tool_call_output" {
             let Some(cid) = get(pl, "call_id").as_str() else { return true };
             let Some(call) = calls.remove(cid) else { return true };
-            let (code, text) = codex_output_exit(get(pl, "output"));
+            let (code, text) = output_exit(get(pl, "output"));
             if (!call.patch || call.has_cmd)
-                && let Some(old) = cmds.map.get(cid) {
+                && let Some(old) = cmds.get(cid) {
                     let mut st = status_for_exit(code);
                     if code.is_none() && old.exit_code.is_none() {
                         st = old.status;
                     }
-                    let run = new_run(old.command.clone(), code, st, None, ts.clone(), excerpt(&text), &old.source.clone(), Some(cid.to_string()));
+                    // `put` keeps an excerpt it has, and the command and source of the first record
+                    let out = if old.output_excerpt.is_empty() { excerpt(&text) } else { String::new() };
+                    let run = new_run(String::new(), code, st, None, ts.clone(), out, "codex:function_call", Some(cid.to_string()));
                     cmds.put(cid.to_string(), run, false);
                 }
             if call.patch {
@@ -1049,9 +1261,10 @@ pub fn parse_codex_session(path: impl AsRef<Path>) -> io::Result<SessionRecord> 
         true
     })?;
 
+    (rec.started_at, rec.updated_at) = (span.start, span.end);
     rec.raw_event_count = count;
     // Codex logs each command an `exec` script runs as its own item too; the script text is the fallback
-    if cmds.map.is_empty() {
+    if cmds.runs.is_empty() {
         cmds = script_cmds;
     }
     if edits.is_empty() {
@@ -1060,7 +1273,7 @@ pub fn parse_codex_session(path: impl AsRef<Path>) -> io::Result<SessionRecord> 
         }
     }
     // items are logged when they finish; list them in the order they started
-    let mut commands: Vec<CommandRun> = cmds.order.iter().filter_map(|k| cmds.map.remove(k)).collect();
+    let mut commands = cmds.runs;
     commands.sort_by(|a, b| {
         let ka = ts_key(if present(&a.started_at) { a.started_at.as_deref() } else { a.ended_at.as_deref() });
         let kb = ts_key(if present(&b.started_at) { b.started_at.as_deref() } else { b.ended_at.as_deref() });
@@ -1080,7 +1293,7 @@ fn codex_event(
     cmds: &mut CodexCmds,
     calls: &mut HashMap<String, CodexCall>,
     patch_changes: &mut HashMap<String, Vec<(String, String)>>,
-    texts: &mut Vec<(String, Option<String>)>,
+    texts: &mut AgentTexts,
     add_edit: &mut impl FnMut(Option<&str>, &str, &str, Option<String>, &str),
     pl: &Value,
     sub: &str,
@@ -1117,7 +1330,7 @@ fn codex_event(
                         status,
                         t0,
                         t1,
-                        excerpt(&py_str_or_empty(get(it, "aggregated_output"))),
+                        excerpt(&py_text(get(it, "aggregated_output"))),
                         "codex:item_completed",
                         id.as_str().map(String::from),
                     );
@@ -1137,7 +1350,7 @@ fn codex_event(
                         }
                     }
                 }
-                "AgentMessage" => texts.push((text_of(get(it, "content")), t1)),
+                "AgentMessage" => texts.push(&text_of(get(it, "content")), t1),
                 _ => {}
             }
         }
@@ -1161,13 +1374,12 @@ fn codex_event(
             let code = int_or_none(get(pl, "exit_code"));
             let first = or(get(pl, "aggregated_output"), get(pl, "formatted_output"));
             let out = if truthy(first) {
-                py_str(first)
+                py_text(first)
             } else {
+                let mut s = py_text(get(pl, "stdout"));
                 let stderr = get(pl, "stderr");
-                let mut s = py_str_or_empty(get(pl, "stdout"));
                 if truthy(stderr) {
-                    s.push('\n');
-                    s.push_str(&py_str(stderr));
+                    s = Cow::Owned(format!("{s}\n{}", py_text(stderr)));
                 }
                 s
             };
@@ -1205,16 +1417,16 @@ fn codex_event(
                 calls.remove(c);
             }
         }
-        "user_message" => texts.push((TURN_MARK.to_string(), ts.clone())),
+        "user_message" => texts.push(TURN_MARK, ts.clone()),
         "agent_message" => {
             if let Some(m) = get(pl, "message").as_str() {
-                texts.push((m.to_string(), ts.clone()));
+                texts.push(m, ts.clone());
             }
         }
         "task_complete" => {
             if let Some(m) = get(pl, "last_agent_message").as_str() {
                 let when = iso_from_s_value(get(pl, "completed_at")).or_else(|| ts.clone());
-                texts.push((m.to_string(), when));
+                texts.push(m, when);
             }
         }
         _ => {}
@@ -1235,12 +1447,12 @@ pub fn parse_hook_log(path: impl AsRef<Path>) -> io::Result<SessionRecord> {
     let agent = if agent.is_empty() { "unknown".to_string() } else { agent };
     let sid = if sid.is_empty() { stem.clone() } else { sid };
     let mut rec = SessionRecord::new(agent, sid, path.to_string_lossy());
+    let mut span = Span::new();
     let mut count: u64 = 0;
-    for_each_jsonl(path, |e| {
+    for_each_jsonl(path, Keep::All, |e| {
         count += 1;
         let ts = str_ts(&e, "ts");
-        rec.started_at = earlier(rec.started_at.take(), ts.clone());
-        rec.updated_at = later(rec.updated_at.take(), ts.clone());
+        span.add(&ts);
         if let Some(cwd) = non_empty_str(get(&e, "cwd"))
             && !present(&rec.cwd) {
                 rec.cwd = Some(cwd.to_string());
@@ -1276,6 +1488,7 @@ pub fn parse_hook_log(path: impl AsRef<Path>) -> io::Result<SessionRecord> {
         }
         true
     })?;
+    (rec.started_at, rec.updated_at) = (span.start, span.end);
     rec.raw_event_count = count;
     finish(&mut rec);
     Ok(rec)
@@ -1565,7 +1778,9 @@ pub fn find_sessions_with(cwd: &str, agent: &str, limit: usize, opts: &FindOptio
 pub fn detect_agent(path: &Path) -> &'static str {
     let mut seen = 0usize;
     let mut found: Option<&'static str> = None;
-    let _ = for_each_jsonl(path, |e| {
+    // the value of `sessionId` does not matter, only that it is there
+    let shape = Keep::Fields(&[("type", Keep::All), ("sessionId", Keep::Nothing)]);
+    let _ = for_each_jsonl(path, shape, |e| {
         if seen > 20 {
             return false;
         }
@@ -1662,14 +1877,14 @@ pub fn parse_tool_events<P: AsRef<Path>>(paths: &[P], agent: &str) -> io::Result
     let mut rec = SessionRecord::new(agent, file_stem(&first), first.to_string_lossy());
     let mut runs: Vec<CommandRun> = Vec::new();
     let mut by_id: HashMap<String, usize> = HashMap::new();
-    let mut texts: Vec<(String, Option<String>)> = Vec::new();
+    let mut texts = AgentTexts::default();
+    let mut span = Span::new();
     let mut opened = false;
     for p in paths {
-        let res = for_each_jsonl(p.as_ref(), |e| {
+        let res = for_each_jsonl(p.as_ref(), Keep::All, |e| {
             let ts = str_ts(&e, "ts").or_else(|| str_ts(&e, "timestamp"));
             if present(&ts) {
-                rec.started_at = earlier(rec.started_at.take(), ts.clone());
-                rec.updated_at = later(rec.updated_at.take(), ts.clone());
+                span.add(&ts);
             }
             match get(&e, "kind").as_str().unwrap_or("") {
                 "session" => {
@@ -1677,8 +1892,8 @@ pub fn parse_tool_events<P: AsRef<Path>>(paths: &[P], agent: &str) -> io::Result
                         rec.session_id = s.to_string();
                     }
                 }
-                "user" => texts.push((TURN_MARK.to_string(), ts)),
-                "text" => texts.push((py_str_or_empty(get(&e, "text")), ts)),
+                "user" => texts.push(TURN_MARK, ts),
+                "text" => texts.push(&py_text(get(&e, "text")), ts),
                 "tool" => {
                     let id = py_str_or_empty(get(&e, "id"));
                     let name = get(&e, "name").as_str().unwrap_or("");
@@ -1694,11 +1909,8 @@ pub fn parse_tool_events<P: AsRef<Path>>(paths: &[P], agent: &str) -> io::Result
                 }
                 "tool_result" => {
                     let Some(&i) = by_id.get(&py_str_or_empty(get(&e, "id"))) else { return true };
-                    let text = py_str_or_empty(get(&e, "text"));
-                    let code = EVENT_EXIT
-                        .captures(head_chars(&text, 3000))
-                        .or_else(|| EVENT_EXIT.captures(tail_chars(&text, 1500)))
-                        .and_then(|c| c[1].parse::<i64>().ok());
+                    let text = py_text(get(&e, "text"));
+                    let code = exit_near_ends(&EVENT_EXIT, &text, 3000, 1500);
                     let run = &mut runs[i];
                     run.exit_code = code;
                     run.status = match code {
@@ -1718,6 +1930,7 @@ pub fn parse_tool_events<P: AsRef<Path>>(paths: &[P], agent: &str) -> io::Result
     if !opened {
         return Err(io::Error::new(io::ErrorKind::NotFound, "no event log could be opened"));
     }
+    (rec.started_at, rec.updated_at) = (span.start, span.end);
     rec.commands = runs;
     rec.claims = claims_of(&texts);
     finish(&mut rec);

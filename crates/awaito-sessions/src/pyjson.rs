@@ -2,8 +2,7 @@
 //! truthiness, `a or b`, `str(x)` and `isinstance` checks. Internal to the crate.
 
 use serde_json::Value;
-use std::io::BufRead;
-use std::path::Path;
+use std::borrow::Cow;
 
 pub(crate) static NULL: Value = Value::Null;
 
@@ -73,7 +72,16 @@ pub(crate) fn py_str(v: &Value) -> String {
 
 /// Python `str(x or "")`.
 pub(crate) fn py_str_or_empty(v: &Value) -> String {
-    if truthy(v) { py_str(v) } else { String::new() }
+    py_text(v).into_owned()
+}
+
+/// [`py_str_or_empty`] that borrows a value which is a string already.
+pub(crate) fn py_text(v: &Value) -> Cow<'_, str> {
+    match v {
+        Value::String(s) => Cow::Borrowed(s),
+        _ if truthy(v) => Cow::Owned(py_str(v)),
+        _ => Cow::Borrowed(""),
+    }
 }
 
 /// Python `_int_or_none`: an int (not bool, not float), or a string holding only an integer.
@@ -103,49 +111,29 @@ pub(crate) fn is_false(v: &Value) -> bool {
     matches!(v, Value::Bool(false))
 }
 
-/// Read a file line by line (lossy UTF-8) and yield each JSON object; blank and bad lines are skipped.
-/// Errors only when the file cannot be opened.
-pub(crate) fn for_each_jsonl(path: &Path, mut f: impl FnMut(Value) -> bool) -> std::io::Result<()> {
-    let file = std::fs::File::open(path)?;
-    let mut reader = std::io::BufReader::new(file);
-    let mut buf: Vec<u8> = Vec::new();
-    loop {
-        buf.clear();
-        match reader.read_until(b'\n', &mut buf) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(_) => break,
-        }
-        let line = String::from_utf8_lossy(&buf);
-        let t = line.trim();
-        if t.is_empty() {
-            continue;
-        }
-        if let Ok(v @ Value::Object(_)) = serde_json::from_str::<Value>(t)
-            && !f(v) {
-                break;
-            }
-    }
-    Ok(())
-}
-
 /// Characters of `s` up to `n` (Python `s[:n]`).
 pub(crate) fn head_chars(s: &str, n: usize) -> &str {
+    if s.len() <= n {
+        return s;
+    }
+    if s.as_bytes()[..n].is_ascii() {
+        return &s[..n];
+    }
     match s.char_indices().nth(n) {
         Some((i, _)) => &s[..i],
         None => s,
     }
 }
 
-/// The last `n` characters of `s` (Python `s[-n:]`, with `n > 0`).
+/// The last `n` characters of `s` (Python `s[-n:]`, but empty for `n == 0`).
 pub(crate) fn tail_chars(s: &str, n: usize) -> &str {
-    let count = s.chars().count();
-    if n >= count {
+    if s.len() <= n {
         return s;
     }
-    match s.char_indices().nth(count - n) {
+    let Some(back) = n.checked_sub(1) else { return "" };
+    match s.char_indices().rev().nth(back) {
         Some((i, _)) => &s[i..],
-        None => "",
+        None => s,
     }
 }
 
@@ -177,5 +165,8 @@ mod tests {
         assert_eq!(head_chars("héllo", 2), "hé");
         assert_eq!(tail_chars("héllo", 4), "éllo");
         assert_eq!(tail_chars("ab", 5), "ab");
+        assert_eq!(tail_chars("ab", 2), "ab");
+        assert_eq!(tail_chars("ab", 0), "");
+        assert_eq!(tail_chars("", 3), "");
     }
 }
