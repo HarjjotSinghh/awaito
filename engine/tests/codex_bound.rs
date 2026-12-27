@@ -19,9 +19,14 @@ use serde_json::{Value, json};
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/codex/0.172.0");
 const PROMPT: &str = "You run inside Stavell, thread thr-x.";
 
+static REVOKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn install_policy() {
     let _ = PROVIDER_POLICY.set(ProviderPolicy {
         scope: Box::new(|_| {
+            if REVOKED.load(std::sync::atomic::Ordering::SeqCst) {
+                return None;
+            }
             Some(json!({
                 "servers": {"stavell": {"command": "stavell", "args": ["--orchestration-mcp"]}},
                 "appendPrompt": format!("  {PROMPT}\n"),
@@ -89,4 +94,13 @@ fn test_host_prompt_and_env_reach_codex() {
     let resume = &log(&path, "thread/resume")[0];
     assert_eq!(resume["developerInstructions"], PROMPT);
     assert_eq!(log(&path, "env").len(), 2);
+
+    // Losing the entire desktop scope must also retire a child with servers.
+    assert!(a.is_running(&r.id));
+    REVOKED.store(true, std::sync::atomic::Ordering::SeqCst);
+    eng.send(&r.id, "Reply with OK", SendArgs::default()).unwrap();
+    assert!(eng.wait(&r.id, 30.0));
+    let resumes = log(&path, "thread/resume");
+    assert_eq!(resumes.len(), 2);
+    assert!(resumes[1]["config"]["mcp_servers"].is_null());
 }

@@ -308,6 +308,7 @@ struct ProcState {
     reopen_workspace: bool,
     children: HashMap<String, ChildRun>,
     viewing: HashSet<String>,
+    had_servers: bool,
     expected_account: Option<String>,
     stavell_bound: bool,
     stavell_items: HashMap<String, String>,
@@ -960,6 +961,7 @@ impl CodexAdapter {
             st.access = spec.access;
             st.plan_first = scope["planFirst"].as_bool();
             st.stavell_bound = scope["servers"]["stavell"].is_object();
+            st.had_servers = scope.get("servers").is_some();
             st.expected_account = scope["account"].as_str().map(String::from);
             st.opener = Some(opener);
             st.queued = Some((spec.prompt.clone(), model, effort));
@@ -2041,6 +2043,7 @@ impl Adapter for CodexAdapter {
                 // Reopen scoped sessions so account/read runs before each new turn.
                 if st.reopen_workspace
                     || !crate::adapter::host(&spec)?.is_null()
+                    || st.had_servers
                     || st.expected_account.is_some()
                 {
                     drop(st);
