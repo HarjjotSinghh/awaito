@@ -289,6 +289,12 @@ fn rec_json(d: &Daemon, rec: Record) -> Value {
 }
 
 impl Daemon {
+    /// Select the host-owned ACP file for reloads before serving requests.
+    /// A client cannot change this path through the RPC interface.
+    pub fn set_profiles(&self, path: Option<PathBuf>) {
+        *self.profiles.lock().unwrap_or_else(|e| e.into_inner()) = path;
+    }
+
     /// A daemon over `engine`, whose store is already hooked to `feed`, with the default lifecycle.
     pub fn new(engine: Engine, feed: Arc<Feed>, home: PathBuf) -> Daemon {
         Daemon::with_lifecycle(engine, feed, home, Lifecycle::default())
@@ -1433,10 +1439,9 @@ fn claude_accounts(home: &Path, cfg: &ClaudeConfig) -> Vec<Arc<dyn Adapter>> {
     adapters
 }
 
-/// An executable file (off unix: any file).
-// The desktop app supplies the profile file at daemon launch. RPC callers cannot
-// pass an executable, flags or an alternate path. Only audited modes can run.
-fn saved_profiles(file: &Path) -> Result<Vec<Arc<dyn Adapter>>, RpcError> {
+/// Load the tested profiles from the desktop host's configuration. Registration
+/// and RPC reloads must enforce the same adapter and argument restrictions.
+pub fn saved_profiles(file: &Path) -> Result<Vec<Arc<dyn Adapter>>, RpcError> {
     let bad = || RpcError::new("profile", "Cannot read saved ACP profiles");
     let bytes = match std::fs::read(file) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -1750,7 +1755,7 @@ pub fn main(args: &[String]) -> i32 {
     };
     let life = o.life;
     let d = Arc::new(Daemon::with_lifecycle(engine, feed, home, life));
-    *d.profiles.lock().unwrap_or_else(|e| e.into_inner()) = o.profiles;
+    d.set_profiles(o.profiles);
     let parent = life
         .parent_pid
         .map_or("none".to_string(), |p| p.to_string());

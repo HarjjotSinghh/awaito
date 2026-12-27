@@ -3046,7 +3046,7 @@ impl Engine {
         let Some(file) = &self.0.compaction_file else {
             return false;
         };
-        if !matches!(agent, "claude" | "claude-work" | "claude-personal") {
+        if !supports_idle_compaction(agent) {
             return false;
         }
         let saved = std::fs::read(file)
@@ -4039,4 +4039,21 @@ pub fn move_summary(rec: &Record) -> String {
     }
     out.push_str("\nContinue from there. First say in 3 lines what you pick up.");
     out
+}
+
+fn supports_idle_compaction(agent: &str) -> bool {
+    matches!(agent, "claude" | "claude-work" | "claude-personal")
+        || agent.strip_prefix("claude-x").is_some_and(|suffix| {
+            suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+}
+
+#[test]
+fn idle_compaction_recognizes_only_claude_accounts() {
+    for id in ["claude", "claude-personal", "claude-work", "claude-x1234abcd"] {
+        assert!(supports_idle_compaction(id), "{id}");
+    }
+    for id in ["claude-other", "claude-x", "claude-x1234567z", "codex-x1234abcd", "acp-42"] {
+        assert!(!supports_idle_compaction(id), "{id}");
+    }
 }

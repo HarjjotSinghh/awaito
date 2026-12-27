@@ -288,6 +288,7 @@ struct ProcState {
     bg_told: bool,
     /// The desktop tool binding this child started with (`binding`). None: no binding.
     binding: Option<String>,
+    shared_revision: Value,
     /// When the last stdout line came.
     last_line: Instant,
     interrupting: bool,
@@ -392,6 +393,7 @@ impl Default for ProcState {
             subs: HashMap::new(),
             bg_told: false,
             binding: None,
+            shared_revision: Value::Null,
             last_line: Instant::now(),
             interrupting: false,
             stopping: false,
@@ -644,8 +646,10 @@ impl ClaudeAdapter {
             ));
         }
         let host = crate::adapter::host(spec)?;
-        if let Some(path) = host["claudeConfig"].as_str() {
-            cmd.arg(format!("--mcp-config={path}"));
+        for key in ["claudeConfig", "sharedMcpConfig"] {
+            if let Some(path) = host[key].as_str() {
+                cmd.arg(format!("--mcp-config={path}"));
+            }
         }
         cmd.args(prompt_args(cfg.ask.as_ref(), host, &spec.thread_id));
         cmd.args(&cfg.extra_args);
@@ -694,6 +698,7 @@ impl ClaudeAdapter {
             st.access = spec.access;
             st.emit = Some(emit);
             st.binding = binding(spec)?;
+            st.shared_revision = host["sharedMcpRevision"].clone();
             st.model = spec.model.clone().filter(|m| !m.is_empty());
             st.effort = spec.effort.clone().filter(|e| !e.is_empty());
             st.mode = Some(mode.clone());
@@ -2088,6 +2093,15 @@ impl Adapter for ClaudeAdapter {
                         drop(st);
                         self.reap(&p);
                         return self.spawn(&spec, emit, true);
+                    }
+                    // Preserve existing jobs, but never send a new task to a child
+                    // that still has access to a revoked shared server.
+                    if !st.shared_revision.is_null()
+                        && st.shared_revision != crate::adapter::host(&spec)?["sharedMcpRevision"]
+                    {
+                        return Err(AdapterError::failed(
+                            "Shared tools changed. Wait for background work to finish before continuing.",
+                        ));
                     }
                     // Restarting would end the running subagents and open asks. Keep the child
                     // and its tools; `st.binding` stays old, so a later turn restarts it.
