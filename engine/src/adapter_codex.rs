@@ -354,6 +354,8 @@ struct ProcState {
     model: Option<String>,
     effort: Option<String>,
     access: Access,
+    /// Only the desktop may opt in to proposed plans, independently of task lists.
+    plan_first: Option<bool>,
     /// The model time of this turn: codex reports none, so the turn's clock runs while no tool
     /// item and no ask is open.
     clock: ModelClock,
@@ -636,6 +638,17 @@ impl Proc {
             let (sandbox, approval) = turn_policy_for(a);
             params["sandboxPolicy"] = sandbox;
             params["approvalPolicy"] = json!(approval);
+        }
+        if let Some(plan) = st.plan_first {
+            if plan && st.access != Access::ReadOnly {
+                return Err(AdapterError::failed("Plan first requires read-only access"));
+            }
+            let model = st.model.as_deref().filter(|m| !m.is_empty())
+                .ok_or_else(|| AdapterError::failed("Choose a Codex model to review a plan"))?;
+            params["collaborationMode"] = json!({
+                "mode": if plan { "plan" } else { "default" },
+                "settings": {"model":model,"reasoning_effort":st.effort,"developer_instructions":null}
+            });
         }
         let line = st.rpc("turn/start", params, Call::Turn);
         self.send(st, line)
@@ -945,16 +958,17 @@ impl CodexAdapter {
             st.turn = true;
             st.emit = Some(emit);
             st.access = spec.access;
+            st.plan_first = scope["planFirst"].as_bool();
             st.stavell_bound = scope["servers"]["stavell"].is_object();
             st.expected_account = scope["account"].as_str().map(String::from);
             st.opener = Some(opener);
             st.queued = Some((spec.prompt.clone(), model, effort));
-            let init = st.rpc(
-                "initialize",
-                json!({"clientInfo": {"name": "awaito", "title": "Awaito",
-                                      "version": env!("CARGO_PKG_VERSION")}}),
-                Call::Init,
-            );
+            let mut hello = json!({"clientInfo": {"name": "awaito", "title": "Awaito",
+                                      "version": env!("CARGO_PKG_VERSION")}});
+            if st.plan_first.is_some() {
+                hello["capabilities"] = json!({"experimentalApi":true});
+            }
+            let init = st.rpc("initialize", hello, Call::Init);
             if let Err(e) = proc.write(&init) {
                 st.turn = false;
                 drop(st);
@@ -1538,6 +1552,15 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                             ev["session_file"] = json!(path);
                         }
                         out.push(ev);
+                        if st.plan_first.is_some() {
+                            st.model = model;
+                            st.effort = str_of(&r, "reasoningEffort").map(String::from);
+                            // Reset a resumed planning thread before execution. Other
+                            // normal turns retain the provider's existing defaults.
+                            if st.plan_first == Some(false) && r["collaborationMode"]["mode"] != "plan" {
+                                st.plan_first = None;
+                            }
+                        }
                         if let Some((prompt, m, e)) = st.queued.take()
                             && let Err(e) = p.start_turn(&mut st, &prompt, m, e, None)
                         {
@@ -1782,6 +1805,17 @@ fn on_line(p: &Proc, sh: &Shared, v: &Value) -> (Option<Emit>, Vec<Value>) {
                     }
                     out.extend(codex_compaction_item(&mut st, &item));
                     out.extend(reasoning_event(&item));
+                    // Deltas may differ from the final version. Never offer an
+                    // executable card for partial text or an ordinary task list.
+                    if item["type"] == "plan"
+                        && st.plan_first == Some(true)
+                        && st.access == Access::ReadOnly
+                        && let Some(id) = str_of(&item, "id").filter(|id| !id.trim().is_empty())
+                        && let Some(text) = str_of(&item, "text").filter(|t| !t.trim().is_empty())
+                    {
+                        out.push(json!({"kind":"text","text":text,"proposedPlan":true,"planId":id}));
+                        st.text = Some(text.to_string());
+                    }
                     if str_of(&item, "type") == Some("agentMessage")
                         && let Some(t) = str_of(&item, "text").filter(|t| !t.is_empty())
                     {
@@ -2587,6 +2621,44 @@ mod tests {
             .lines()
             .filter_map(|l| serde_json::from_str(l).ok())
             .collect()
+    }
+
+    #[test]
+    fn plan_first_only_on_read_only_and_only_final_proposals() {
+        let (p, sh) = bare();
+        let event = json!({"method":"item/completed","params":{
+            "item":{"type":"plan","id":"p1","text":"Write tests"}}});
+        assert!(on_line(&p, &sh, &event).1.is_empty());
+        {
+            let mut st = lock(&p.st);
+            st.ready = false;
+            st.plan_first = Some(true);
+            st.access = Access::Full;
+            assert!(p.start_turn(&mut st, "plan", None, None, None).is_err());
+            st.access = Access::ReadOnly;
+            assert!(p.start_turn(&mut st, "plan", None, None, None).is_err());
+            st.model = Some("default-model".into());
+            p.start_turn(&mut st, "plan", None, Some("low".into()), None).unwrap();
+            let msg: Value = serde_json::from_str(st.outbox.last().unwrap()).unwrap();
+            let mode = &msg["params"]["collaborationMode"];
+            assert_eq!(mode["mode"], "plan");
+            assert_eq!(mode["settings"]["model"], "default-model");
+            assert_eq!(mode["settings"]["reasoning_effort"], "low");
+        }
+        let mut incomplete = event.clone();
+        incomplete["method"] = json!("item/started");
+        assert!(on_line(&p, &sh, &incomplete).1.is_empty());
+        incomplete["method"] = json!("item/completed");
+        incomplete["params"]["item"]["text"] = json!(" ");
+        assert!(on_line(&p, &sh, &incomplete).1.is_empty());
+        assert_eq!(on_line(&p, &sh, &event).1,
+            vec![json!({"kind":"text","text":"Write tests","proposedPlan":true,"planId":"p1"})]);
+        let mut st = lock(&p.st);
+        st.plan_first = Some(false);
+        p.start_turn(&mut st, "go", Some("selected".into()), None, None).unwrap();
+        let msg: Value = serde_json::from_str(st.outbox.last().unwrap()).unwrap();
+        assert_eq!(msg["params"]["collaborationMode"]["mode"], "default");
+        assert_eq!(msg["params"]["collaborationMode"]["settings"]["model"], "selected");
     }
 
     #[test]
