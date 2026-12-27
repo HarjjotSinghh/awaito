@@ -120,6 +120,54 @@ fn mcp_arg(argv: &[String]) -> Option<&String> {
     argv.iter().find(|a| a.starts_with("--mcp-config="))
 }
 
+fn share(c: &C) {
+    EXTRA.lock().unwrap().push((
+        c.b.proj.clone(),
+        json!({"sharedMcpConfig":"shared.json", "sharedMcpRevision":["v1"]}),
+    ));
+}
+
+fn revoke(c: &C) {
+    EXTRA.lock().unwrap().retain(|(p, _)| p != &c.b.proj);
+}
+
+#[test]
+fn test_shared_tools_coexist_and_revoke_on_resume() {
+    let c = C::new();
+    share(&c);
+    let r = c
+        .eng
+        .start("claude", &c.b.proj, "hi", StartArgs::default())
+        .unwrap();
+    c.wait(&r.id);
+    revoke(&c);
+    c.eng.send(&r.id, "again", SendArgs::default()).unwrap();
+    c.wait(&r.id);
+    let args = c.argvs();
+    assert_eq!(args.len(), 2);
+    for (i, argv) in args.iter().enumerate() {
+        assert!(argv.contains(&format!("--mcp-config={}", c.config.display())));
+        assert_eq!(
+            argv.contains(&"--mcp-config=shared.json".to_string()),
+            i == 0
+        );
+    }
+}
+
+#[test]
+fn test_revoked_shared_tools_block_followup_during_background_work() {
+    let c = C::new();
+    share(&c);
+    let r = c
+        .eng
+        .start("claude", &c.b.proj, "bg:0", StartArgs::default())
+        .unwrap();
+    assert!(until(|| c.get(&r.id).status == Status::Waiting, 10.0));
+    revoke(&c);
+    assert!(c.eng.send(&r.id, "hi", SendArgs::default()).is_err());
+    assert_eq!(c.argvs().len(), 1);
+}
+
 #[test]
 fn test_bound_thread_keeps_its_child_across_turns() {
     let c = C::new();
