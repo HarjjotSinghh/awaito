@@ -8,7 +8,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
+- The desktop home screen is now a session picker: one list of recent sessions, newest first, with search, a repo menu and an agent filter. Picking a session opens the card studio.
 - Long Claude Code and Codex sessions are read faster and with less memory. What Awaito reads from them is the same.
+
+### Removed
+
+- The desktop multi-repo inbox, with its owner groups, "needs you" sorting, pins and mutes. An existing `state.json` still loads.
+- `group_repos`, `Inbox`, `OwnerGroup` and `RepoPrefs` from the `awaito-cli` crate. `recent_repos` replaces them.
 
 ## [0.1.0] - 2026-12-09
 
