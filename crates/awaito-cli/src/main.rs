@@ -12,6 +12,7 @@ use awaito_sessions::paths::{expand_user, find_repo_root, normalize_cwd};
 use awaito_sessions::{CommandStatus, SessionRecord, hooks, read_latest_session};
 use awaito_cli::api::{self, py_json_list};
 use awaito_cli::evidence::{collect_git_info, tsv};
+use awaito_cli::post::{PostIntent, PostRequest, post_card_as_login};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -90,7 +91,7 @@ options:
 
 const CARD: Spec = Spec {
     usage: "usage: awaito card [-h] [--cwd CWD] [--agent {auto,claude,codex}] [--session SESSION] [--pr PR] \
-[--dry-run] [--output OUTPUT] [--json]",
+[--new-comment] [--dry-run] [--output OUTPUT] [--json]",
     help: "\
 options:
   -h, --help            show this help message and exit
@@ -98,11 +99,12 @@ options:
   --agent {auto,claude,codex}
   --session SESSION     Read this session file instead of the latest one
   --pr PR               PR number or URL (default: the PR for the current branch)
+  --new-comment         Post a new comment when the last card is gone or its post was not confirmed
   --dry-run             Print the card; do not post
   --output OUTPUT       Write the card to this file; do not post
   --json                Print the evidence and card as JSON; do not post
 ",
-    flags: &["--dry-run", "--json"],
+    flags: &["--new-comment", "--dry-run", "--json"],
     options: &["--cwd", "--agent", "--session", "--pr", "--output"],
     positionals: false,
 };
@@ -515,15 +517,42 @@ fn cmd_card(a: &Args) -> u8 {
         return 1;
     };
     let Some(approved) = review_and_approve_stdio(&text) else { return 1 };
-    match gh.post_or_update_pr_comment(Path::new(&cwd), pr.owner_repo.as_deref(), pr.number, &approved) {
-        Ok(res) => {
+    let Some(repo) = pr.owner_repo.clone().or_else(|| gh.repo_name_with_owner(Path::new(&cwd))) else {
+        err("could not tell which GitHub repo this PR is in. Nothing was posted.");
+        return 1;
+    };
+    let request = PostRequest {
+        repo: &repo,
+        pr: pr.number,
+        body: &approved,
+        login: None,
+        seen: None,
+        intent: if a.flag("--new-comment") { PostIntent::Repost } else { PostIntent::Approve },
+        conflict: None,
+    };
+    let result = post_card_as_login(&request).or_else(|e| {
+        let Some(conflict) = e.conflict.as_ref() else { return Err(e) };
+        err(&e.message);
+        eprint!("Replace comment #{} on {repo} PR #{}? Type replace to confirm: ", conflict.id, pr.number);
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line).is_err() || line.trim() != "replace" {
+            return Err(api::ApiError::new("cancelled", "Cancelled. Nothing was posted."));
+        }
+        post_card_as_login(&PostRequest { intent: PostIntent::Replace, conflict: Some(conflict), ..request })
+    });
+    match result {
+        Ok(sent) => {
+            let res = sent.result;
             let verb = if res.action == "updated" { "Updated the card in place" } else { "Posted the card" };
             let url = if res.url.is_empty() { &pr.url } else { &res.url };
             println!("{verb} on PR #{}: {url}", pr.number);
             0
         }
         Err(e) => {
-            err(&e.0);
+            err(&e.message);
+            if matches!(e.code.as_str(), "post_absent" | "card_deleted") {
+                err("Check the PR. To post it as a new comment, run this again with --new-comment.");
+            }
             1
         }
     }
