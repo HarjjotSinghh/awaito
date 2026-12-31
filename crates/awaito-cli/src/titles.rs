@@ -13,8 +13,8 @@ use awaito_card::redact::redact_text;
 use regex::Regex;
 use serde_json::Value;
 
-/// Characters in a title, before the `…` of a cut one. Fits the picker's title column at the smallest window.
-const TITLE_CHARS: usize = 72;
+/// Characters in a title, before the `…` of a cut one. Leaves room for wide letters in the picker at its smallest window.
+const TITLE_CHARS: usize = 60;
 /// Longer lines hold images or pasted files. They are skipped rather than loaded.
 const MAX_LINE: usize = 4 << 20;
 /// How much of a prompt is cleaned to make its title.
