@@ -9,13 +9,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 
 - The desktop home screen is now a session picker: one list of recent sessions, newest first, with search, a repo menu and an agent filter. Picking a session opens the card studio.
-- Sessions with no claim or todo are titled from the first prompt you typed, so you can recognise and search for them. The title is only for the local list and never goes into a card.
+- If a session has no specific summary or todo, the picker uses your first prompt as its searchable title. This includes vague summaries like "Fixed it." The title is only for the local list and never goes into a card.
 - Long Claude Code and Codex sessions are read faster and with less memory. What Awaito reads from them is the same.
+- Before posting, Awaito checks the `gh` installation and login, confirms the pull request is open and looks for an existing card. Failures say what happened and what to do next.
+- The desktop app and CLI ask before replacing a card edited on GitHub. Each new edit requires fresh confirmation.
+- If a card was deleted or a post went unconfirmed, check the pull request first. Use `awaito card --new-comment` to approve a new comment if the card is still missing.
+
+### Fixed
+
+- After a connection drops, Awaito checks GitHub for the comment before offering to post again. The desktop app and CLI share a local record in `posts.json` in the Awaito data folder. It keeps comment IDs, draft markers and hashes without storing card text.
 
 ### Removed
 
 - The desktop multi-repo inbox, with its owner groups, "needs you" sorting, pins and mutes. An existing `state.json` still loads.
 - `group_repos`, `Inbox`, `OwnerGroup` and `RepoPrefs` from the `awaito-cli` crate. `recent_repos` replaces them.
+- `post_approved_card` and `post_approved_card_as` from the `awaito-cli` crate. `post::post_card_as_login` replaces them.
 
 ## [0.1.0] - 2026-12-09
 

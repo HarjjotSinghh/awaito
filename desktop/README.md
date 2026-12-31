@@ -14,9 +14,9 @@ A small Tauri 2 app that turns an agent session into a handoff card and posts it
 
 - Repos are found from Claude Code and Codex session files changed in the last 30 days. Only the head of each file is read, and results are cached by file time, so the list from the last run paints first and a fresh scan follows.
 - Worktrees and subfolders of one repo count as one repo (matched by the git common dir). Folders that no longer exist are skipped. "Add repo" still opens a folder picker for anything the scan missed.
-- A row is titled with the agent's last claim, or its first todo. Without either, the title is the first prompt you typed, cut to one line, with secrets removed and injected text skipped. Without a prompt it is a count of commands and files. Search matches the title. A prompt title stays in the list: it is never put in a card, a post or a log.
+- The picker uses the last specific claim or the first todo as the session title. If both are missing, it uses the first prompt you typed. It skips injected text, removes secrets and keeps the title to one line. When no prompt is available, a vague claim such as "Fixed it." or a count of commands and files fills the gap. You can search prompt titles locally. They stay out of cards, posts and logs.
 - With all repos showing, the picker lists the 10 newest sessions of each repo. Choose one repo to list 30.
-- Each owner uses a GitHub login from `gh auth status`. By default it is a login that can see the repo; click the login in the repo menu to cycle through the others. Posting runs `gh` with that login's token in its environment for one command. The token is never stored or logged, and the active `gh` account is never switched.
+- Each owner uses a GitHub login from `gh auth status`. By default it is a login that can see the repo; click the login in the repo menu to cycle through the others. Awaito reads a fresh token before posting and passes it only to the selected login’s `gh` commands. It never writes the token to disk or switches the active `gh` account.
 - A repo with no GitHub remote says "Cards post to GitHub PRs only". A repo no signed-in login can see says so on its row before you draft.
 - Owners, logins and people in the card pickers show their GitHub avatars, loaded from github.com. Offline, or for a name GitHub does not know, the first letter shows instead.
 - Setup writes only the hook and workflow files. It never commits or pushes in your repos.
@@ -46,5 +46,5 @@ cargo run
 - The UI is plain HTML, CSS and JS in `desktop/ui`. There is no framework or bundler.
 - JetBrains Mono ships in `desktop/ui/fonts` under the SIL Open Font License. Satoshi is used only when it is installed; otherwise the system font is used.
 - The app follows the OS light or dark setting.
-- Cards are posted with your own `gh` logins.
+- If GitHub doesn’t confirm a post, choose **Check again** to look for the comment without sending anything. If the comment is gone, **Post a new comment** creates one. If someone edited it, **Open on GitHub** lets you review their changes before choosing **Replace it**.
 - Signed bundles (`.dmg`, `.msi`, `.AppImage`) are not set up yet.
