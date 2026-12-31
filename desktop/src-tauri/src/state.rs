@@ -178,6 +178,7 @@ mod tests {
         assert_eq!(s.known_roots(), ["/w/docs", "/w/old"], "a repo muted in an older version is listed again");
         s.save(&p).unwrap();
         let text = std::fs::read_to_string(&p).unwrap();
+        assert!(!text.contains("pinned") && !text.contains("muted"), "{text}");
         assert_eq!(Saved::load(&p), s);
     }
 

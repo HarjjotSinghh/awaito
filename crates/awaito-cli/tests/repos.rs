@@ -1,4 +1,4 @@
-//! The multi-repo inbox: repo names, owner groups, pins and mutes, setup plans and GitHub logins.
+//! Repos the session picker offers: names, order, setup plans and GitHub logins.
 
 use std::fs;
 use std::path::Path;
@@ -16,10 +16,6 @@ fn repo(root: &str, owner: Option<&str>, name: &str, last: f64) -> RepoSummary {
         last_activity: last,
         ..Default::default()
     }
-}
-
-fn names(g: &OwnerGroup) -> Vec<&str> {
-    g.repos.iter().map(|r| r.name.as_str()).collect()
 }
 
 #[test]
@@ -66,29 +62,16 @@ fn repo_roots_must_be_the_top_of_a_git_repo() {
 }
 
 #[test]
-fn groups_by_owner_with_pins_first_and_no_github_last() {
-    let repos = vec![
+fn repos_are_one_flat_list_newest_first() {
+    let list = recent_repos(vec![
         repo("/w/frontend", Some("acme"), "frontend", 50.0),
-        repo("/w/api", Some("Acme"), "api", 90.0),
-        repo("/w/docs", Some("acme"), "docs", 10.0),
         repo("/w/site", Some("globex"), "site", 100.0),
-        repo("/w/tool", Some("initech"), "tool", 20.0),
         repo("/w/notes", None, "notes", 200.0),
-        repo("/w/old", Some("globex"), "old", 5.0),
-    ];
-    let prefs = RepoPrefs { pinned: vec!["/w/docs".into()], muted: vec!["/w/old".into()] };
-    let inbox = group_repos(repos, &prefs);
-    let labels: Vec<&str> = inbox.groups.iter().map(|g| g.label.as_str()).collect();
-    // acme holds a pin, so it leads; then globex (newest), initech; repos with no GitHub remote last.
-    assert_eq!(labels, ["acme · 3 repos", "globex · 1 repo", "initech · 1 repo", "Not on GitHub · 1 repo"]);
-    assert_eq!(names(&inbox.groups[0]), ["docs", "api", "frontend"], "pinned first, then newest");
-    assert!(inbox.groups[0].repos[0].pinned);
-    assert_eq!(inbox.groups[3].owner, None);
-    // Muted repos leave the groups and are listed apart.
-    assert_eq!(inbox.muted.len(), 1);
-    assert_eq!(inbox.muted[0].name, "old");
-    assert!(inbox.muted[0].muted);
-    assert!(inbox.groups.iter().all(|g| g.repos.iter().all(|r| !r.muted)));
+        repo("/w/zed", Some("acme"), "zed", 0.0),
+        repo("/w/api", Some("acme"), "Api", 0.0),
+    ]);
+    let names: Vec<&str> = list.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["notes", "site", "frontend", "Api", "zed"], "newest session first, then by name");
 }
 
 #[test]
@@ -96,10 +79,9 @@ fn a_repo_found_and_added_is_listed_once() {
     let mut added = repo("/w/frontend", Some("acme"), "frontend", 0.0);
     added.added = true;
     added.sessions = 0;
-    let inbox = group_repos(vec![repo("/w/frontend", Some("acme"), "frontend", 50.0), added], &RepoPrefs::default());
-    assert_eq!(inbox.groups.len(), 1);
-    let r = &inbox.groups[0].repos[0];
-    assert_eq!(inbox.groups[0].repos.len(), 1);
+    let list = recent_repos(vec![repo("/w/frontend", Some("acme"), "frontend", 50.0), added]);
+    assert_eq!(list.len(), 1);
+    let r = &list[0];
     assert!(r.added);
     assert_eq!(r.sessions, 1);
     assert_eq!(r.last_activity, 50.0);
@@ -110,26 +92,10 @@ fn a_repo_added_from_a_worktree_and_found_at_its_main_checkout_is_listed_once() 
     let found = RepoSummary { common_dir: "/w/frontend/.git".into(), ..repo("/w/frontend", Some("acme"), "frontend", 50.0) };
     let mut added = RepoSummary { common_dir: "/w/frontend/.git".into(), ..repo("/w/frontend-wt", Some("acme"), "frontend", 0.0) };
     added.added = true;
-    let inbox = group_repos(vec![found, added], &RepoPrefs::default());
-    assert_eq!(inbox.groups[0].repos.len(), 1);
-    assert!(inbox.groups[0].repos[0].added);
-    assert_eq!(inbox.groups[0].repos[0].root, "/w/frontend");
-}
-
-#[test]
-fn pin_and_mute_round_trip_through_json() {
-    let mut p = RepoPrefs::default();
-    assert!(p.set("/w/a", "pin", true));
-    assert!(p.set("/w/b", "mute", true));
-    assert!(p.set("/w/a", "pin", true), "pinning twice keeps one entry");
-    assert!(!p.set("/w/a", "star", true));
-    assert_eq!(p.pinned, ["/w/a"]);
-    let back: RepoPrefs = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
-    assert_eq!(back, p);
-    p.set("/w/b", "mute", false);
-    assert!(p.muted.is_empty());
-    // Older saved files without these keys still load.
-    assert_eq!(serde_json::from_str::<RepoPrefs>("{}").unwrap(), RepoPrefs::default());
+    let list = recent_repos(vec![found, added]);
+    assert_eq!(list.len(), 1);
+    assert!(list[0].added);
+    assert_eq!(list[0].root, "/w/frontend");
 }
 
 #[test]
@@ -281,17 +247,4 @@ fn default_login_is_the_one_that_sees_most_of_an_owner() {
     assert!(!d.contains_key("initech"), "no login can see it");
     let json = serde_json::to_string(&access).unwrap();
     assert!(!json.contains("gho_") && !json.contains("token"), "access lists logins only: {json}");
-}
-
-#[test]
-fn repos_are_one_flat_list_newest_first() {
-    let list = recent_repos(vec![
-        repo("/w/frontend", Some("acme"), "frontend", 50.0),
-        repo("/w/site", Some("globex"), "site", 100.0),
-        repo("/w/notes", None, "notes", 200.0),
-        repo("/w/zed", Some("acme"), "zed", 0.0),
-        repo("/w/api", Some("acme"), "Api", 0.0),
-    ]);
-    let names: Vec<&str> = list.iter().map(|r| r.name.as_str()).collect();
-    assert_eq!(names, ["notes", "site", "frontend", "Api", "zed"], "newest session first, then by name");
 }

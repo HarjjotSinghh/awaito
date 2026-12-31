@@ -1,5 +1,5 @@
-//! The multi-repo inbox: repos found from session folders, grouped by GitHub owner, with pins, mutes, the
-//! setup state of each repo, and the signed-in GitHub account each owner posts as.
+//! The repos a card can be built from: found from session folders or added by hand, with the setup state of
+//! each repo and the signed-in GitHub account each owner posts as.
 //!
 //! GitHub tokens never leave this module as data. [`GhToken`] has no `Serialize` and a redacted `Debug`; a
 //! token is read with `gh auth token --user <login>` for one command, passed to that command as `GH_TOKEN`,
@@ -76,7 +76,7 @@ pub fn github_owner_repo(url: &str) -> Option<String> {
 
 // ---------------------------------------------------------------- repos
 
-/// One repo in the inbox.
+/// One repo the session picker can list sessions from.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RepoSummary {
@@ -93,8 +93,6 @@ pub struct RepoSummary {
     pub sessions: usize,
     /// Epoch seconds of the newest session, 0 when none.
     pub last_activity: f64,
-    pub pinned: bool,
-    pub muted: bool,
     /// Picked in the "Add repo" dialog rather than found from sessions.
     pub added: bool,
 }
@@ -118,17 +116,17 @@ fn summary(root: &str, common_dir: &str, origin: Option<&str>, sessions: usize, 
     }
 }
 
-/// Inbox rows for repos found by [`discover_repos`].
+/// Summaries of repos found by [`discover_repos`].
 pub fn summarize_found(found: &[FoundRepo]) -> Vec<RepoSummary> {
     found.iter().map(|f| summary(&f.root, &f.common_dir, f.origin_url.as_deref(), f.sessions, f.last_activity)).collect()
 }
 
-/// Repos with sessions in the last `opts.days` days, as inbox rows.
+/// Repos with sessions in the last `opts.days` days.
 pub fn discover_repo_summaries(opts: &DiscoverOptions, cache: &mut DiscoveryCache) -> Vec<RepoSummary> {
     summarize_found(&discover_repos(opts, cache))
 }
 
-/// The inbox row for a folder picked in the "Add repo" dialog, with no sessions counted. Keyed and rooted the
+/// The summary of a folder picked in the "Add repo" dialog, with no sessions counted. Keyed and rooted the
 /// way discovery does it (the main checkout when it exists), so a repo added by hand and found from sessions is
 /// one row.
 pub fn summary_for_root(folder: &str) -> ApiResult<RepoSummary> {
@@ -158,50 +156,6 @@ pub fn repo_identity(r: &RepoSummary) -> &str {
     if r.common_dir.is_empty() { &r.root } else { &r.common_dir }
 }
 
-/// Pinned and muted repo roots, saved by the app.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct RepoPrefs {
-    pub pinned: Vec<String>,
-    pub muted: Vec<String>,
-}
-
-impl RepoPrefs {
-    /// Pin or unpin (`kind` "pin") or mute or unmute (`kind` "mute") `root`. False for an unknown kind.
-    pub fn set(&mut self, root: &str, kind: &str, on: bool) -> bool {
-        let list = match kind {
-            "pin" => &mut self.pinned,
-            "mute" => &mut self.muted,
-            _ => return false,
-        };
-        list.retain(|r| r != root);
-        if on {
-            list.push(root.to_string());
-        }
-        true
-    }
-}
-
-/// Repos of one GitHub owner (or the repos with no GitHub remote, `owner` None).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct OwnerGroup {
-    pub owner: Option<String>,
-    /// "acme · 4 repos"
-    pub label: String,
-    pub repos: Vec<RepoSummary>,
-}
-
-/// The grouped inbox. Muted repos are left out of the groups and listed apart, so one click unmutes them.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct Inbox {
-    pub groups: Vec<OwnerGroup>,
-    pub muted: Vec<RepoSummary>,
-}
-
-fn count_label(name: &str, n: usize) -> String {
-    format!("{name} · {n} {}", if n == 1 { "repo" } else { "repos" })
-}
-
 /// One flat list, newest session first, then by name. A repo listed twice (found and added, by root or by
 /// common git dir) is kept once.
 pub fn recent_repos(repos: Vec<RepoSummary>) -> Vec<RepoSummary> {
@@ -226,63 +180,6 @@ pub fn recent_repos(repos: Vec<RepoSummary>) -> Vec<RepoSummary> {
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
     all
-}
-
-/// Group repos by GitHub owner (case-insensitive). Within a group pinned repos come first, then the newest
-/// activity. Groups holding a pin come first, then by newest activity; repos with no GitHub remote last.
-/// A repo listed twice (found and added, by root or by common git dir) is kept once.
-pub fn group_repos(repos: Vec<RepoSummary>, prefs: &RepoPrefs) -> Inbox {
-    let mut seen: HashMap<String, usize> = HashMap::new();
-    let mut all: Vec<RepoSummary> = Vec::new();
-    for mut r in repos {
-        r.pinned = prefs.pinned.contains(&r.root);
-        r.muted = prefs.muted.contains(&r.root);
-        let hit = seen.get(&r.root).or_else(|| seen.get(repo_identity(&r))).copied();
-        if let Some(i) = hit {
-            let e = &mut all[i];
-            e.added |= r.added;
-            e.pinned |= r.pinned;
-            e.muted |= r.muted;
-            e.sessions = e.sessions.max(r.sessions);
-            e.last_activity = e.last_activity.max(r.last_activity);
-            continue;
-        }
-        seen.insert(r.root.clone(), all.len());
-        seen.insert(repo_identity(&r).to_string(), all.len());
-        all.push(r);
-    }
-    let by_recent = |a: &RepoSummary, b: &RepoSummary| {
-        b.pinned
-            .cmp(&a.pinned)
-            .then_with(|| b.last_activity.total_cmp(&a.last_activity))
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    };
-    let (mut muted, live): (Vec<_>, Vec<_>) = all.into_iter().partition(|r| r.muted);
-    muted.sort_by(by_recent);
-    let mut groups: Vec<OwnerGroup> = Vec::new();
-    let mut index: HashMap<Option<String>, usize> = HashMap::new();
-    for r in live {
-        let key = r.owner.as_ref().map(|o| o.to_lowercase());
-        let i = *index.entry(key).or_insert_with(|| {
-            groups.push(OwnerGroup { owner: r.owner.clone(), ..Default::default() });
-            groups.len() - 1
-        });
-        groups[i].repos.push(r);
-    }
-    for g in &mut groups {
-        g.repos.sort_by(by_recent);
-        g.label = count_label(g.owner.as_deref().unwrap_or("Not on GitHub"), g.repos.len());
-    }
-    let newest = |g: &OwnerGroup| g.repos.iter().map(|r| r.last_activity).fold(0.0, f64::max);
-    groups.sort_by(|a, b| {
-        a.owner
-            .is_none()
-            .cmp(&b.owner.is_none())
-            .then_with(|| b.repos.iter().any(|r| r.pinned).cmp(&a.repos.iter().any(|r| r.pinned)))
-            .then_with(|| newest(b).total_cmp(&newest(a)))
-            .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
-    });
-    Inbox { groups, muted }
 }
 
 // ---------------------------------------------------------------- setup per repo
