@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 
 - The desktop home screen is now a session picker: one list of recent sessions, newest first, with search, a repo menu and an agent filter. Picking a session opens the card studio.
+- Sessions with no claim or todo are titled from the first prompt you typed, so you can recognise and search for them. The title is only for the local list and never goes into a card.
 - Long Claude Code and Codex sessions are read faster and with less memory. What Awaito reads from them is the same.
 
 ### Removed

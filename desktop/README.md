@@ -14,6 +14,7 @@ A small Tauri 2 app that turns an agent session into a handoff card and posts it
 
 - Repos are found from Claude Code and Codex session files changed in the last 30 days. Only the head of each file is read, and results are cached by file time, so the list from the last run paints first and a fresh scan follows.
 - Worktrees and subfolders of one repo count as one repo (matched by the git common dir). Folders that no longer exist are skipped. "Add repo" still opens a folder picker for anything the scan missed.
+- A row is titled with the agent's last claim, or its first todo. Without either, the title is the first prompt you typed, cut to one line, with secrets removed and injected text skipped. Without a prompt it is a count of commands and files. Search matches the title. A prompt title stays in the list: it is never put in a card, a post or a log.
 - With all repos showing, the picker lists the 10 newest sessions of each repo. Choose one repo to list 30.
 - Each owner uses a GitHub login from `gh auth status`. By default it is a login that can see the repo; click the login in the repo menu to cycle through the others. Posting runs `gh` with that login's token in its environment for one command. The token is never stored or logged, and the active `gh` account is never switched.
 - A repo with no GitHub remote says "Cards post to GitHub PRs only". A repo no signed-in login can see says so on its row before you draft.
