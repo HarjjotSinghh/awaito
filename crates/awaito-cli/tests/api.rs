@@ -7,6 +7,7 @@ use std::process::Command;
 use awaito_card::types::{HandoffCardData, PrInfo, RanCheck, UnverifiedCheck};
 use awaito_cli::api::*;
 use awaito_sessions::FileEdit;
+use awaito_sessions::paths::AgentFolders;
 use common::*;
 use serde_json::json;
 
@@ -137,6 +138,47 @@ fn summary_prefers_last_claim_then_todo_then_counts() {
     assert_eq!(s.summary, "No commands or edits recorded");
     assert_eq!(s.minutes, None);
     assert_eq!(s.branch, None);
+}
+
+#[test]
+fn sessions_without_a_summary_are_titled_from_the_first_typed_prompt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().canonicalize().unwrap().join("shop");
+    let folders = AgentFolders { claude: vec![tmp.path().join("claude")], codex: vec![tmp.path().join("codex")] };
+    std::fs::create_dir_all(&repo).unwrap();
+    let cwd = repo.to_str().unwrap();
+    let write = |file: std::path::PathBuf, rows: &[serde_json::Value]| {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+    };
+    let row = |kind: &str, content: serde_json::Value| {
+        json!({"type": kind, "timestamp": "2026-12-04T14:00:00Z", "sessionId": "s", "cwd": cwd,
+               "message": {"role": kind, "content": content}})
+    };
+    let bash = row("assistant", json!([{"type": "tool_use", "id": "t", "name": "Bash", "input": {"command": "ls"}}]));
+    let injected = row("user", json!("<system-reminder>Injected rules</system-reminder>"));
+    let project = folders.claude[0].join("projects").join(cwd.replace(['/', '.', '_'], "-"));
+
+    write(project.join("typed.jsonl"), &[injected.clone(), row("user", json!("Sort the export by date")), bash.clone()]);
+    write(project.join("injected.jsonl"), &[injected, bash.clone()]);
+    let done = row("assistant", json!([{"type": "text", "text": "Fixed the login page."}]));
+    write(project.join("claimed.jsonl"), &[row("user", json!("Look at the login page")), bash, done]);
+    write(
+        folders.codex[0].join("sessions/2026/12/04/rollout-2026-12-04T14-00-00-c.jsonl"),
+        &[
+            json!({"timestamp": "2026-12-04T14:00:00Z", "type": "session_meta", "payload": {"id": "c", "cwd": cwd}}),
+            json!({"timestamp": "2026-12-04T14:00:01Z", "type": "event_msg",
+                   "payload": {"type": "user_message", "message": "Page the audit log"}}),
+        ],
+    );
+
+    let mut titles: Vec<String> =
+        list_session_summaries_in(cwd, "auto", 10, &folders).into_iter().map(|s| s.summary).collect();
+    titles.sort();
+    assert_eq!(
+        titles,
+        ["1 command and 0 files edited", "Fixed the login page.", "Page the audit log", "Sort the export by date"]
+    );
 }
 
 #[test]
