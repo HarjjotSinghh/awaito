@@ -659,7 +659,8 @@ pub struct SessionSummary {
     pub ended_at: Option<String>,
     /// Whole minutes from the first to the last event.
     pub minutes: Option<u64>,
-    /// One line: the agent's last claim, else its first todo, else a count of what it did.
+    /// One line: the agent's last claim, else its first todo, else (in [`list_session_summaries`]) the first
+    /// prompt the person typed, else a count of what it did. For the local list only, never for a card.
     pub summary: String,
     /// Distinct check commands it ran (tests, lint, typecheck, build...), whatever their result.
     pub checks_ran: usize,
@@ -674,6 +675,16 @@ const SUMMARY_WIDTH: usize = 120;
 fn clean_summary(text: &str) -> String {
     let t: String = text.chars().filter(|c| !matches!(c, '*' | '`' | '#')).collect();
     awaito_card::util::one_line(t.trim().trim_start_matches(['-', ' ']), SUMMARY_WIDTH)
+}
+
+/// The agent's last claim, else its first todo.
+fn agent_summary(rec: &SessionRecord) -> Option<String> {
+    rec.claims
+        .iter()
+        .rev()
+        .map(|c| clean_summary(&c.text))
+        .chain(rec.todos.iter().map(|t| clean_summary(&t.text)))
+        .find(|s| !s.is_empty())
 }
 
 /// The picker row for a parsed session.
@@ -694,25 +705,18 @@ pub fn summarize_session(rec: &SessionRecord) -> SessionSummary {
     let mut files: Vec<&str> = rec.edits.iter().map(|e| e.path.as_str()).collect();
     files.sort_unstable();
     files.dedup();
-    let summary = rec
-        .claims
-        .iter()
-        .rev()
-        .map(|c| clean_summary(&c.text))
-        .chain(rec.todos.iter().map(|t| clean_summary(&t.text)))
-        .find(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            let (n, f) = (rec.commands.len(), files.len());
-            if n == 0 && f == 0 {
-                "No commands or edits recorded".to_string()
-            } else {
-                format!(
-                    "{n} command{} and {f} file{} edited",
-                    if n == 1 { "" } else { "s" },
-                    if f == 1 { "" } else { "s" }
-                )
-            }
-        });
+    let summary = agent_summary(rec).unwrap_or_else(|| {
+        let (n, f) = (rec.commands.len(), files.len());
+        if n == 0 && f == 0 {
+            "No commands or edits recorded".to_string()
+        } else {
+            format!(
+                "{n} command{} and {f} file{} edited",
+                if n == 1 { "" } else { "s" },
+                if f == 1 { "" } else { "s" }
+            )
+        }
+    });
     SessionSummary {
         agent: rec.agent.clone(),
         agent_name: awaito_card::card::agent_display_name(&rec.agent).to_string(),
@@ -741,7 +745,15 @@ pub fn list_session_summaries_in(cwd: &str, agent: &str, limit: usize, folders: 
     list_repo_sessions_in(cwd, agent, limit, folders)
         .into_iter()
         .map(|hit| match awaito_sessions::read_session(&hit.path, &hit.agent, true) {
-            Ok(rec) => summarize_session(&rec),
+            Ok(rec) => {
+                let mut row = summarize_session(&rec);
+                if agent_summary(&rec).is_none()
+                    && let Some(title) = crate::titles::prompt_title(&hit.path)
+                {
+                    row.summary = title;
+                }
+                row
+            }
             Err(e) => SessionSummary {
                 agent: hit.agent.clone(),
                 agent_name: awaito_card::card::agent_display_name(&hit.agent).to_string(),
