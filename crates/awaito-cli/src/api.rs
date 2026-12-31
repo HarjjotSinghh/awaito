@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use awaito_card::types::{HandoffCardData, PostResult};
+use awaito_card::types::HandoffCardData;
 use awaito_card::{GhClient, install_stale_workflow, mark_card_stale, parse_card_marker, render_card, render_stale_workflow};
 use awaito_sessions::paths::{AgentFolders, find_repo_root, is_within, normalize_cwd};
 use awaito_sessions::{FindOptions, SessionHit, SessionRecord, find_sessions_with, hooks, read_latest_session_with};
@@ -450,51 +450,6 @@ pub fn draft_from(
     let card = evidence.to_card_data();
     let markdown = render_card(&card, None);
     DraftResult { evidence, card, markdown, warnings, session_path: session.map(|s| s.path.clone()) }
-}
-
-// ---------------------------------------------------------------- post
-
-/// Post the approved card on the PR, or edit the author's existing Awaito comment in place. The text must
-/// already be approved by the author (the desktop app shows it first).
-pub fn post_approved_card(
-    cwd: &str,
-    pr_number: u64,
-    owner_repo: Option<&str>,
-    approved_markdown: &str,
-) -> ApiResult<PostResult> {
-    post_approved_card_as(cwd, pr_number, owner_repo, approved_markdown, None)
-}
-
-/// [`post_approved_card`] as the account of `token` (gh's active account when None). The author check for
-/// "edit my existing card" uses the same account.
-pub fn post_approved_card_as(
-    cwd: &str,
-    pr_number: u64,
-    owner_repo: Option<&str>,
-    approved_markdown: &str,
-    token: Option<&GhToken>,
-) -> ApiResult<PostResult> {
-    if owner_repo.is_some_and(|r| !r.is_empty() && !is_owner_repo(r)) {
-        return Err(ApiError::new("post_failed", "that is not a GitHub repo name"));
-    }
-    let gh = token.map_or_else(GhClient::system, GhToken::client);
-    if !gh.gh_available() {
-        return Err(ApiError::new(
-            "no_gh",
-            "posting needs the GitHub CLI (gh). Install it and run `gh auth login`, or use --dry-run.",
-        ));
-    }
-    let cwd = normalize_cwd(cwd);
-    // A token run happens outside the checkout, so `gh repo view` cannot name the repo there: name it here.
-    let derived = (token.is_some() && owner_repo.is_none_or(str::is_empty))
-        .then(|| origin_github_repo(&cwd))
-        .flatten();
-    if token.is_some() && owner_repo.is_none_or(str::is_empty) && derived.is_none() {
-        return Err(ApiError::new("post_failed", "this repo has no GitHub origin to post to"));
-    }
-    let owner_repo = owner_repo.filter(|r| !r.is_empty()).or(derived.as_deref());
-    gh.post_or_update_pr_comment(Path::new(&cwd), owner_repo, pr_number, approved_markdown)
-        .map_err(|e| ApiError::new("post_failed", e.0))
 }
 
 // ---------------------------------------------------------------- stale
