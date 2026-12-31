@@ -1,25 +1,25 @@
 # Awaito desktop
 
-A small Tauri 2 app for reviewing agent sessions and posting handoff cards. It links the `awaito-cli` crate and calls its in-process API, so it needs no daemon and no network service of its own.
+A small Tauri 2 app that turns an agent session into a handoff card and posts it on the pull request. It links the `awaito-cli` crate and calls its in-process API, so it needs no daemon and no network service of its own.
 
 ## Screens
 
-- **Inbox**: sessions from every repo you worked in over the last 30 days, grouped by GitHub owner, each row tagged with its repo. The header switches between all repos, one owner and one repo.
+- **Session picker**: the home screen. It lists recent sessions, newest first, so you can choose the one to build a card from. Search by title, repo, branch or PR, or narrow the list to one repo or one agent.
 - **Setup**: per repo state (ready, hook missing, workflow missing). One repo at a time, or every repo of an owner at once after a list of the files it will write.
 - **Card studio**: edit the card, see the GitHub preview update as you type, then approve and post it.
 - **Stale refresh**: when new commits land after a card was posted, compare and post an updated card.
-- **Agent folders**: the Claude Code config folders and Codex homes the app reads sessions from. Open it from the switcher, or from the empty inbox.
+- **Agent folders**: the Claude Code config folders and Codex homes the app reads sessions from. Open it from the repo menu, or from the picker when no sessions are found.
 
-## Multi-repo inbox
+## Repos and logins
 
 - Repos are found from Claude Code and Codex session files changed in the last 30 days. Only the head of each file is read, and results are cached by file time, so the list from the last run paints first and a fresh scan follows.
 - Worktrees and subfolders of one repo count as one repo (matched by the git common dir). Folders that no longer exist are skipped. "Add repo" still opens a folder picker for anything the scan missed.
-- Pin a repo to sort it first. Mute a repo to hide it from All; muted repos stay in the switcher and unmute with one click.
-- Each owner uses a GitHub login from `gh auth status`. By default it is a login that can see the repo; click the login chip to cycle through the others. Posting runs `gh` with that login's token in its environment for one command. The token is never stored or logged, and the active `gh` account is never switched.
+- With all repos showing, the picker lists the 10 newest sessions of each repo. Choose one repo to list 30.
+- Each owner uses a GitHub login from `gh auth status`. By default it is a login that can see the repo; click the login in the repo menu to cycle through the others. Posting runs `gh` with that login's token in its environment for one command. The token is never stored or logged, and the active `gh` account is never switched.
 - A repo with no GitHub remote says "Cards post to GitHub PRs only". A repo no signed-in login can see says so on its row before you draft.
 - Owners, logins and people in the card pickers show their GitHub avatars, loaded from github.com. Offline, or for a name GitHub does not know, the first letter shows instead.
 - Setup writes only the hook and workflow files. It never commits or pushes in your repos.
-- Pins, mutes, the chosen view and the chosen logins are saved in `state.json` in the app config folder, next to the discovery cache.
+- The chosen repo and the chosen logins are saved in `state.json` in the app config folder, next to the discovery cache. Files from older versions still load; the pins and mutes in them are ignored.
 
 ## Agent folders
 
@@ -27,7 +27,7 @@ A small Tauri 2 app for reviewing agent sessions and posting handoff cards. It l
 - An app opened from Finder or the Dock does not get the variables your shell profile sets. On macOS and Linux the app runs your login shell once per launch, in the background, with a 3 second limit, and reads only those two values. The answer is saved and used at once on the next launch. This step is skipped on Windows and when the app already has both variables.
 - A Claude Code config folder must hold a `projects` folder and a Codex home must hold a `sessions` folder. Other folders are refused when you add them.
 - Each folder shows where it came from: default, shell or added. You can turn off a folder that came from your shell and remove one you added. A folder listed twice (for example through a symlink) shows once.
-- When no sessions are found, the empty inbox lists the folders it searched and links to Agent folders.
+- When no sessions are found, the picker lists the folders it searched and links to Agent folders.
 
 ## Build and run
 
