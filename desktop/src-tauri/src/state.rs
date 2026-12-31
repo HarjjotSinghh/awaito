@@ -1,10 +1,12 @@
-//! What the app saves between launches: the inbox it last showed (so the first paint needs no scan), the
-//! current view, pins, mutes, repos added by hand and the GitHub login chosen per owner. Never a token.
+//! What the app saves between launches: the repos it last found (so the first paint needs no scan), the
+//! repo being shown, repos added by hand and the GitHub login chosen per owner. Never a token.
+//!
+//! Keys this version does not know are skipped, so files from versions that saved pins and mutes still load.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use awaito_cli::api::{RepoPrefs, RepoSummary, is_valid_login};
+use awaito_cli::api::{RepoSummary, is_valid_login};
 use awaito_sessions::paths::{AgentFolders, folder_key};
 use serde::{Deserialize, Serialize};
 
@@ -16,15 +18,13 @@ pub struct Saved {
     /// Before multi-repo the app kept one repo. Read once and moved into `added`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_repo: Option<String>,
-    /// all | owner:<owner> | repo:<root>
+    /// all | repo:<root>
     pub view: String,
-    #[serde(flatten)]
-    pub prefs: RepoPrefs,
     /// Roots picked in the "Add repo" dialog.
     pub added: Vec<String>,
     /// Lowercase owner to the login its cards post as, where the user changed the default.
     pub owner_logins: BTreeMap<String, String>,
-    /// The inbox from the last scan, painted first on the next launch.
+    /// The repos from the last scan, painted first on the next launch.
     pub repos: Vec<RepoSummary>,
     /// What the login shell set `CLAUDE_CONFIG_DIR` and `CODEX_HOME` to, used at once on the next launch.
     pub shell_folders: ShellFolders,
@@ -36,7 +36,7 @@ pub struct Saved {
 
 impl Saved {
     /// Read the saved state; a missing or broken file gives the defaults. An old `last_repo` becomes an added
-    /// repo and its view.
+    /// repo and its view. A view this version does not have (older ones could show one owner) becomes `all`.
     pub fn load(path: &Path) -> Saved {
         let mut s: Saved = std::fs::read_to_string(path)
             .ok()
@@ -50,7 +50,7 @@ impl Saved {
                 s.view = format!("repo:{old}");
             }
         }
-        if s.view.is_empty() {
+        if !s.view.starts_with("repo:") {
             s.view = "all".into();
         }
         s.owner_logins.retain(|o, l| is_valid_login(o) && is_valid_login(l));
@@ -79,10 +79,9 @@ impl Saved {
         out
     }
 
-    /// Set the view. `all`, `owner:<login>` or `repo:<known root>`; anything else is refused.
+    /// Set the view. `all` or `repo:<known root>`; anything else is refused.
     pub fn set_view(&mut self, view: &str) -> bool {
         let ok = view == "all"
-            || view.strip_prefix("owner:").is_some_and(is_valid_login)
             || view.strip_prefix("repo:").is_some_and(|r| self.known_roots().iter().any(|k| k == r));
         if ok {
             self.view = view.to_string();
@@ -146,23 +145,40 @@ mod tests {
     }
 
     #[test]
-    fn pins_mutes_and_logins_survive_a_restart() {
+    fn repos_view_and_logins_survive_a_restart() {
         let p = tmp_file("roundtrip");
         let mut s = Saved::load(&p);
         assert_eq!(s.view, "all");
         s.repos = vec![RepoSummary { root: "/w/frontend".into(), name: "frontend".into(), ..Default::default() }];
-        assert!(s.prefs.set("/w/frontend", "pin", true));
-        assert!(s.prefs.set("/w/api", "mute", true));
         assert!(s.set_owner_login("Acme", Some("acme-dev")));
         assert!(s.set_view("repo:/w/frontend"));
         s.save(&p).unwrap();
         let back = Saved::load(&p);
         assert_eq!(back, s);
-        assert_eq!(back.prefs.pinned, ["/w/frontend"]);
-        assert_eq!(back.prefs.muted, ["/w/api"]);
         assert_eq!(back.owner_logins.get("acme").map(String::as_str), Some("acme-dev"));
         let text = std::fs::read_to_string(&p).unwrap();
-        assert!(text.contains("\"pinned\"") && !text.contains("last_repo"), "{text}");
+        assert!(!text.contains("last_repo"), "{text}");
+    }
+
+    #[test]
+    fn a_file_with_pins_mutes_and_an_owner_view_still_loads() {
+        let p = tmp_file("pins");
+        std::fs::write(
+            &p,
+            r#"{"view":"owner:acme","pinned":["/w/docs"],"muted":["/w/old"],"added":["/w/docs"],
+                "owner_logins":{"acme":"acme-dev"},
+                "repos":[{"root":"/w/docs","name":"docs","owner":"acme","pinned":true,"muted":false,"sessions":2},
+                         {"root":"/w/old","name":"old","owner":"acme","pinned":false,"muted":true,"last_activity":9.0}]}"#,
+        )
+        .unwrap();
+        let s = Saved::load(&p);
+        assert_eq!(s.view, "all");
+        assert_eq!(s.added, ["/w/docs"]);
+        assert_eq!(s.owner_logins.get("acme").map(String::as_str), Some("acme-dev"));
+        assert_eq!(s.known_roots(), ["/w/docs", "/w/old"], "a repo muted in an older version is listed again");
+        s.save(&p).unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(Saved::load(&p), s);
     }
 
     #[test]
@@ -209,11 +225,11 @@ mod tests {
     #[test]
     fn views_and_logins_are_validated() {
         let mut s = Saved { added: vec!["/w/frontend".into()], view: "all".into(), ..Default::default() };
-        assert!(s.set_view("owner:acme"));
-        assert!(!s.set_view("owner:--evil"));
+        assert!(s.set_view("repo:/w/frontend"));
+        assert!(!s.set_view("owner:acme"), "one owner is no longer a view");
         assert!(!s.set_view("repo:/etc"), "only known repos");
         assert!(!s.set_view("everything"));
-        assert_eq!(s.view, "owner:acme");
+        assert_eq!(s.view, "repo:/w/frontend");
         assert!(!s.set_owner_login("acme", Some("a b")));
         assert!(!s.set_owner_login("--x", Some("acme-dev")));
         assert!(s.set_owner_login("acme", Some("acme-dev")));

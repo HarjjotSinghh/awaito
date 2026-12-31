@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use awaito_card::types::{HandoffCardData, PostResult};
 use awaito_cli::api::{
-    self, AccessCache, ApiError, CompareResult, DiffRequest, DiffStat, DraftResult, GhLogin, Inbox, PrSummary, RepoAccess,
+    self, AccessCache, ApiError, CompareResult, DiffRequest, DiffStat, DraftResult, GhLogin, PrSummary, RepoAccess,
     RepoStatus, RepoSummary, SessionSummary, SetupPlanItem, SetupResult, SetupState,
 };
 use awaito_sessions::discover::{DiscoverOptions, DiscoveryCache};
@@ -115,26 +115,26 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Res<T> + Send + 'static
     tauri::async_runtime::spawn_blocking(f).await.map_err(|e| ApiError::new("io", e.to_string()))?
 }
 
-// ---------------------------------------------------------------- inbox
+// ---------------------------------------------------------------- repos
 
-/// What the window paints first: the inbox from the last scan, with no git or file work.
+/// What the window paints first: the repos from the last scan, with no git or file work.
 #[derive(Debug, Serialize)]
 struct Boot {
-    inbox: Inbox,
+    repos: Vec<RepoSummary>,
     view: String,
     owner_logins: BTreeMap<String, String>,
     /// False on the very first launch: the list is empty until the first scan lands.
     scanned: bool,
 }
 
-fn inbox_of(s: &Saved) -> Inbox {
-    api::group_repos(s.repos.clone(), &s.prefs)
+fn repos_of(s: &Saved) -> Vec<RepoSummary> {
+    api::recent_repos(s.repos.clone())
 }
 
 #[tauri::command]
 fn boot(app: AppHandle, state: State<'_, AppState>) -> Boot {
     state.with(&app, |s| Boot {
-        inbox: inbox_of(s),
+        repos: repos_of(s),
         view: s.view.clone(),
         owner_logins: s.owner_logins.clone(),
         scanned: !s.repos.is_empty(),
@@ -143,7 +143,7 @@ fn boot(app: AppHandle, state: State<'_, AppState>) -> Boot {
 
 /// Scan session folders for repos (cached by file time, so a repeat scan is cheap) and merge the added ones.
 #[tauri::command]
-async fn discover(app: AppHandle, state: State<'_, AppState>) -> Res<Inbox> {
+async fn discover(app: AppHandle, state: State<'_, AppState>) -> Res<Vec<RepoSummary>> {
     let added = state.with(&app, |s| s.added.clone());
     let folders = state.folders(&app);
     let cache_path = config_dir(&app).map(|d| api::discovery_cache_path(&d));
@@ -174,7 +174,7 @@ async fn discover(app: AppHandle, state: State<'_, AppState>) -> Res<Inbox> {
     .await?;
     Ok(state.with(&app, |s| {
         s.repos = merge_scan(&s.repos, &s.added, repos);
-        inbox_of(s)
+        repos_of(s)
     }))
 }
 
@@ -204,7 +204,7 @@ fn merge_scan(old: &[RepoSummary], added: &[String], scan: Vec<RepoSummary>) -> 
 
 #[derive(Debug, Serialize)]
 struct Added {
-    inbox: Inbox,
+    repos: Vec<RepoSummary>,
     root: String,
 }
 
@@ -230,7 +230,7 @@ async fn add_repo(app: AppHandle, state: State<'_, AppState>) -> Res<Option<Adde
     })
     .await?;
     let root = row.root.clone();
-    let inbox = state.with(&app, |s| {
+    let repos = state.with(&app, |s| {
         if !s.added.contains(&row.root) {
             s.added.push(row.root.clone());
         }
@@ -240,26 +240,12 @@ async fn add_repo(app: AppHandle, state: State<'_, AppState>) -> Res<Option<Adde
             s.repos.push(row);
         }
         s.view = format!("repo:{root}");
-        inbox_of(s)
+        repos_of(s)
     });
-    Ok(Some(Added { inbox, root }))
+    Ok(Some(Added { repos, root }))
 }
 
-/// Pin or mute a repo (`kind` pin | mute).
-#[tauri::command]
-fn set_repo_pref(root: String, kind: String, on: bool, app: AppHandle, state: State<'_, AppState>) -> Res<Inbox> {
-    state.with(&app, |s| {
-        if !s.known_roots().contains(&root) {
-            return Err(ApiError::new("not_a_repo", "unknown repo"));
-        }
-        if !s.prefs.set(&root, &kind, on) {
-            return Err(ApiError::new("io", format!("unknown setting {kind}")));
-        }
-        Ok(inbox_of(s))
-    })
-}
-
-/// Show all repos, one owner or one repo.
+/// List sessions from all repos or from one.
 #[tauri::command]
 fn set_view(view: String, app: AppHandle, state: State<'_, AppState>) -> Res<()> {
     if state.with(&app, |s| s.set_view(&view)) {
@@ -281,11 +267,6 @@ fn set_owner_login(owner: String, login: Option<String>, app: AppHandle, state: 
 }
 
 // ---------------------------------------------------------------- GitHub accounts
-
-#[tauri::command]
-async fn gh_logins() -> Res<Vec<GhLogin>> {
-    blocking(api::gh_logins).await
-}
 
 #[derive(Debug, Serialize)]
 struct Access {
@@ -319,7 +300,7 @@ fn access_snapshot(st: &AccessState, names: &[String]) -> Access {
     Access { logins, repos, defaults, busy: st.running, error: st.error.clone() }
 }
 
-/// Which signed-in account can read each GitHub repo in the inbox. Returns what is known at once (saved and
+/// Which signed-in account can read each listed GitHub repo. Returns what is known at once (saved and
 /// cached answers) and refreshes old or missing answers in the background; while `busy` is true the window
 /// asks again for the answers that landed since. `force` re-checks every repo ("Look again").
 #[tauri::command]
@@ -798,10 +779,8 @@ fn main() {
             boot,
             discover,
             add_repo,
-            set_repo_pref,
             set_view,
             set_owner_login,
-            gh_logins,
             repo_access,
             repo_status,
             setup_states,

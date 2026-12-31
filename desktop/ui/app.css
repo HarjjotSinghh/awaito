@@ -106,7 +106,6 @@ h1{font-size:var(--fs-h1);line-height:1.22;letter-spacing:-.02em}
 .headrow{display:flex;align-items:flex-start;gap:16px;margin-bottom:22px}
 .headrow .head{margin:0;flex:1;min-width:0}
 .sec-l{font-size:var(--fs-sm);color:var(--fg-2);margin:0 0 10px;font-weight:500;display:flex;align-items:center;gap:8px}
-.sec-l.dim{color:var(--fg-3);font-weight:400}
 .stack{display:grid;gap:24px}
 .g2{display:grid;grid-template-columns:1fr 1fr;gap:24px;align-items:start}
 
@@ -144,7 +143,6 @@ h1{font-size:var(--fs-h1);line-height:1.22;letter-spacing:-.02em}
 .cyc:hover{opacity:.85}
 .cyc .ic{color:var(--fg-3)}
 .srow{cursor:pointer;position:relative;grid-template-columns:var(--disc) minmax(0,1fr) var(--c-pr) var(--srt)}
-.sgroup+.sgroup{margin-top:22px}
 .srow .rt{display:grid;justify-items:end;gap:3px}
 .srow[aria-selected="true"]{background:var(--raise)}
 .srow[aria-selected="true"]::before{content:"";position:absolute;inset:0;border:1px solid var(--line-2);border-radius:inherit;pointer-events:none}
@@ -288,7 +286,6 @@ h1{font-size:var(--fs-h1);line-height:1.22;letter-spacing:-.02em}
 :root[data-w="1280"] .headrow{margin-bottom:28px}
 :root[data-w="1280"] .headrow .head{margin:0}
 :root[data-w="1280"] .stack{gap:30px}
-:root[data-w="1280"] .sgroup+.sgroup{margin-top:28px}
 :root[data-w="1280"] .sec-l{margin-bottom:12px}
 :root[data-w="1280"] .fine{margin-top:26px}
 :root[data-w="1280"] .cov>div{padding:20px 22px;gap:7px}
@@ -382,7 +379,7 @@ button{user-select:none;-webkit-user-select:none}
 .skel{background:var(--line-2)}
 .sk .disc{border-color:var(--line-2)}
 
-/* ---------- Multi-repo: header switcher, owner groups, setup of many repos ---------- */
+/* ---------- Repo choice in the header, GitHub logins, setup of many repos ---------- */
 .win{position:relative}
 .wsw{display:flex;align-items:center;gap:6px;height:28px;padding:0 8px 0 9px;border:1px solid var(--line);border-radius:var(--r-xs);color:var(--fg-2);font-size:13px;white-space:nowrap}
 .wsw:hover{opacity:.8}
@@ -397,11 +394,10 @@ button{user-select:none;-webkit-user-select:none}
 .mi>.ic{color:var(--fg-3)}
 .mi .t1{font-weight:400;line-height:1.35}
 .mi .t2{font-size:14px;line-height:1.35}
-.mh .mi .t1{font-weight:500}
-.mi:hover,.mic:hover{opacity:.75}
+.mrow.own{gap:10px;padding:5px 2px 5px 8px}
+.mrow.own .t1{flex:1;min-width:0;font-size:15px;font-weight:400}
+.mi:hover{opacity:.75}
 .mi[disabled]{opacity:.5}
-.mic{width:30px;height:30px;flex:none;display:grid;place-items:center;border-radius:var(--r-xs);color:var(--fg-3)}
-.mic[aria-pressed="true"]{color:var(--fg)}
 .mrow .ghost{margin-right:4px}
 .mrow .cyc.sm,.mrow .lg{margin-right:6px}
 .mlab{font-size:14px;color:var(--fg-3);padding:6px 8px 4px}
@@ -409,9 +405,12 @@ button{user-select:none;-webkit-user-select:none}
 .lg{font-size:14px;color:var(--fg-3);white-space:nowrap}
 .hacts{display:flex;align-items:center;gap:10px;flex:none}
 .hacts .btn{height:34px;font-size:14px;padding:0 12px}
-div.sec-l{min-height:28px}
-.sec-l .ghost{font-weight:400;font-size:14px}
-.gnote{font-weight:400;font-size:14px;color:var(--fg-3);white-space:nowrap}
+/* find a session: search and the agent filter, above the list */
+.fbar{display:flex;align-items:center;gap:10px;margin-bottom:14px}
+.find{flex:1;min-width:0;display:flex;align-items:center;gap:8px;height:34px;padding:0 10px;border:1px solid var(--line-2);border-radius:var(--r-xs);background:var(--sunk);color:var(--fg-3)}
+.find:focus-within{border-color:var(--acc);box-shadow:0 0 0 1px var(--acc)}
+.find input{flex:1;min-width:0;height:100%;border:0;background:transparent;color:var(--fg);font:inherit;font-size:14px;outline:none}
+.find input::placeholder{color:var(--fg-3)}
 .t2 .rn{color:var(--fg-2);font-weight:500}
 .cmp .frow .t2{white-space:normal}
 
@@ -526,7 +525,6 @@ div.sec-l{min-height:28px}
 .av.gh{width:20px;height:20px;font-family:var(--gh-font);background:var(--gh-bgm);color:var(--gh-fg)}
 .lg{display:inline-flex;align-items:center;gap:6px}
 .cyc.sm .av{margin-right:-1px}
-.sec-l .av{margin-right:8px}
 .wsw .av{margin-right:2px}
 .two .cyc .av{margin-right:-2px}
 /* picker rows: check, icon or avatar, label, hint */
