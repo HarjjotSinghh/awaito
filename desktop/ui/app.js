@@ -355,11 +355,18 @@ function setLogin(owner, next) {
   S.ownerLogins[lc(owner)] = next;
   paintMenu();
   if (S.screen === 'sessions') { render(false); loadView(); }
-  /* an open card was drafted for one login: if the owner now posts as another, draft it again for that login,
-     so nothing posts as an account the user did not approve. A post already running keeps its login. */
   const c = S.cur;
-  if (S.screen === 'card' && c && c.repo && lc(c.repo.owner || '') === lc(owner) && (S.phase === 'loading' || S.phase === 'edit' || S.phase === 'error')
-    && loginFor(c.repo) !== S.curLogin) openCard(c, S.refreshed);
+  if (S.screen === 'card' && c && lc(c.repo.owner) === lc(owner) && shownLogin(c.repo) !== S.curLogin) {
+    // Keep the exact draft. The previous login's comment and replacement consent
+    // do not belong to the new account. A write already in flight keeps its login.
+    const row = { ...c, card: null, pr: { ...c.pr, card: null } };
+    if (S.phase === 'edit') {
+      ++seq;
+      S.cur = row; S.curLogin = shownLogin(c.repo);
+      resetPost();
+      render(false);
+    } else if (S.phase === 'loading' || S.phase === 'error') openCard(row, S.refreshed);
+  }
   invoke('set_owner_login', { owner, login: next }).catch(() => {});
 }
 async function addRepo() {
@@ -805,6 +812,7 @@ function editForm() {
   </div>`;
 }
 function pvInner() {
+  if (S.previewError) return '<p class="sub warn" role="alert">Preview unavailable. <button class="lnk" data-act="retry-preview">Try again</button></p>';
   if (!S.rv) return '';
   return S.viewMode === 'markdown' ? `<pre>${esc(S.rv.markdown)}</pre>` : `<div class="ghm">${S.rv.html}</div>`;
 }
@@ -1062,16 +1070,18 @@ function addWaitCustom() {
   S.waitExtra = [...new Set([...(S.waitExtra || []), v])];
   setPick(v);
 }
+function resetPost() {
+  S.postErr = ''; S.postCode = ''; S.conflict = null; S.submitted = null; S.checking = false;
+}
 function takeDraft(d) {
   S.card = d.draft.card; S.rv = d.view; S.warnings = d.draft.warnings || [];
   const o = cycleOpts(S.card, S.card.pr); S.waitOpts = o.wait; S.dateOpts = o.date;
-  S.phase = 'edit'; S.postErr = ''; S.postCode = ''; S.conflict = null; S.submitted = null; S.checking = false;
+  S.phase = 'edit'; S.previewError = false; resetPost();
 }
-/* a card is bound to the PR and the login it was opened with (S.curLogin): draft, preview and post all use
-   that login, never the owner's login of the moment */
+/* Bind the draft to the displayed login until the person explicitly switches it. */
 async function openCard(r, refreshed) {
   const my = ++seq;
-  S.screen = 'card'; S.cur = r; S.curLogin = loginFor(r.repo); S.phase = 'loading'; S.viewMode = 'preview'; S.refreshed = !!refreshed; S.card = null; S.rv = null; S.postErr = ''; S.postCode = ''; S.conflict = null; S.submitted = null; S.checking = false;
+  S.screen = 'card'; S.cur = r; S.curLogin = shownLogin(r.repo); S.phase = 'loading'; S.viewMode = 'preview'; S.refreshed = !!refreshed; S.card = null; S.rv = null; resetPost();
   render();
   try {
     const d = await invoke('draft', { root: r.repo.root, login: S.curLogin, agent: r.s.agent, sessionPath: r.s.path, pr: r.pr.number });
@@ -1084,21 +1094,28 @@ async function openCard(r, refreshed) {
   render(false);
 }
 let renderSeq = 0;
+function syncPreviewActions() {
+  if (S.screen !== 'card' || S.phase !== 'edit') return;
+  for (const b of $$('[data-act="post"], [data-act="repost"], [data-act="replace-post"], [data-copy="md"]')) {
+    b.disabled = !S.rv;
+  }
+}
 async function rerender() {
-  const my = ++renderSeq;
-  try {
-    const v = await invoke('render', { card: S.card });
-    if (my !== renderSeq || S.screen !== 'card' || S.phase !== 'edit') return;
-    S.rv = v;
-    const b = $('#pvb'); if (b) { b.innerHTML = pvInner(); snapPv(); }
-  } catch (e) { /* keep the last good preview */ }
+  const my = ++renderSeq, card = S.card;
+  S.rv = null; S.previewError = false;
+  syncPreviewActions();
+  const view = await invoke('render', { card }).catch(() => null);
+  if (my !== renderSeq || S.card !== card || S.screen !== 'card' || S.phase !== 'edit') return;
+  S.rv = view; S.previewError = !view;
+  const b = $('#pvb'); if (b) { b.innerHTML = pvInner(); snapPv(); }
+  syncPreviewActions();
 }
 
 /* ---------- Posting ---------- */
 /* intent: approve, replace or repost. The last two come only from their own buttons, never from a shortcut. */
 const postArgs = r => ({ root: r.repo.root, login: S.curLogin, prNumber: r.pr.number, ownerRepo: r.pr.owner_repo || r.repo.owner_repo || null, card: S.card });
 async function post(intent = 'approve') {
-  if (S.screen !== 'card' || S.phase !== 'edit' || S.checking) return;
+  if (S.screen !== 'card' || S.phase !== 'edit' || S.checking || !S.rv) return;
   if (intent === 'approve' ? NEXT[S.postCode] : !NEXT[S.postCode] || !NEXT[S.postCode].includes(intent === 'repost' ? 'repost' : 'replace-post')) return;
   const r = S.cur, my = ++seq, old = r.pr.card;
   const submitted = S.submitted = structuredClone(S.card);
@@ -1310,7 +1327,7 @@ async function refreshCard() {
   /* the newest session on the branch: rows come newest first. Only its session is taken; the PR and the card
      stay this row's, since the newer row's PR read can have failed (pr: null) */
   const newest = repoRows(r.repo).find(x => x.s.branch === r.s.branch && !x.older) || r;
-  const login = loginFor(r.repo);
+  const login = shownLogin(r.repo);
   try {
     const d = await invoke('draft', { root: r.repo.root, login, agent: newest.s.agent, sessionPath: newest.s.path, pr: r.pr.number });
     if (my !== seq) return;
@@ -1391,6 +1408,7 @@ function render(fade) {
   const caret = focusF ? [document.activeElement.selectionStart, document.activeElement.selectionEnd] : null;
   pin.innerHTML = out.html;
   dockEl.innerHTML = out.dock;
+  syncPreviewActions();
   if (focusF) { const el = $(`input[data-f="${focusF}"]`); if (el) { el.focus(); try { el.setSelectionRange(caret[0], caret[1]); } catch (e) { /* ignore */ } } }
   pin.style.width = w + 'px';
   pin.style.height = 'auto';
@@ -1479,6 +1497,7 @@ document.addEventListener('click', e => {
   if (a === 'cal-day') return setPick(dayLabel(new Date(+b.dataset.t)));
   if (a === 'wait-add') return addWaitCustom();
   if (e.detail > 1 && (a === 'post' || a === 'repost' || a === 'replace-post')) return;
+  if (a === 'retry-preview') return rerender();
   if (a === 'post') return post();
   if (a === 'repost') return post('repost');
   if (a === 'replace-post') return post('replace');
@@ -1498,6 +1517,11 @@ document.addEventListener('input', e => {
   if (t.id === 'waitIn') filterWait();
 });
 document.addEventListener('keydown', e => {
+  // A held key can outlive a screen, a failed write or a recovery check.
+  if (e.repeat && (e.key === 'Enter' || (e.key === ' ' && e.target.matches('button')))) {
+    e.preventDefault(); return;
+  }
+  if (e.isComposing) return;
   viaKey = true; setTimeout(() => { viaKey = false; }, 0);
   if (S.lmenu) {
     if (e.key === 'Escape') { e.preventDefault(); const o = S.lmenu; toggleLoginMenu(null); const c = $(`[data-act="login"][data-owner="${CSS.escape(o)}"]`); if (c) c.focus(); return; }
@@ -1544,7 +1568,10 @@ document.addEventListener('keydown', e => {
     const n = $$('#slist .srow').length;
     if (e.key === 'ArrowDown' && n) { e.preventDefault(); pickRowAt(orderedRows(), (S.sel + 1) % n); return paintSel(); }
     if (e.key === 'ArrowUp' && n) { e.preventDefault(); pickRowAt(orderedRows(), (S.sel - 1 + n) % n); return paintSel(); }
-    if (e.key === 'Enter' && !onBtn && n) { e.preventDefault(); return openRow(S.sel); }
+    if (e.key === 'Enter') {
+      if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) { e.preventDefault(); return; }
+      if (!onBtn && n) { e.preventDefault(); return openRow(S.sel); }
+    }
     if (e.key === 'Escape' && S.q) { e.preventDefault(); return clearFind(); }
     if (e.key === '/' && !inField && !e.metaKey && !e.ctrlKey) { e.preventDefault(); const f = $('#find'); if (f) f.focus(); }
     return;

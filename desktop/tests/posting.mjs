@@ -1,0 +1,108 @@
+// Run with node --test desktop/tests/posting.mjs. Exercise the real event handlers
+// without a window, network, session files or a GitHub login.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import { runInNewContext } from 'node:vm';
+
+const script = readFileSync(new URL('../ui/app.js', import.meta.url), 'utf8');
+function studio() {
+  const handlers = {}, writes = [];
+  const stub = { hidden: true, addEventListener() {}, querySelector: () => null };
+  const doc = {
+    documentElement: { dataset: {} },
+    querySelector: selector => selector === '#pvb' ? null : stub,
+    querySelectorAll: selector => selector === '#slist .srow' ? [stub] : [],
+    addEventListener(name, fn) { handlers[name] = fn; },
+  };
+  const context = {
+    window: { addEventListener() {} }, navigator: { userAgent: 'Mac' }, document: doc, matchMedia: () => ({}),
+    setTimeout, structuredClone, writes,
+  };
+  // The app lives in a closure. Substitute just the window bootstrap and bridge.
+  const boot = script.indexOf('/* ---------- Window:');
+  assert.ok(boot > 0);
+  runInNewContext(script.slice(0, boot) + `
+    render = paintMenu = toggleLoginMenu = () => {};
+    openRow = () => { S.screen = 'card'; };
+    invoke = async (cmd, args) => {
+      if (cmd === 'post') { writes.push(args); throw { code:'offline', message:'fake refusal' }; }
+      if (cmd === 'render') return await globalThis.preview;
+      if (cmd === 'draft') return globalThis.draft;
+    };
+    const repo = { root:'sample', owner:'team', owner_repo:'team/sample' };
+    const row = { repo, pr: { number:42 }, s:{ agent:'codex' } };
+    S.repos = [repo];
+    RD[repo.root] = { state:'ok', sessions:[row.s] };
+    Object.assign(S, { screen:'card', sess:'list', cur:row, curLogin:'first', ownerLogins:{team:'first'} });
+    globalThis.app = { S, takeDraft, rerender, post, setLogin };
+  })();`, context);
+  const draft = text => ({ draft: { card: { what_changed: [text], still_open: ['follow up'] } }, view: { markdown: text } });
+  context.draft = draft('generated');
+  context.app.takeDraft(draft('my explanation'));
+  const enter = props => handlers.keydown({ key: 'Enter', target:{matches:()=>false}, preventDefault(){}, ...props });
+  return { ...context.app, context, draft, writes, enter };
+}
+
+test('a held shortcut never moves from the picker into approval', () => {
+  const { S, enter, writes } = studio();
+  S.screen = 'sessions';
+  enter({ ctrlKey:true });
+  assert.equal(S.screen, 'sessions');
+  enter({});
+  assert.equal(S.screen, 'card');
+  enter({ metaKey:true, repeat:true });
+  assert.equal(writes.length, 0);
+});
+
+test('a delayed preview from another card cannot replace this one', async () => {
+  const { S, context, rerender, takeDraft, draft } = studio();
+  const pending = Promise.withResolvers();
+  context.preview = pending.promise;
+  const rendering = rerender();
+  takeDraft(draft('next card'));
+  pending.resolve({ markdown:'old card' });
+  await rendering;
+  assert.equal(S.rv.markdown, 'next card');
+});
+
+test('edits require a current preview and a new approval', async () => {
+  const { S, context, rerender, post, writes } = studio();
+  const pending = Promise.withResolvers();
+  context.preview = pending.promise;
+  S.card.what_changed = ['unreviewed'];
+  const rendering = rerender();
+  await post();
+  pending.resolve({ markdown: 'unreviewed' });
+  await rendering;
+  assert.equal(writes.length, 0);
+  await post();
+  assert.equal(writes.length, 1);
+});
+
+test('changing login after a refusal keeps the draft without posting', async () => {
+  const { S, setLogin, writes } = studio();
+  S.postCode = 'no_permission';
+  setLogin('team', 'second');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(S.curLogin, 'second');
+  assert.equal(S.card.what_changed[0], 'my explanation');
+  assert.equal(S.postCode, '');
+  assert.equal(writes.length, 0);
+});
+
+test('a failed render blocks approval until a successful retry', async () => {
+  const { S, context, rerender, post, writes } = studio();
+  context.preview = Promise.reject(new Error('render failed'));
+  await rerender();
+  await post();
+  assert.equal(S.previewError, true);
+  assert.equal(writes.length, 0);
+  context.preview = { markdown: 'my explanation' };
+  await rerender();
+  assert.equal(S.previewError, false);
+  assert.equal(writes.length, 0);
+  await post();
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].login, 'first');
+});
