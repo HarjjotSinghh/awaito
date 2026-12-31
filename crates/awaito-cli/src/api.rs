@@ -659,8 +659,9 @@ pub struct SessionSummary {
     pub ended_at: Option<String>,
     /// Whole minutes from the first to the last event.
     pub minutes: Option<u64>,
-    /// One line: the agent's last claim, else its first todo, else (in [`list_session_summaries`]) the first
-    /// prompt the person typed, else a count of what it did. For the local list only, never for a card.
+    /// One line: the agent's last claim that names something, else its first todo, else (in
+    /// [`list_session_summaries`]) the first prompt the person typed, else a vague claim such as "Fixed it.",
+    /// else a count of what it did. For the local list only, never for a card.
     pub summary: String,
     /// Distinct check commands it ran (tests, lint, typecheck, build...), whatever their result.
     pub checks_ran: usize,
@@ -677,14 +678,55 @@ fn clean_summary(text: &str) -> String {
     awaito_card::util::one_line(t.trim().trim_start_matches(['-', ' ']), SUMMARY_WIDTH)
 }
 
-/// The agent's last claim, else its first todo.
+/// Words that say work was done or checked without saying on what. A claim made only of these ("Fixed it.",
+/// "All 12 tests pass.") does not help tell one session from another.
+const VAGUE_WORDS: &[&str] = &[
+    // glue
+    "a", "about", "after", "again", "all", "already", "also", "am", "an", "and", "any", "are", "as", "at", "be",
+    "been", "before", "both", "but", "by", "each", "every", "for", "from", "has", "have", "i", "in", "into", "is",
+    "it", "its", "just", "me", "my", "no", "not", "now", "of", "on", "or", "our", "out", "so", "still", "that",
+    "the", "their", "them", "then", "there", "these", "they", "this", "those", "to", "too", "up", "was", "we",
+    "were", "while", "with", "without", "you", "your",
+    // what is left of a contraction after the apostrophe
+    "d", "ll", "m", "re", "s", "t", "ve",
+    // done, checked, passed
+    "addressed", "applied", "built", "changed", "checked", "checks", "clean", "cleanly", "compiled", "compiles",
+    "complete", "completed", "confirmed", "correct", "correctly", "did", "done", "expected", "fine", "finished",
+    "fixed", "good", "green", "handled", "implemented", "made", "ok", "okay", "pass", "passed", "passes", "passing",
+    "ran", "ready", "reran", "reproduced", "resolved", "run", "running", "runs", "succeed", "succeeded", "succeeds",
+    "success", "successful", "successfully", "tested", "updated", "validated", "verified", "working", "works",
+    // things every session has
+    "bug", "bugs", "build", "builds", "change", "changes", "check", "ci", "code", "command", "commands", "error",
+    "errors", "everything", "file", "files", "fix", "fixes", "full", "issue", "issues", "lint", "problem", "problems",
+    "project", "spec", "specs", "suite", "suites", "task", "test", "tests", "thing", "things", "typecheck", "whole",
+    "work",
+];
+
+/// Whether a claim names what it is about: any word outside [`VAGUE_WORDS`], or an issue or PR number (`#42`).
+/// A bare number is a count. Text in another script always counts as naming something.
+fn names_something(claim: &str) -> bool {
+    let issue = claim.split('#').skip(1).any(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+    issue
+        || claim
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty() && !w.chars().all(|c| c.is_ascii_digit()))
+            .any(|w| !VAGUE_WORDS.contains(&w.to_lowercase().as_str()))
+}
+
+/// The agent's last claim that names something, else its first todo.
 fn agent_summary(rec: &SessionRecord) -> Option<String> {
     rec.claims
         .iter()
         .rev()
+        .filter(|c| names_something(&c.text))
         .map(|c| clean_summary(&c.text))
         .chain(rec.todos.iter().map(|t| clean_summary(&t.text)))
         .find(|s| !s.is_empty())
+}
+
+/// The agent's last claim even when it is vague: still better than a count when nothing else is known.
+fn vague_summary(rec: &SessionRecord) -> Option<String> {
+    rec.claims.iter().rev().map(|c| clean_summary(&c.text)).find(|s| !s.is_empty())
 }
 
 /// The picker row for a parsed session.
@@ -705,7 +747,7 @@ pub fn summarize_session(rec: &SessionRecord) -> SessionSummary {
     let mut files: Vec<&str> = rec.edits.iter().map(|e| e.path.as_str()).collect();
     files.sort_unstable();
     files.dedup();
-    let summary = agent_summary(rec).unwrap_or_else(|| {
+    let summary = agent_summary(rec).or_else(|| vague_summary(rec)).unwrap_or_else(|| {
         let (n, f) = (rec.commands.len(), files.len());
         if n == 0 && f == 0 {
             "No commands or edits recorded".to_string()
@@ -1213,5 +1255,43 @@ mod gh_plan_tests {
         let dir = std::env::temp_dir();
         let e = compare_commits(&dir.to_string_lossy(), Some("acme/frontend"), "main", "abcdef1").unwrap_err();
         assert_eq!(e.message, "that is not a commit id");
+    }
+}
+
+#[cfg(test)]
+mod claim_title_tests {
+    use super::names_something;
+
+    #[test]
+    fn a_vague_claim_names_nothing() {
+        for claim in [
+            "Fixed it.",
+            "I've fixed the issue.",
+            "All tests pass.",
+            "All 12 tests pass now.",
+            "**Done**, everything is green!",
+            "I ran the full test suite and it passes.",
+            "It\u{2019}s fixed and verified.",
+            "Fixed the bug, and CI is clean.",
+            "",
+        ] {
+            assert!(!names_something(claim), "{claim}");
+        }
+    }
+
+    #[test]
+    fn a_specific_claim_names_something() {
+        for claim in [
+            "Fixed the login page.",
+            "Fixed `src/total.js`.",
+            "Verified checkout works.",
+            "Fixed the rate limit bug",
+            "Fixed #42.",
+            "npm test passed.",
+            "Built on Node 24.",
+            "\u{4fee}\u{590d}\u{4e86}\u{767b}\u{5f55} fixed",
+        ] {
+            assert!(names_something(claim), "{claim}");
+        }
     }
 }

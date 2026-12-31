@@ -141,6 +141,16 @@ fn summary_prefers_last_claim_then_todo_then_counts() {
 }
 
 #[test]
+fn a_vague_claim_yields_to_anything_that_names_the_work() {
+    let title = |claims: &[&str], todos: &[(&str, &str)]| {
+        summarize_session(&session_full(vec![run("ls", Some(0), "2026-12-04T14:00:00Z")], None, claims, todos)).summary
+    };
+    assert_eq!(title(&["Fixed the cart total.", "All tests pass."], &[("Do x", "pending")]), "Fixed the cart total.");
+    assert_eq!(title(&["Fixed it."], &[("Add the limiter", "pending")]), "Add the limiter");
+    assert_eq!(title(&["Fixed it."], &[]), "Fixed it.", "a vague claim still beats a count");
+}
+
+#[test]
 fn sessions_without_a_summary_are_titled_from_the_first_typed_prompt() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().canonicalize().unwrap().join("shop");
@@ -162,7 +172,10 @@ fn sessions_without_a_summary_are_titled_from_the_first_typed_prompt() {
     write(project.join("typed.jsonl"), &[injected.clone(), row("user", json!("Sort the export by date")), bash.clone()]);
     write(project.join("injected.jsonl"), &[injected, bash.clone()]);
     let done = row("assistant", json!([{"type": "text", "text": "Fixed the login page."}]));
-    write(project.join("claimed.jsonl"), &[row("user", json!("Look at the login page")), bash, done]);
+    write(project.join("claimed.jsonl"), &[row("user", json!("Look at the login page")), bash.clone(), done]);
+    let vague = row("assistant", json!([{"type": "text", "text": "Fixed it. All tests pass."}]));
+    write(project.join("vague.jsonl"), &[row("user", json!("Round the cart total once")), bash.clone(), vague.clone()]);
+    write(project.join("vague-only.jsonl"), &[bash, vague]);
     write(
         folders.codex[0].join("sessions/2026/12/04/rollout-2026-12-04T14-00-00-c.jsonl"),
         &[
@@ -177,7 +190,14 @@ fn sessions_without_a_summary_are_titled_from_the_first_typed_prompt() {
     titles.sort();
     assert_eq!(
         titles,
-        ["1 command and 0 files edited", "Fixed the login page.", "Page the audit log", "Sort the export by date"]
+        [
+            "1 command and 0 files edited",
+            "All tests pass.",
+            "Fixed the login page.",
+            "Page the audit log",
+            "Round the cart total once",
+            "Sort the export by date",
+        ]
     );
 }
 
