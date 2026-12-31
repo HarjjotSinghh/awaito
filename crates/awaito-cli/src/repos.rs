@@ -434,6 +434,15 @@ pub fn login_token(login: &str) -> ApiResult<GhToken> {
     {
         return Ok(GhToken(tok.clone()));
     }
+    fresh_login_token(login)
+}
+
+/// Posts bypass the read cache even when a background access check is filling it.
+pub(crate) fn fresh_login_token(login: &str) -> ApiResult<GhToken> {
+    if !is_valid_login(login) {
+        return Err(ApiError::new("bad_login", "that is not a GitHub login"));
+    }
+    let key = login.to_lowercase();
     let (code, out) = crate::api::run_out_env(
         "gh",
         &["auth", "token", "--hostname", "github.com", &format!("--user={login}")],

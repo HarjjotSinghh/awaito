@@ -2,5 +2,6 @@
 
 pub mod api;
 pub mod evidence;
+pub mod post;
 pub mod repos;
 mod titles;

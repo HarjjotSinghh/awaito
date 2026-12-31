@@ -19,13 +19,17 @@ pub use crate::repos::*;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiError {
     pub message: String,
-    /// not_a_repo | no_session | no_gh | gh_failed | no_pr | io | post_failed | no_marker | plan_changed
+    /// not_a_repo | no_session | no_gh | gh_failed | no_pr | io | post_failed | no_marker | plan_changed,
+    /// and from [`crate::post`]: no_login | no_permission | offline | rate_limited | pr_closed | pr_merged |
+    /// post_unknown | post_absent | not_updated | card_edited | card_exists | card_deleted
     pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<crate::post::Conflict>,
 }
 
 impl ApiError {
     pub fn new(code: &str, message: impl Into<String>) -> Self {
-        ApiError { message: message.into(), code: code.into() }
+        ApiError { message: message.into(), code: code.into(), conflict: None }
     }
 }
 
