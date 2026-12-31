@@ -282,3 +282,16 @@ fn default_login_is_the_one_that_sees_most_of_an_owner() {
     let json = serde_json::to_string(&access).unwrap();
     assert!(!json.contains("gho_") && !json.contains("token"), "access lists logins only: {json}");
 }
+
+#[test]
+fn repos_are_one_flat_list_newest_first() {
+    let list = recent_repos(vec![
+        repo("/w/frontend", Some("acme"), "frontend", 50.0),
+        repo("/w/site", Some("globex"), "site", 100.0),
+        repo("/w/notes", None, "notes", 200.0),
+        repo("/w/zed", Some("acme"), "zed", 0.0),
+        repo("/w/api", Some("acme"), "Api", 0.0),
+    ]);
+    let names: Vec<&str> = list.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["notes", "site", "frontend", "Api", "zed"], "newest session first, then by name");
+}

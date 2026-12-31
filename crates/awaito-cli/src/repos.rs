@@ -202,6 +202,32 @@ fn count_label(name: &str, n: usize) -> String {
     format!("{name} · {n} {}", if n == 1 { "repo" } else { "repos" })
 }
 
+/// One flat list, newest session first, then by name. A repo listed twice (found and added, by root or by
+/// common git dir) is kept once.
+pub fn recent_repos(repos: Vec<RepoSummary>) -> Vec<RepoSummary> {
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut all: Vec<RepoSummary> = Vec::new();
+    for r in repos {
+        let hit = seen.get(&r.root).or_else(|| seen.get(repo_identity(&r))).copied();
+        if let Some(i) = hit {
+            let e = &mut all[i];
+            e.added |= r.added;
+            e.sessions = e.sessions.max(r.sessions);
+            e.last_activity = e.last_activity.max(r.last_activity);
+            continue;
+        }
+        seen.insert(r.root.clone(), all.len());
+        seen.insert(repo_identity(&r).to_string(), all.len());
+        all.push(r);
+    }
+    all.sort_by(|a, b| {
+        b.last_activity
+            .total_cmp(&a.last_activity)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    all
+}
+
 /// Group repos by GitHub owner (case-insensitive). Within a group pinned repos come first, then the newest
 /// activity. Groups holding a pin come first, then by newest activity; repos with no GitHub remote last.
 /// A repo listed twice (found and added, by root or by common git dir) is kept once.
