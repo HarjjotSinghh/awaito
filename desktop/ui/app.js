@@ -106,7 +106,7 @@ const S = {
   bulk: null,
   sess: 'loading', diffs: {}, filter: 'all', q: '', sel: 0, selPath: null, note: null,
   cur: null, curLogin: null, phase: 'loading', viewMode: 'preview', card: null, rv: null, warnings: [], waitOpts: [], dateOpts: [], pick: null, calOn: false, calMonth: null, calFocus: 0, waitExtra: [],
-  postErr: '', posted: null, updated: false, refreshed: false, cardErr: '',
+  postErr: '', postCode: '', conflict: null, submitted: null, checking: false, posted: null, updated: false, refreshed: false, cardErr: '',
   st: null,
   /* agent folders: rows from the app, the agent being added, the last error, and a change not yet scanned */
   folders: [], fAdding: '', fErr: '', fDirty: false,
@@ -149,8 +149,17 @@ function accessOf(repo) {
 /* no login sees it, as far as gh answered: a failed or pending check is not "no access" */
 const noAccess = repo => {
   const a = accessOf(repo);
-  return !!(a && !a.logins.length && !(a.unknown || []).length && !a.pending && !S.access.error);
+  return !!(a && !a.logins.length && !(a.unknown || []).length && !a.pending && !S.access.error && S.access.logins.length);
 };
+/* gh itself is the problem: no answer about a repo or its PRs means anything until that is fixed */
+function ghTrouble() {
+  const a = S.access; if (!a) return null;
+  if (a.error && a.error.code === 'no_gh') return { row: 'gh not found', title: 'Install the GitHub CLI', text: 'Awaito reads pull requests and posts through gh. Get it from cli.github.com, then choose Look again.' };
+  if (!a.error && !a.busy && !a.logins.length) return { row: 'gh signed out', title: 'gh is signed out of GitHub', text: 'Run gh auth login in a terminal, then choose Look again.' };
+  return null;
+}
+/* a failed read of the PR list: unknown, never "no PR yet" */
+const prsFailed = repo => { const d = RD[repo.root]; return (d && d.prsErr) || ''; };
 /* the PRs of a repo are read only once its login is known, so a late answer never reads them twice */
 function accessLanded(repo) {
   if (!repo.owner_repo || S.accessFailed) return true;
@@ -544,8 +553,8 @@ function sessRow(r, i, multi) {
   const t2 = `<span class="t2">${rn}${esc(s.agent_name)}${s.branch ? ` on <span class="br">${esc(s.branch)}</span>` : ''}${meta ? `, ${esc(meta)}` : ''}</span>`;
   const diff = r.wait ? skel('70%') : ds === undefined ? (r.key ? skel('70%') : '<span class="t2">No branch</span>')
     : ds ? `<span class="t2">${diffStat(ds.added, ds.removed)} in ${plural(ds.files, 'file', 'files')}</span>` : '<span class="t2">No changes found</span>';
-  const local = !r.repo.owner;
-  const prl = local ? `${ic('branch', 'sm')}Not on GitHub` : r.wait ? skel('46%') : r.blind ? `${ic('branch', 'sm')}No access` : r.pr ? `${ic(r.pr.is_draft ? 'prdraft' : 'pr', 'sm')}PR #${r.pr.number}<span class="st-l">${r.pr.is_draft ? 'Draft' : 'Open'}</span>` : `${ic('branch', 'sm')}No PR yet`;
+  const local = !r.repo.owner, gh = ghTrouble();
+  const prl = local ? `${ic('branch', 'sm')}Not on GitHub` : r.wait ? skel('46%') : gh ? `${ic('alert', 'sm')}${gh.row}` : r.blind ? `${ic('branch', 'sm')}No access` : r.pr ? `${ic(r.pr.is_draft ? 'prdraft' : 'pr', 'sm')}PR #${r.pr.number}<span class="st-l">${r.pr.is_draft ? 'Draft' : 'Open'}</span>` : prsFailed(r.repo) ? `${ic('alert', 'sm')}PRs not read` : `${ic('branch', 'sm')}No PR yet`;
   const rt = r.wait ? skel('70px') : `<span class="t2">${r.checks}</span>${r.note ? `<span class="t2">${r.note}</span>` : ''}`;
   return `
     <div class="row srow" role="option" id="sr${i}" data-i="${i}" aria-selected="${i === S.sel}">
@@ -626,8 +635,9 @@ function scrSessions() {
     d = sessDock();
   }
   const prsErr = repos.map(r => RD[r.root] && RD[r.root].prsErr ? [r, RD[r.root].prsErr] : null).find(Boolean);
-  const blind = repos.find(noAccess), local = viewKind() === 'repo' && !repos[0].owner ? repos[0] : null;
+  const blind = repos.find(noAccess), local = viewKind() === 'repo' && !repos[0].owner ? repos[0] : null, gh = ghTrouble();
   const foot = S.scanErr ? fine('alert', esc(nb(S.scanErr)), true)
+    : gh && !local && repos.length ? fine('alert', `${esc(`${gh.title}. ${gh.text}`)} <button class="lnk" data-act="rescan">Look&nbsp;again</button>`, true)
     : loading && loading < repos.length ? fine('cycle', `Reading ${plural(loading, 'more repo', 'more repos')}`)
     : blind ? fine('alert', esc(nb(`No signed-in GitHub account can see ${blind.owner_repo}. Run gh auth login with an account that can.`)), true)
     : local ? fine('alert', esc(nb(`${local.name} has no GitHub remote. Cards post to GitHub PRs only, so its sessions can't get one.`)), true)
@@ -743,8 +753,10 @@ function openRow(i) {
   const r = orderedRows()[i]; if (!r) return;
   let t = null;
   if (!r.repo.owner) t = ['Cards post to GitHub PRs only', `${r.repo.name} has no GitHub remote, so there is nowhere to post.`];
+  else if (ghTrouble()) t = [ghTrouble().title, ghTrouble().text];
   else if (r.wait) t = ['Still reading pull requests', `Awaito is checking ${r.repo.name} on GitHub. Try again in a moment.`];
   else if (noAccess(r.repo)) t = ['No access to this repo', `None of your GitHub logins can see ${r.repo.owner_repo}.`];
+  else if (!r.pr && prsFailed(r.repo)) t = [`Could not read the pull requests of ${r.repo.name}`, prsFailed(r.repo)];
   else if (!r.pr) t = ['Push the branch and open a PR first', /^(main|master|trunk|develop)$/.test(r.s.branch || '') ? `This session ran on ${r.s.branch}. Cards need a branch with an open PR.` : r.s.branch ? `${r.s.branch} has no open pull request yet.` : 'This session has no branch with an open pull request.'];
   if (t) return toast(t[0], t[1]);
   if (r.card && r.card.stale && !r.older) return goStale(r);
@@ -798,7 +810,8 @@ function pvInner() {
 }
 function ghHead() {
   const gh = (S.cur && (S.curLogin || activeLogin())) || '', login = gh || 'you';
-  const edited = S.cur && S.cur.card;
+  const gone = S.postCode === 'card_deleted' || S.postCode === 'post_absent';
+  const edited = !gone && (S.conflict || (S.cur && S.cur.card));
   const ed = edited ? `<i class="sep"></i><span class="ghc-ed">edited${ic('chev')}</span>${edited.url ? `<button class="lnk ghc-open" data-act="open-url" data-url="${esc(edited.url)}" aria-label="Open the posted comment on GitHub"><span>Open</span>${ic('ext', 'sm')}</button>` : ''}` : '';
   return `<div class="ghc-h">${av(gh, 'gh')} <b>${esc(login)}</b> <span>${edited ? 'updates the comment' : 'commented now'}</span> ${ed}<span class="ghc-k">${ic('kebab')}</span></div>`;
 }
@@ -815,8 +828,37 @@ function cardSub() {
   const base = S.refreshed ? `Refreshed from the same ${esc(s.agent_name)} session. Approve again to&nbsp;post.`
     : `${esc(s.agent_name)} on ${esc(s.branch || 'this branch')}, for ${esc(r.repo.name)} PR&nbsp;#${r.pr.number}.`;
   /* a warning takes the subtitle's line, so the preview keeps its room */
-  const warn = S.postErr ? `Not posted: ${S.postErr}` : S.warnings[0] || '';
-  return warn ? `<p class="sub warn">${esc(nb(warn))}</p>` : `<p class="sub">${base}</p>`;
+  const warn = S.checking ? '' : S.postErr || S.warnings[0] || '';
+  if (S.checking) return '<p class="sub" role="status">Checking GitHub for the&nbsp;card.</p>';
+  return warn ? `<p class="sub warn"${S.postErr ? ' role="alert"' : ''}>${esc(nb(warn))}</p>` : `<p class="sub">${base}</p>`;
+}
+/* what can be done next, by the code of the failed post. A code not listed here can be approved again:
+   the app checks GitHub before it writes. */
+const NEXT = {
+  post_unknown: ['check-post', 'Check again'],
+  post_absent: ['repost', 'Post a new comment', 'check-post', 'Check again'],
+  card_deleted: ['repost', 'Post a new comment', 'to-sessions', 'Back to sessions'],
+  card_edited: ['replace-post', 'Replace it', 'open-url', 'Open on GitHub'],
+  card_exists: ['replace-post', 'Replace it', 'open-url', 'Open on GitHub'],
+  no_permission: ['to-sessions', 'Back to sessions'],
+  pr_closed: ['to-sessions', 'Back to sessions'],
+  pr_merged: ['to-sessions', 'Back to sessions'],
+};
+function postBtns(n) {
+  if (S.checking) return '<button class="btn fill" disabled>Checking GitHub</button>';
+  const x = NEXT[S.postCode];
+  if (!x) return `<button class="btn acc" data-act="post">${S.cur.pr.card ? `Approve and update PR #${n}` : `Approve and post to PR #${n}`} ${CMD}${RET}</button>`;
+  const pr = S.cur.pr, url = (S.conflict && S.conflict.url) || (pr.card && pr.card.url) || pr.url || '';
+  const second = !x[2] || (x[2] === 'open-url' && !url) ? '' : `<button class="btn" data-act="${x[2]}" data-safe${x[2] === 'open-url' ? ` data-url="${esc(url)}"` : ''}>${x[3]}</button>`;
+  const primary = `<button class="btn fill" data-act="${x[0]}">${x[1]}</button>`;
+  // Keep the safe action under the pointer when a check or approval finishes.
+  return primary + second;
+}
+/* after a failure the keyboard lands on the next step. Where that step writes over or adds a comment, it
+   lands on the safe button beside it, so a repeated Enter never confirms it. */
+function focusNext() {
+  const b = dockEl.querySelector('[data-safe]') || dockEl.querySelector('button:not([disabled]):not([data-act="repost"]):not([data-act="replace-post"])');
+  if (b) b.focus();
 }
 function scrCard() {
   if (S.phase === 'posting' || S.phase === 'posted') return scrPost();
@@ -833,7 +875,7 @@ function scrCard() {
   const c = S.card, total = c.ran.length + c.not_run.length + c.unverified.length;
   const ok = c.ran.filter(x => x.status === 'passed' || x.status === 'ci-pass').length;
   const body = `${head}<div class="split"><div id="lcol">${proofCol()}</div><div class="rcol" id="rcol">${editForm()}${previewBox()}</div></div>`;
-  const act = `<button class="btn acc" data-act="post">${r.card ? `Approve and update PR #${n}` : `Approve and post to PR #${n}`} ${CMD}${RET}</button>`;
+  const act = postBtns(n);
   return { w: PW, html: prog(2) + `<div class="pbody" id="cardBody">${body}</div>`, dock: dock(total && ok === total ? 'ok' : '', String(c.ran.length), `of ${total} checks ran`, act) };
 }
 function cycleOpts(card, pr) {
@@ -1023,13 +1065,13 @@ function addWaitCustom() {
 function takeDraft(d) {
   S.card = d.draft.card; S.rv = d.view; S.warnings = d.draft.warnings || [];
   const o = cycleOpts(S.card, S.card.pr); S.waitOpts = o.wait; S.dateOpts = o.date;
-  S.phase = 'edit'; S.postErr = '';
+  S.phase = 'edit'; S.postErr = ''; S.postCode = ''; S.conflict = null; S.submitted = null; S.checking = false;
 }
 /* a card is bound to the PR and the login it was opened with (S.curLogin): draft, preview and post all use
    that login, never the owner's login of the moment */
 async function openCard(r, refreshed) {
   const my = ++seq;
-  S.screen = 'card'; S.cur = r; S.curLogin = loginFor(r.repo); S.phase = 'loading'; S.viewMode = 'preview'; S.refreshed = !!refreshed; S.card = null; S.rv = null; S.postErr = '';
+  S.screen = 'card'; S.cur = r; S.curLogin = loginFor(r.repo); S.phase = 'loading'; S.viewMode = 'preview'; S.refreshed = !!refreshed; S.card = null; S.rv = null; S.postErr = ''; S.postCode = ''; S.conflict = null; S.submitted = null; S.checking = false;
   render();
   try {
     const d = await invoke('draft', { root: r.repo.root, login: S.curLogin, agent: r.s.agent, sessionPath: r.s.path, pr: r.pr.number });
@@ -1053,25 +1095,61 @@ async function rerender() {
 }
 
 /* ---------- Posting ---------- */
-async function post() {
-  if (S.screen !== 'card' || S.phase !== 'edit') return;
-  const r = S.cur, my = ++seq;
-  S.updated = !!r.card; S.phase = 'posting'; S.postErr = '';
+/* intent: approve, replace or repost. The last two come only from their own buttons, never from a shortcut. */
+const postArgs = r => ({ root: r.repo.root, login: S.curLogin, prNumber: r.pr.number, ownerRepo: r.pr.owner_repo || r.repo.owner_repo || null, card: S.card });
+async function post(intent = 'approve') {
+  if (S.screen !== 'card' || S.phase !== 'edit' || S.checking) return;
+  if (intent === 'approve' ? NEXT[S.postCode] : !NEXT[S.postCode] || !NEXT[S.postCode].includes(intent === 'repost' ? 'repost' : 'replace-post')) return;
+  const r = S.cur, my = ++seq, old = r.pr.card;
+  const submitted = S.submitted = structuredClone(S.card);
+  S.updated = !!old && intent !== 'repost'; S.phase = 'posting'; S.postErr = ''; S.postCode = '';
   render();
   try {
-    const p = await invoke('post', { root: r.repo.root, login: S.curLogin, prNumber: r.pr.number, ownerRepo: r.pr.owner_repo || r.repo.owner_repo || null, card: S.card });
-    if (my !== seq) return;
-    S.posted = p; S.phase = 'posted'; S.refreshed = false;
-    const c = S.card;
-    r.pr.card = { comment_id: p.result.id, url: p.result.url, sha: c.commit_sha, posted_at: new Date().toISOString(), stale: false,
-      counts: { ran: c.ran.length, not_run: c.not_run.length, unverified: c.unverified.length }, body: '' };
-    r.card = r.pr.card;
-    if (p.result.url) toast(S.updated ? `Comment updated on PR #${r.pr.number}` : `Comment posted on PR #${r.pr.number}`,
-      `${r.repo.name} #issuecomment-${p.result.id}`, 8000, { ok: true, url: p.result.url, aria: 'Open the comment on GitHub' });
+    const seen = old && old.body ? { comment_id: old.comment_id, body: old.body } : null;
+    const p = await invoke('post', { ...postArgs(r), seen, intent, conflict: intent === 'replace' ? S.conflict : null });
+    landed(r, p, my, submitted);
   } catch (e) {
     if (my !== seq) return;
-    S.phase = 'edit'; S.postErr = errText(e);
+    S.phase = 'edit'; S.postErr = errText(e); S.postCode = (e && e.code) || ''; S.conflict = (e && e.conflict) || null;
+    render(); focusNext();
   }
+}
+/* look for a card whose post got no clear answer; never posts */
+async function checkPost() {
+  if (S.screen !== 'card' || S.phase !== 'edit' || S.checking || !S.submitted) return;
+  const r = S.cur, my = ++seq;
+  S.checking = true; render(false);
+  try {
+    const submitted = S.submitted;
+    const p = await invoke('check_post', { ...postArgs(r), card: submitted });
+    if (my === seq) S.checking = false;
+    landed(r, p, my, submitted);
+  } catch (e) {
+    if (my !== seq) return;
+    const code = (e && e.code) || '';
+    S.checking = false; S.postErr = errText(e); S.conflict = (e && e.conflict) || null;
+    /* a check that could not run leaves the result unknown */
+    S.postCode = NEXT[code] || code === 'not_updated' ? code : 'post_unknown';
+    if (S.postCode !== code) S.postErr = `The card may have been posted. ${S.postErr}`;
+    render(false); focusNext();
+  }
+}
+/* the card is on the PR: keep it on the row even when the user has left this screen */
+function landed(r, p, my, c) {
+  r.pr.card = { comment_id: p.result.id, url: p.result.url, sha: p.sha, posted_at: new Date().toISOString(), stale: false,
+    counts: c ? { ran: c.ran.length, not_run: c.not_run.length, unverified: c.unverified.length } : (r.pr.card && r.pr.card.counts) || { ran: 0, not_run: 0, unverified: 0 }, body: p.body || '' };
+  r.card = r.pr.card;
+  if (my !== seq) return;
+  S.conflict = null; S.submitted = null;
+  if (JSON.stringify(c) !== JSON.stringify(S.card)) {
+    S.postCode = ''; S.postErr = 'Your earlier card is on GitHub. Approve again to send your latest edits.';
+    render(false);
+    return;
+  }
+  S.updated = p.result.action === 'updated';
+  S.posted = p; S.phase = 'posted'; S.refreshed = false; S.postErr = ''; S.postCode = '';
+  if (p.result.url) toast(S.updated ? `Comment updated on PR #${r.pr.number}` : `Comment posted on PR #${r.pr.number}`,
+    `${r.repo.name} #issuecomment-${p.result.id}`, 8000, { ok: true, url: p.result.url, aria: 'Open the comment on GitHub' });
   render();
 }
 function scrPost() {
@@ -1400,7 +1478,11 @@ document.addEventListener('click', e => {
   if (a === 'cal-nav') { S.calMonth = addMonths(S.calMonth, +b.dataset.d); return paintCal(); }
   if (a === 'cal-day') return setPick(dayLabel(new Date(+b.dataset.t)));
   if (a === 'wait-add') return addWaitCustom();
+  if (e.detail > 1 && (a === 'post' || a === 'repost' || a === 'replace-post')) return;
   if (a === 'post') return post();
+  if (a === 'repost') return post('repost');
+  if (a === 'replace-post') return post('replace');
+  if (a === 'check-post') return checkPost();
   if (a === 'refresh') return refreshCard();
 });
 /* after setup of one repo, its sessions */

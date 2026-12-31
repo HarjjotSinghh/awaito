@@ -20,6 +20,7 @@ use awaito_cli::api::{
     self, AccessCache, ApiError, CompareResult, DiffRequest, DiffStat, DraftResult, GhLogin, PrSummary, RepoAccess,
     RepoStatus, RepoSummary, SessionSummary, SetupPlanItem, SetupResult, SetupState,
 };
+use awaito_cli::post::{Conflict, PostIntent, PostRequest, SeenCard, check_card_as_login, post_card_as_login};
 use awaito_sessions::discover::{DiscoverOptions, DiscoveryCache};
 use awaito_sessions::paths::{AgentFolders, folder_key};
 use folders::FolderRow;
@@ -47,7 +48,7 @@ struct AccessState {
     loaded: bool,
     logins: Option<Vec<GhLogin>>,
     logins_at: Option<Instant>,
-    error: Option<String>,
+    error: Option<ApiError>,
     running: bool,
     /// A forced refresh came in while a job ran: run once more when it ends.
     again: bool,
@@ -276,8 +277,8 @@ struct Access {
     defaults: BTreeMap<String, String>,
     /// A refresh is running: ask again soon for more answers.
     busy: bool,
-    /// gh could not list the signed-in accounts.
-    error: Option<String>,
+    /// gh could not list the signed-in accounts. The code is `no_gh` when gh is missing.
+    error: Option<ApiError>,
 }
 
 /// How often the list of signed-in accounts is read again.
@@ -347,7 +348,7 @@ fn access_job(shared: &Mutex<AccessState>, names: &[String], mut force: bool, pa
                     st.error = None;
                 }
                 Err(e) => {
-                    st.error = Some(e.message);
+                    st.error = Some(e);
                     st.logins.get_or_insert_with(Vec::new);
                 }
             }
@@ -642,16 +643,40 @@ async fn render(card: HandoffCardData) -> Res<Rendered> {
 #[derive(Debug, Serialize)]
 struct Posted {
     result: PostResult,
+    /// The comment's text on GitHub, which the window hands back as the card it has seen.
+    body: String,
     sha: String,
     subject: Option<String>,
     secrets_removed: bool,
     login: Option<String>,
 }
 
-/// Post the approved card (rendered here again, secrets removed) or edit the viewer's card in place.
+/// Post the approved card (rendered here again, secrets removed) or edit the viewer's card in place. `seen`
+/// is the card the window shows on the PR, and `intent` is what the person chose after a warning.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn post(
+    root: String,
+    login: Option<String>,
+    pr_number: u64,
+    owner_repo: Option<String>,
+    card: HandoffCardData,
+    seen: Option<SeenCard>,
+    intent: Option<PostIntent>,
+    conflict: Option<Conflict>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Res<Posted> {
+    let repo = state.root(&app, &root)?;
+    let login = checked_login(login)?;
+    let intent = intent.unwrap_or_default();
+    blocking(move || send_card(&repo, login, pr_number, owner_repo, &card, seen, Some(intent), conflict)).await
+}
+
+/// Look for a card whose post had no clear result. Posts nothing.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn check_post(
     root: String,
     login: Option<String>,
     pr_number: u64,
@@ -662,22 +687,41 @@ async fn post(
 ) -> Res<Posted> {
     let repo = state.root(&app, &root)?;
     let login = checked_login(login)?;
-    blocking(move || {
-        let target = post_target(api::origin_github_repo(&repo), owner_repo.as_deref())?;
-        let view = api::render_for_review(&card);
-        let text = awaito_card::redact::redact_text(&view.markdown);
-        let result = api::with_login(login.as_deref(), |tok| {
-            api::post_approved_card_as(&repo, pr_number, Some(&target), &text, tok)
-        })?;
-        Ok(Posted {
-            result,
-            subject: api::commit_subject(&repo, &card.commit_sha),
-            sha: card.commit_sha.clone(),
-            secrets_removed: view.secrets_removed,
-            login,
-        })
+    blocking(move || send_card(&repo, login, pr_number, owner_repo, &card, None, None, None)).await
+}
+
+/// Post the card with `intent`, or only look for it when `intent` is None.
+fn send_card(
+    repo: &str,
+    login: Option<String>,
+    pr: u64,
+    owner_repo: Option<String>,
+    card: &HandoffCardData,
+    seen: Option<SeenCard>,
+    intent: Option<PostIntent>,
+    conflict: Option<Conflict>,
+) -> Res<Posted> {
+    let target = post_target(api::origin_github_repo(repo), owner_repo.as_deref())?;
+    let view = api::render_for_review(card);
+    let text = awaito_card::redact::redact_text(&view.markdown);
+    let req = PostRequest {
+        repo: &target,
+        pr,
+        body: &text,
+        login: login.as_deref(),
+        seen: seen.as_ref(),
+        intent: intent.unwrap_or_default(),
+        conflict: conflict.as_ref(),
+    };
+    let sent = if intent.is_some() { post_card_as_login(&req) } else { check_card_as_login(&req) }?;
+    Ok(Posted {
+        result: sent.result,
+        body: sent.body,
+        subject: api::commit_subject(repo, &card.commit_sha),
+        sha: card.commit_sha.clone(),
+        secrets_removed: view.secrets_removed,
+        login,
     })
-    .await
 }
 
 /// The commits and files between the card's commit and the PR head.
@@ -793,6 +837,7 @@ fn main() {
             draft,
             render,
             post,
+            check_post,
             open_url,
             compare,
             agent_folders,
