@@ -14,6 +14,10 @@ path = "src/lib.rs"
 name = "awaito"
 path = "src/main.rs"
 
+[[example]]
+name = "check_result"
+test = true
+
 [dependencies]
 awaito-sessions = { path = "../awaito-sessions" }
 awaito-card = { path = "../awaito-card" }
