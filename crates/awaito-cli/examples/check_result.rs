@@ -65,13 +65,21 @@ fn report(s: &Snapshot) -> String {
     )
 }
 
+fn parse_record(bytes: &[u8]) -> Option<Snapshot> {
+    // Serde also accepts a positional array for a struct. Without field
+    // names there is no way to tell which commit the sender meant.
+    if bytes.len() > 8192 || !bytes.trim_ascii_start().starts_with(b"{") {
+        return None;
+    }
+    serde_json::from_slice(bytes).ok()
+}
+
 fn main() {
     let mut input = io::stdin().lock().take(8193);
     let mut bytes = Vec::new();
     let read = input.read_to_end(&mut bytes);
     if read.is_ok()
-        && bytes.len() <= 8192
-        && let Ok(s) = serde_json::from_slice(&bytes)
+        && let Some(s) = parse_record(&bytes)
     {
         println!("{}", report(&s));
     } else {
@@ -83,6 +91,23 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn require_named_fields_and_reject_duplicates() {
+        assert!(parse_record(br#"  {"ticket":"CART-42"}"#).is_some());
+        assert!(parse_record(br#"{"ticket":"A","ticket":"B"}"#).is_none());
+        for current in ["a", "b"] {
+            let array = serde_json::json!([
+                "CART-42",
+                "discount",
+                "381",
+                "passed",
+                "a".repeat(40),
+                current.repeat(40)
+            ]);
+            assert!(parse_record(array.to_string().as_bytes()).is_none());
+        }
+    }
 
     fn snapshot() -> Snapshot {
         Snapshot {
