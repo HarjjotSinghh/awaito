@@ -363,6 +363,11 @@ function syncLoginChips() { $$('[data-act="login"]').forEach(b => b.setAttribute
 function setLogin(owner, next) {
   toggleLoginMenu(null);
   if (!next) return;
+  const busy = S.screen === 'card' && S.phase === 'posting' ? S.cur
+    : S.screen === 'stale' && S.st.state === 'refreshing' ? S.st.row : null;
+  if (busy && lc(busy.repo.owner) === lc(owner)) {
+    return toast('Wait to change the login', 'Try again when the current request finishes.');
+  }
   S.ownerLogins[lc(owner)] = next;
   paintMenu();
   if (S.screen === 'sessions') { render(false); loadView(); }

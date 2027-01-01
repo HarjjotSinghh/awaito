@@ -24,6 +24,7 @@ function studio() {
   assert.ok(boot > 0);
   runInNewContext(script.slice(0, boot) + `
     render = paintMenu = toggleLoginMenu = () => {};
+    toast = title => { globalThis.notice = title; };
     openRow = () => { S.screen = 'card'; };
     invoke = async (cmd, args) => {
       if (cmd === 'post') { writes.push(args); throw { code:'offline', message:'fake refusal' }; }
@@ -165,4 +166,21 @@ test('an explicit owner login without repo access cannot fall back or replace a 
   assert.equal(S.card.what_changed[0], 'my explanation');
   await post();
   assert.equal(writes[0].login, 'first');
+});
+
+test('changing login during submission cannot leave the retry on a hidden account', async () => {
+  const { S, context, post, setLogin, writes } = studio();
+  const posting = post();
+  assert.equal(S.phase, 'posting');
+  setLogin('team', 'second');
+  await posting;
+  assert.equal(S.phase, 'edit');
+  assert.equal(S.curLogin, 'first');
+  assert.equal(S.ownerLogins.team, 'first');
+  assert.match(context.notice, /login/);
+  assert.equal(writes.length, 1);
+  setLogin('team', 'second');
+  assert.equal(S.curLogin, 'second');
+  assert.equal(S.card.what_changed[0], 'my explanation');
+  assert.equal(writes.length, 1);
 });
