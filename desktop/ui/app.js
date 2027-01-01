@@ -360,6 +360,9 @@ function toggleLoginMenu(owner, btn) {
   const first = m.querySelector('[aria-checked="true"]') || m.querySelector('button'); if (first) first.focus();
 }
 function syncLoginChips() { $$('[data-act="login"]').forEach(b => b.setAttribute('aria-expanded', String(!!S.lmenu && lc(S.lmenu) === lc(b.dataset.owner)))); }
+function withoutComment(row) {
+  return { ...row, card: null, pr: { ...row.pr, card: null } };
+}
 function setLogin(owner, next) {
   toggleLoginMenu(null);
   if (!next) return;
@@ -375,7 +378,7 @@ function setLogin(owner, next) {
   if (S.screen === 'card' && c && lc(c.repo.owner) === lc(owner) && lc(next) !== lc(S.curLogin)) {
     // Keep the exact draft. The previous login's comment and replacement consent
     // do not belong to the new account. A write already in flight keeps its login.
-    const row = { ...c, card: null, pr: { ...c.pr, card: null } };
+    const row = withoutComment(c);
     if (S.phase === 'edit') {
       ++seq;
       S.cur = row; S.curLogin = next;
@@ -1341,7 +1344,7 @@ function scrStale() {
 }
 async function goStale(r) {
   const my = ++seq;
-  S.screen = 'stale'; S.st = { row: r, cmp: null, state: 'loading', err: '' };
+  S.screen = 'stale'; S.st = { row: r, login: shownLogin(r.repo), cmp: null, state: 'loading', err: '' };
   render();
   try {
     const cmp = await invoke('compare', { root: r.repo.root, login: loginFor(r.repo), base: r.card.sha, head: r.pr.head_sha, ownerRepo: r.pr.owner_repo || r.repo.owner_repo || null });
@@ -1361,7 +1364,9 @@ async function refreshCard() {
   try {
     const d = await invoke('draft', { root: r.repo.root, login, agent: newest.s.agent, sessionPath: newest.s.path, pr: r.pr.number });
     if (my !== seq) return;
-    S.screen = 'card'; S.cur = { ...r, s: newest.s }; S.curLogin = login; S.viewMode = 'preview'; S.refreshed = true;
+    // Only the login that reviewed the stale comment can approve its revision.
+    const row = login && lc(login) === lc(S.st.login) ? r : withoutComment(r);
+    S.screen = 'card'; S.cur = { ...row, s: newest.s }; S.curLogin = login; S.viewMode = 'preview'; S.refreshed = true;
     takeDraft(d);
   } catch (e) {
     if (my !== seq) return;

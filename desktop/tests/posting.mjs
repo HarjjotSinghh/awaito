@@ -38,7 +38,7 @@ function studio() {
     S.repos = [repo];
     RD[repo.root] = { state:'ok', sessions:[row.s] };
     Object.assign(S, { screen:'card', sess:'list', cur:row, curLogin:'first', ownerLogins:{team:'first'} });
-    globalThis.app = { S, takeDraft, rerender, post, setLogin, checkPost, openCard, postBtns, loadAccess, ghHead, cardSub };
+    globalThis.app = { S, takeDraft, rerender, post, setLogin, checkPost, openCard, goStale, refreshCard, postBtns, loadAccess, ghHead, cardSub };
   })();`, context);
   const draft = text => ({ draft: { card: { what_changed: [text], still_open: ['follow up'] } }, view: { markdown: text } });
   context.draft = draft('generated');
@@ -184,3 +184,28 @@ test('changing login during submission cannot leave the retry on a hidden accoun
   assert.equal(S.card.what_changed[0], 'my explanation');
   assert.equal(writes.length, 1);
 });
+
+for (const login of ['first', 'second']) {
+  test(`stale refresh as ${login} sends only that login’s reviewed comment`, async () => {
+    const { S, goStale, setLogin, refreshCard, postBtns, post, writes } = studio();
+    const card = { stale: true, comment_id: 901, body: 'first draft' };
+    const row = { ...S.cur, card, pr: { ...S.cur.pr, card } };
+    await goStale(row);
+    if (login === 'second') setLogin('team', login);
+    await refreshCard();
+    assert.equal(S.curLogin, login);
+    assert.equal(writes.length, 0);
+    const action = postBtns(42);
+    await post();
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].login, login);
+    // A nonempty seen snapshot makes the CLI report deletion if this login has no card.
+    const own = login === 'first';
+    assert.deepEqual({ ...writes[0].seen }, own
+      ? { comment_id: 901, body: 'first draft' }
+      : { comment_id: null, body: '' });
+    assert.match(action, own ? /Approve and update/ : /Approve and post to/);
+    assert.equal(S.cur.pr.card, own ? card : null);
+    assert.equal(row.pr.card, card);
+  });
+}
