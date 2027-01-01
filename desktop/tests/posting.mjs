@@ -27,6 +27,7 @@ function studio() {
     openRow = () => { S.screen = 'card'; };
     invoke = async (cmd, args) => {
       if (cmd === 'post') { writes.push(args); throw { code:'offline', message:'fake refusal' }; }
+      if (cmd === 'check_post') return globalThis.check;
       if (cmd === 'render') return await globalThis.preview;
       if (cmd === 'draft') return globalThis.draft;
     };
@@ -35,7 +36,7 @@ function studio() {
     S.repos = [repo];
     RD[repo.root] = { state:'ok', sessions:[row.s] };
     Object.assign(S, { screen:'card', sess:'list', cur:row, curLogin:'first', ownerLogins:{team:'first'} });
-    globalThis.app = { S, takeDraft, rerender, post, setLogin };
+    globalThis.app = { S, takeDraft, rerender, post, setLogin, checkPost, openCard, postBtns };
   })();`, context);
   const draft = text => ({ draft: { card: { what_changed: [text], still_open: ['follow up'] } }, view: { markdown: text } });
   context.draft = draft('generated');
@@ -106,4 +107,22 @@ test('a failed render blocks approval until a successful retry', async () => {
   await post();
   assert.equal(writes.length, 1);
   assert.equal(writes[0].login, 'first');
+});
+
+test('a late recovery for the same PR cannot grant consent to a different draft', async () => {
+  const { S, context, checkPost, openCard, post, postBtns, writes } = studio();
+  const pending = Promise.withResolvers();
+  context.check = pending.promise;
+  S.submitted = { ...S.card, ran: [], not_run: [], unverified: [] };
+  const checking = checkPost();
+  const pr = S.cur.pr;
+  await openCard({ ...S.cur, s: { agent: 'codex', path: 'other' }, card: null });
+  pending.resolve({ result: { id: 901 }, body: 'first comment' });
+  await checking;
+  assert.equal(pr.card.comment_id, 901);
+  assert.match(postBtns(42), /Approve and post to/);
+  await post();
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].seen.comment_id, null);
+  assert.equal(writes[0].seen.body, '');
 });

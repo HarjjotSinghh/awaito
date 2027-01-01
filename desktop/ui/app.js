@@ -856,8 +856,8 @@ const NEXT = {
 function postBtns(n) {
   if (S.checking) return '<button class="btn fill" disabled>Checking GitHub</button>';
   const x = NEXT[S.postCode];
-  if (!x) return `<button class="btn acc" data-act="post">${S.cur.pr.card ? `Approve and update PR #${n}` : `Approve and post to PR #${n}`} ${CMD}${RET}</button>`;
-  const pr = S.cur.pr, url = (S.conflict && S.conflict.url) || (pr.card && pr.card.url) || pr.url || '';
+  if (!x) return `<button class="btn acc" data-act="post">${S.cur.card ? `Approve and update PR #${n}` : `Approve and post to PR #${n}`} ${CMD}${RET}</button>`;
+  const pr = S.cur.pr, url = (S.conflict && S.conflict.url) || (S.cur.card && S.cur.card.url) || pr.url || '';
   const second = !x[2] || (x[2] === 'open-url' && !url) ? '' : `<button class="btn" data-act="${x[2]}" data-safe${x[2] === 'open-url' ? ` data-url="${esc(url)}"` : ''}>${x[3]}</button>`;
   const primary = `<button class="btn fill" data-act="${x[0]}">${x[1]}</button>`;
   // Keep the safe action under the pointer when a check or approval finishes.
@@ -1118,7 +1118,9 @@ const postArgs = r => ({ root: r.repo.root, login: S.curLogin, prNumber: r.pr.nu
 async function post(intent = 'approve') {
   if (S.screen !== 'card' || S.phase !== 'edit' || S.checking || !S.rv) return;
   if (intent === 'approve' ? NEXT[S.postCode] : !NEXT[S.postCode] || !NEXT[S.postCode].includes(intent === 'repost' ? 'repost' : 'replace-post')) return;
-  const r = S.cur, my = ++seq, old = r.pr.card;
+  // The row holds the revision shown when this draft opened. Another
+  // session can finish a check and replace the shared PR cache meanwhile.
+  const r = S.cur, my = ++seq, old = r.card;
   const submitted = S.submitted = structuredClone(S.card);
   S.updated = !!old && intent !== 'repost'; S.phase = 'posting'; S.postErr = ''; S.postCode = '';
   render();
