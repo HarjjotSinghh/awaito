@@ -12,7 +12,7 @@ use awaito_sessions::paths::{expand_user, find_repo_root, normalize_cwd};
 use awaito_sessions::{CommandStatus, SessionRecord, hooks, read_latest_session};
 use awaito_cli::api::{self, py_json_list};
 use awaito_cli::evidence::{collect_git_info, tsv};
-use awaito_cli::post::{PostIntent, PostRequest, post_card_as_login};
+use awaito_cli::post::{PostIntent, PostRequest, post_card_as_login, terminal_review};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -516,20 +516,29 @@ fn cmd_card(a: &Args) -> u8 {
         }
         return 1;
     };
-    let Some(approved) = review_and_approve_stdio(&text) else { return 1 };
     let Some(repo) = pr.owner_repo.clone().or_else(|| gh.repo_name_with_owner(Path::new(&cwd))) else {
         err("could not tell which GitHub repo this PR is in. Nothing was posted.");
         return 1;
     };
-    let request = PostRequest {
+    let draft = PostRequest {
         repo: &repo,
         pr: pr.number,
-        body: &approved,
+        body: &text,
         login: None,
         seen: None,
         intent: if a.flag("--new-comment") { PostIntent::Repost } else { PostIntent::Approve },
         conflict: None,
     };
+    let (login, seen) = match terminal_review(&draft) {
+        Ok(revision) => revision,
+        Err(e) => {
+            err(&e.message);
+            return 1;
+        }
+    };
+    println!("Posting as @{login} on {repo} PR #{}.", pr.number);
+    let Some(approved) = review_and_approve_stdio(&text) else { return 1 };
+    let request = PostRequest { body: &approved, login: Some(&login), seen: Some(&seen), ..draft };
     let result = post_card_as_login(&request).or_else(|e| {
         let Some(conflict) = e.conflict.as_ref() else { return Err(e) };
         err(&e.message);

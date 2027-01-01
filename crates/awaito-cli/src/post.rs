@@ -916,6 +916,33 @@ fn lock_book(path: &Path) -> std::io::Result<File> {
     Ok(file)
 }
 
+/// Pin the terminal review to the same login and card revision through approval.
+/// The book is replaced atomically. Never hold its write lock while waiting for input.
+pub fn terminal_review(req: &PostRequest) -> ApiResult<(String, SeenCard)> {
+    let book = PostBook::load(&book_path()).map_err(|_| book_failed().plain())?;
+    let client = client_for(req).map_err(Fail::plain)?;
+    review_revision(client.runner(), req, &book)
+}
+
+fn review_revision<R: CommandRunner>(
+    run: &R,
+    req: &PostRequest,
+    book: &PostBook,
+) -> ApiResult<(String, SeenCard)> {
+    let gh = Gh::open(run, *req).map_err(Fail::plain)?;
+    let key = PostBook::key(req.repo, req.pr, &gh.who);
+    // No locally known comment means no consent to replace an existing one.
+    let mut seen = SeenCard::default();
+    if let Some(record) = book.records.get(&key) {
+        let cards = gh.cards(record.comment_id).map_err(Fail::plain)?;
+        if let Some(card) = cards.last() {
+            seen.comment_id = Some(card.id);
+            seen.body.clone_from(&card.body);
+        }
+    }
+    Ok((gh.who, seen))
+}
+
 /// [`post_card`] as `req.login`, with its token read from gh now and not from the short memory cache.
 pub fn post_card_as_login(req: &PostRequest) -> ApiResult<Sent> {
     let path = book_path();
@@ -1377,6 +1404,30 @@ mod tests {
         ));
         drop(lock);
         second.try_lock().unwrap();
+    }
+
+    #[test]
+    fn terminal_review_rejects_a_new_comment_or_edit_during_approval() {
+        let (gh, mut book) = (hub(), PostBook::default());
+        let draft = card("terminal");
+        let req = req(&draft, PostIntent::Approve);
+        for revision in ["first", "second"] {
+            let (actor, seen) = review_revision(&gh, &req, &book).unwrap();
+            assert_eq!(actor, "octodev");
+            assert_eq!(seen.comment_id.is_some(), revision == "second");
+            let newer = approve(&gh, &mut book, &card(revision)).unwrap();
+            let stale = PostRequest {
+                login: Some(&actor),
+                seen: Some(&seen),
+                ..req
+            };
+            let e = post_card(&gh, &stale, &mut book, &mut |_| Ok(())).unwrap_err();
+            assert_eq!(e.conflict.unwrap().id, newer.result.id);
+            assert_eq!(gh.0.borrow().cards[0].2, newer.body);
+        }
+        assert_eq!(tries(&gh), "POST PATCH");
+        gh.0.borrow_mut().blind = true;
+        assert!(review_revision(&gh, &req, &book).is_err());
     }
 
     #[test]
