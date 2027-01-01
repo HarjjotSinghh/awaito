@@ -48,7 +48,8 @@ pub enum PostIntent {
     Repost,
 }
 
-/// The card the person was shown on the pull request.
+/// The card the person was shown on the pull request. An empty snapshot means
+/// they saw no card. A client with no snapshot passes None instead.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SeenCard {
@@ -594,7 +595,11 @@ fn next_step(
         if pending.is_some_and(|p| p.comment_id.is_none()) {
             return Err(absent(req));
         }
-        if req.seen.is_some() || record.is_some_and(|r| r.comment_id.is_some()) {
+        if req
+            .seen
+            .is_some_and(|s| s.comment_id.is_some() || !s.body.is_empty())
+            || record.is_some_and(|r| r.comment_id.is_some())
+        {
             return Err(deleted(req));
         }
         return Ok(Step::Create);
@@ -612,14 +617,16 @@ fn next_step(
             "The card changed again on GitHub. Review it before replacing it.",
         ));
     }
-    let lost_here = pending.is_some_and(|p| matches_text(&p.hash, &card.body));
+    let lost_here = pending.is_some_and(|p| {
+        p.comment_id.is_none_or(|id| id == card.id) && matches_text(&p.hash, &card.body)
+    });
     let written = record.is_some_and(|r| r.comment_id == Some(card.id));
     let shown = req.seen.filter(|s| s.comment_id == Some(card.id));
     // A client that still shows A must not overwrite B just because another process wrote B.
     let shown_matches =
         req.seen.is_none() || shown.is_some_and(|s| matches_text(&text_hash(&s.body), &card.body));
-    let recorded_matches = record
-        .is_none_or(|r| r.comment_id.is_none() || (written && matches_text(&r.hash, &card.body)));
+    // An unanswered creation has no id yet. Only its exact text proves it arrived unchanged.
+    let recorded_matches = record.is_none_or(|r| written && matches_text(&r.hash, &card.body));
     if shown_matches && (lost_here || ((written || shown.is_some()) && recorded_matches)) {
         return Ok(Step::Update(card.clone()));
     }
@@ -656,18 +663,19 @@ fn absent(req: &PostRequest) -> Fail {
 /// Where a write without an answer ended up.
 enum Found {
     Card(OnPr),
-    /// The comment is there with other text, so the edit is not visible.
+    /// The comment still shows the exact revision seen before the write.
     OldText,
     Edited(OnPr),
     Gone,
     NotThere,
 }
 
-fn find_lost(p: &Pending, cards: &[OnPr]) -> Found {
+fn find_lost(p: &Pending, cards: &[OnPr], previous: Option<&str>) -> Found {
     if let Some(id) = p.comment_id {
         return match cards.iter().find(|c| c.id == id) {
             Some(c) if matches_text(&p.hash, &c.body) => Found::Card(c.clone()),
-            Some(_) => Found::OldText,
+            Some(c) if previous.is_some_and(|hash| matches_text(hash, &c.body)) => Found::OldText,
+            Some(c) => Found::Edited(c.clone()),
             None => Found::Gone,
         };
     }
@@ -685,7 +693,7 @@ fn find_lost(p: &Pending, cards: &[OnPr]) -> Found {
 fn edited_after_post(card: OnPr) -> ApiError {
     let mut error = ApiError::new(
         "card_edited",
-        "The posted card was edited on GitHub. Review it before replacing it.",
+        "The card was edited on GitHub. Review it before replacing it.",
     );
     error.conflict = Some(Conflict {
         id: card.id,
@@ -799,7 +807,11 @@ pub fn post_card<R: CommandRunner>(
             for wait in LOOKS {
                 std::thread::sleep(wait);
                 let Ok(cards) = gh.cards(edit) else { continue };
-                match find_lost(&pending, &cards) {
+                match find_lost(
+                    &pending,
+                    &cards,
+                    book.records.get(&key).map(|r| r.hash.as_str()),
+                ) {
                     Found::Card(card) => {
                         book.put(&key, Some(done(card.id)));
                         let _ = save(book); // the note on disk then stays, which only asks again
@@ -823,7 +835,7 @@ fn not_updated(req: &PostRequest) -> Fail {
     Fail::whole(
         "not_updated",
         format!(
-            "The update did not reach PR #{}. The card there still has other text.",
+            "The card on PR #{} still shows its previous text. Check the pull request before retrying.",
             req.pr
         ),
     )
@@ -845,9 +857,8 @@ pub fn check_card<R: CommandRunner>(
     };
     let gh = Gh::open(run, *req).map_err(look)?;
     let key = PostBook::key(req.repo, req.pr, &gh.who);
-    let pending = book
-        .records
-        .get(&key)
+    let record = book.records.get(&key);
+    let pending = record
         .and_then(|r| r.pending.clone())
         .unwrap_or_else(|| Pending {
             hash: text_hash(req.body),
@@ -855,7 +866,7 @@ pub fn check_card<R: CommandRunner>(
             comment_id: None,
         });
     let cards = gh.cards(pending.comment_id).map_err(look)?;
-    match find_lost(&pending, &cards) {
+    match find_lost(&pending, &cards, record.map(|r| r.hash.as_str())) {
         Found::Card(card) => {
             book.put(
                 &key,
@@ -1344,6 +1355,64 @@ mod tests {
         ));
         drop(lock);
         second.try_lock().unwrap();
+    }
+
+    #[test]
+    fn an_empty_desktop_snapshot_cannot_approve_a_newer_cli_comment() {
+        let (gh, mut book) = (hub(), PostBook::default());
+        let empty = SeenCard::default();
+        let old = card("old draft");
+        let desktop = PostRequest {
+            seen: Some(&empty),
+            ..req(&old, PostIntent::Approve)
+        };
+        let first = approve(&gh, &mut book, &card("newer CLI comment")).unwrap();
+        let e = post_card(&gh, &desktop, &mut book, &mut |_| Ok(())).unwrap_err();
+        assert_eq!(e.conflict.unwrap().id, first.result.id);
+        assert_eq!(tries(&gh), "POST");
+        assert_eq!(gh.0.borrow().cards[0].2, first.body);
+        let (other, mut fresh) = (hub(), PostBook::default());
+        post_card(&other, &desktop, &mut fresh, &mut |_| Ok(())).unwrap();
+        assert_eq!(tries(&other), "POST");
+    }
+
+    #[test]
+    fn reloading_an_edited_uncertain_creation_is_not_replacement_consent() {
+        let (gh, mut book) = (hub(), PostBook::default());
+        gh.0.borrow_mut().lose = Some(true);
+        assert_eq!(code(approve(&gh, &mut book, &card("one"))), "post_unknown");
+        gh.0.borrow_mut().blind = false;
+        gh.0.borrow_mut().cards[0].2 += "manual edit";
+        let mut reopened: PostBook =
+            serde_json::from_value(serde_json::to_value(book).unwrap()).unwrap();
+        let seen = SeenCard {
+            comment_id: Some(9000),
+            body: gh.0.borrow().cards[0].2.clone(),
+        };
+        let new = card("new draft");
+        let r = PostRequest {
+            seen: Some(&seen),
+            ..req(&new, PostIntent::Approve)
+        };
+        let e = post_card(&gh, &r, &mut reopened, &mut |_| Ok(())).unwrap_err();
+        assert_eq!(e.code, "card_edited");
+        assert_eq!(tries(&gh), "POST");
+        assert_eq!(gh.0.borrow().cards[0].2, seen.body);
+    }
+
+    #[test]
+    fn an_edit_after_an_uncertain_update_is_not_a_rejected_update() {
+        let (gh, mut book) = (hub(), PostBook::default());
+        approve(&gh, &mut book, &card("one")).unwrap();
+        let two = card("two");
+        gh.0.borrow_mut().lose = Some(true);
+        assert_eq!(code(approve(&gh, &mut book, &two)), "post_unknown");
+        gh.0.borrow_mut().blind = false;
+        gh.0.borrow_mut().cards[0].2 += "manual edit";
+        let e = check(&gh, &mut book, &two).unwrap_err();
+        assert_eq!(e.code, "card_edited");
+        assert_eq!(e.conflict.unwrap().id, 9000);
+        assert_eq!(tries(&gh), "POST PATCH");
     }
 
     #[test]

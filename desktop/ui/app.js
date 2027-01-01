@@ -1122,7 +1122,7 @@ async function post(intent = 'approve') {
   S.updated = !!old && intent !== 'repost'; S.phase = 'posting'; S.postErr = ''; S.postCode = '';
   render();
   try {
-    const seen = old && old.body ? { comment_id: old.comment_id, body: old.body } : null;
+    const seen = { comment_id: old?.comment_id ?? null, body: old?.body || '' };
     const p = await invoke('post', { ...postArgs(r), seen, intent, conflict: intent === 'replace' ? S.conflict : null });
     landed(r, p, my, submitted);
   } catch (e) {

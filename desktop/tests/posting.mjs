@@ -78,6 +78,7 @@ test('edits require a current preview and a new approval', async () => {
   assert.equal(writes.length, 0);
   await post();
   assert.equal(writes.length, 1);
+  assert.equal(writes[0].seen.comment_id, null);
 });
 
 test('changing login after a refusal keeps the draft without posting', async () => {
