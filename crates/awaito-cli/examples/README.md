@@ -1,25 +1,29 @@
-# Does a completed check cover the current PR head?
+# Does this check cover the latest pull request?
 
-The team can share one JSON record without installing anything or granting
-repository access. The operator runs the comparison locally.
+## Team worksheet
 
-## What to include
+No installation or repository access grant is needed. Choose **one ticket, one
+linked pull request (PR) and one completed check**. If two PRs share a ticket,
+keep their results separate.
 
-- Give `ticket`, `check` and `run` anonymous string labels of 1 to 48 characters.
-  Use only ASCII letters, digits, hyphens, underscores and periods.
-- Set `outcome` to `passed` or `failed` for a completed run.
-- Use `tested_head` for the PR head the run tested and `current_head` for the
-  same PR's head at capture. Both IDs must be full, nonzero hexadecimal strings
-  of the same length (40 or 64 characters).
+1. Give the ticket, check and run anonymous labels. Keep the mapping within
+   the team. Use 1 to 48 letters or digits from the ASCII set, periods,
+   underscores or hyphens per label.
+2. Record whether that run `passed` or `failed`. Find the source branch commit
+   recorded for that run in the CI details or saved event metadata. Put its
+   full ID in `tested_head`. Never infer it from the branch today. A temporary
+   merge commit or a short ID leaves this field unknown.
+3. At capture, copy the latest source branch commit from the same PR into
+   `current_head`. The two IDs must use the same format, either 40 or 64
+   hexadecimal characters each. If the PR moves, capture it again.
+4. Without direct access, use an approved ticket export or ask the run owner
+   for the two labeled IDs. Omit any unavailable or unapproved field. If the
+   original run cannot be linked to this PR, leave out `tested_head`.
+5. Hand the operator only the labeled values below, as plain text or a JSON
+   object. The report repeats the labels and IDs. Exclude links, code, logs,
+   screenshots, names, tokens and personal information.
 
-Never substitute a synthetic merge commit. If you can't establish either PR
-head, omit that field. Missing, invalid or incomparable IDs leave freshness
-unknown (`Cannot tell`). The example cannot verify where the IDs came from.
-
-The report repeats the labels and commit IDs. Share only approved values.
-Exclude source code, diffs, logs, URLs, names, personal data and secrets.
-
-## Generated example
+### Worked example with generated values
 
 ```json
 {
@@ -32,12 +36,29 @@ Exclude source code, diffs, logs, URLs, names, personal data and secrets.
 }
 ```
 
-The operator saves the record as `stale.json` and runs this from the Awaito workspace root.
+## Operator steps
+
+Check the labels and confirm both fields refer to the same PR. Keep unknown
+IDs blank or omitted. Transcribe plain text into one JSON object. Save the
+object as `stale.json` and run the comparison from the Awaito workspace root.
 
 ```sh
 cargo run -p awaito-cli --example check_result < stale.json
 ```
 
-Run `381` passed, but the two commits differ. The report says `Stale result`.
-Rerun `discount-total` on the current PR head before relying on it.
-Matching IDs mean the result is current for that snapshot, even if the check failed.
+Compare the printed IDs with the supplied record. Return only that check's
+Markdown report. Awaito cannot verify the source of a supplied ID or detect
+changes after capture.
+
+## How to act on the result
+
+| Report | What to do |
+| --- | --- |
+| Current result | Use the recorded outcome for this check at this snapshot. Investigate any failure. Check the head again after a push. |
+| Stale result | Rerun the check on the latest PR head before relying on it. Record the new run separately. |
+| Cannot tell | Withhold reliance on the result. Recover missing evidence from the run owner, or rerun with a verifiable source commit. |
+
+In the example, run `381` passed before the PR changed. At that earlier snapshot
+both IDs began with `ec236b6b`. The example above captures the later head
+`f7508d64`, so the original pass is stale. A new run `382` on that later
+commit failed. Its result is current and the failure needs investigation.
