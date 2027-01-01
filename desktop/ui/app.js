@@ -848,6 +848,7 @@ const NEXT = {
   card_deleted: ['repost', 'Post a new comment', 'to-sessions', 'Back to sessions'],
   card_edited: ['replace-post', 'Replace it', 'open-url', 'Open on GitHub'],
   card_exists: ['replace-post', 'Replace it', 'open-url', 'Open on GitHub'],
+  wrong_login: ['to-sessions', 'Back to sessions'],
   no_permission: ['to-sessions', 'Back to sessions'],
   pr_closed: ['to-sessions', 'Back to sessions'],
   pr_merged: ['to-sessions', 'Back to sessions'],

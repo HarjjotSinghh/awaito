@@ -434,30 +434,33 @@ pub fn login_token(login: &str) -> ApiResult<GhToken> {
     {
         return Ok(GhToken(tok.clone()));
     }
-    fresh_login_token(login)
+    let token = fresh_token(Some(login))?;
+    if let Ok(mut map) = TOKENS.lock() {
+        map.insert(key, (Instant::now(), token.0.clone()));
+    }
+    Ok(token)
 }
 
 /// Posts bypass the read cache even when a background access check is filling it.
-pub(crate) fn fresh_login_token(login: &str) -> ApiResult<GhToken> {
-    if !is_valid_login(login) {
+pub(crate) fn fresh_token(login: Option<&str>) -> ApiResult<GhToken> {
+    if login.is_some_and(|l| !is_valid_login(l)) {
         return Err(ApiError::new("bad_login", "that is not a GitHub login"));
     }
-    let key = login.to_lowercase();
-    let (code, out) = crate::api::run_out_env(
-        "gh",
-        &["auth", "token", "--hostname", "github.com", &format!("--user={login}")],
-        &std::env::temp_dir(),
-        &[],
-    );
+    let mut args = vec!["auth", "token", "--hostname", "github.com"];
+    let user = login.map(|l| format!("--user={l}"));
+    if let Some(name) = user.as_deref() {
+        args.push(name);
+    }
+    let (code, out) = crate::api::run_out_env("gh", &args, &std::env::temp_dir(), &[]);
     let tok = out.trim();
     if code != 0 || tok.is_empty() || tok.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        if let Ok(mut map) = TOKENS.lock() {
-            map.remove(&key);
+        if let Some(name) = login
+            && let Ok(mut map) = TOKENS.lock()
+        {
+            map.remove(&name.to_lowercase());
         }
-        return Err(ApiError::new("no_login", format!("gh is not signed in to GitHub as {login}")));
-    }
-    if let Ok(mut map) = TOKENS.lock() {
-        map.insert(key, (Instant::now(), tok.to_string()));
+        let who = login.map(|l| format!(" as {l}")).unwrap_or_default();
+        return Err(ApiError::new("no_login", format!("gh is not signed in to GitHub{who}")));
     }
     Ok(GhToken(tok.to_string()))
 }

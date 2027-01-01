@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::api::{ApiError, ApiResult};
-use crate::repos::fresh_login_token;
+use crate::repos::fresh_token;
 
 /// Pauses before each look for a card whose post got no clear answer.
 const LOOKS: [Duration; 3] = if cfg!(test) {
@@ -417,18 +417,23 @@ impl<'a, R: CommandRunner> Gh<'a, R> {
         let mut gh = Gh {
             run,
             req,
-            who: String::new(),
+            who: req.login.unwrap_or_default().to_string(),
         };
-        match req.login.filter(|l| !l.is_empty()) {
-            Some(l) => gh.who = l.to_string(),
-            None => {
-                let out = gh.read(&["api", "user", "--jq", ".login"])?;
-                gh.who = out.trim().to_string();
-                if gh.who.is_empty() {
-                    return Err(signed_out(""));
-                }
-            }
+        let out = gh.read(&["api", "user", "--jq", ".login"])?;
+        let actor = out.trim();
+        if actor.is_empty() {
+            return Err(signed_out(&gh.who));
         }
+        if !gh.who.is_empty() && !actor.eq_ignore_ascii_case(&gh.who) {
+            return Err(Fail::untouched(
+                "wrong_login",
+                format!(
+                    "GitHub is using a different account. Check the login for @{} before posting.",
+                    gh.who
+                ),
+            ));
+        }
+        gh.who = actor.to_owned();
         Ok(gh)
     }
 
@@ -935,12 +940,11 @@ fn client_for(req: &PostRequest) -> Result<GhClient, Fail> {
     if !system.gh_available() {
         return Err(no_gh());
     }
-    match req.login.filter(|l| !l.is_empty()) {
-        None => Ok(system),
-        Some(l) => fresh_login_token(l)
-            .map(|t| t.client())
-            .map_err(|_| signed_out(l)),
-    }
+    // Pin one account across all reads and the write, even if gh's active login changes.
+    let login = req.login.filter(|l| !l.is_empty());
+    fresh_token(login)
+        .map(|t| t.client())
+        .map_err(|_| signed_out(login.unwrap_or_default()))
 }
 
 #[cfg(test)]
@@ -955,6 +959,7 @@ mod tests {
     /// A small GitHub: comments, a pull request state, and ways to break.
     #[derive(Default)]
     struct Hub {
+        actor: Option<String>,
         cards: Vec<(u64, String, String)>,
         next_id: u64,
         state: String,
@@ -990,7 +995,7 @@ mod tests {
                 return CmdOutput::new(0, format!("{{\"state\":\"{}\"}}", h.state), "");
             }
             if args[2] == "user" {
-                return CmdOutput::new(0, "octodev\n", "");
+                return CmdOutput::new(0, h.actor.as_deref().unwrap_or("octodev"), "");
             }
             if args[2] != "-X" {
                 if h.blind {
@@ -1021,7 +1026,8 @@ mod tests {
             let id = if args[3] == "POST" {
                 h.next_id += 1;
                 let id = h.next_id;
-                h.cards.push((id, "octodev".into(), body));
+                let actor = h.actor.clone().unwrap_or_else(|| "octodev".into());
+                h.cards.push((id, actor, body));
                 id
             } else {
                 let id: u64 = args[4].rsplit('/').next().unwrap().parse().unwrap();
@@ -1196,6 +1202,20 @@ mod tests {
     }
 
     #[test]
+    fn mismatched_actor_cannot_create_or_replace_a_comment() {
+        let (gh, mut book) = (hub(), PostBook::default());
+        gh.0.borrow_mut().actor = Some("different".into());
+        assert_eq!(code(approve(&gh, &mut book, &card("one"))), "wrong_login");
+        assert_eq!(tries(&gh), "");
+        gh.0.borrow_mut().actor = Some("OctoDev".into());
+        approve(&gh, &mut book, &card("one")).unwrap();
+        gh.0.borrow_mut().actor = Some("different".into());
+        assert_eq!(code(approve(&gh, &mut book, &card("two"))), "wrong_login");
+        assert_eq!(code(check(&gh, &mut book, &card("two"))), "wrong_login");
+        assert_eq!(tries(&gh), "POST");
+    }
+
+    #[test]
     fn another_login_does_not_post_over_an_unknown_post() {
         let (gh, mut book) = (hub(), PostBook::default());
         let one = card("one");
@@ -1205,6 +1225,7 @@ mod tests {
         };
         gh.0.borrow_mut().drop_write = true;
         assert_eq!(code(approve(&gh, &mut book, &one)), "post_unknown");
+        gh.0.borrow_mut().actor = Some("hubot".into());
         assert_eq!(
             code(post_card(&gh, &hubot, &mut book, &mut |_| Ok(()))),
             "post_absent"
@@ -1224,6 +1245,7 @@ mod tests {
             login: Some("other"),
             ..req(&two, PostIntent::Approve)
         };
+        gh.0.borrow_mut().actor = Some("other".into());
         assert_eq!(
             code(post_card(&gh, &other, &mut book, &mut |_| Ok(()))),
             "post_absent"
