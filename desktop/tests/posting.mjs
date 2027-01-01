@@ -17,7 +17,7 @@ function studio() {
   };
   const context = {
     window: { addEventListener() {} }, navigator: { userAgent: 'Mac' }, document: doc, matchMedia: () => ({}),
-    setTimeout, structuredClone, writes,
+    setTimeout, clearTimeout, structuredClone, writes,
   };
   // The app lives in a closure. Substitute just the window bootstrap and bridge.
   const boot = script.indexOf('/* ---------- Window:');
@@ -27,6 +27,7 @@ function studio() {
     openRow = () => { S.screen = 'card'; };
     invoke = async (cmd, args) => {
       if (cmd === 'post') { writes.push(args); throw { code:'offline', message:'fake refusal' }; }
+      if (cmd === 'repo_access') return globalThis.access;
       if (cmd === 'check_post') return globalThis.check;
       if (cmd === 'render') return await globalThis.preview;
       if (cmd === 'draft') return globalThis.draft;
@@ -36,7 +37,7 @@ function studio() {
     S.repos = [repo];
     RD[repo.root] = { state:'ok', sessions:[row.s] };
     Object.assign(S, { screen:'card', sess:'list', cur:row, curLogin:'first', ownerLogins:{team:'first'} });
-    globalThis.app = { S, takeDraft, rerender, post, setLogin, checkPost, openCard, postBtns };
+    globalThis.app = { S, takeDraft, rerender, post, setLogin, checkPost, openCard, postBtns, loadAccess, ghHead, cardSub };
   })();`, context);
   const draft = text => ({ draft: { card: { what_changed: [text], still_open: ['follow up'] } }, view: { markdown: text } });
   context.draft = draft('generated');
@@ -125,4 +126,43 @@ test('a late recovery for the same PR cannot grant consent to a different draft'
   assert.equal(writes.length, 1);
   assert.equal(writes[0].seen.comment_id, null);
   assert.equal(writes[0].seen.body, '');
+});
+
+test('an unresolved account cannot approve and later access pins the preview login', async () => {
+  const { S, context, loadAccess, ghHead, postBtns, post, writes } = studio();
+  S.curLogin = null;
+  S.ownerLogins = {};
+  assert.match(postBtns(42), /Check login/);
+  await post();
+  assert.equal(writes.length, 0);
+  context.access = { defaults: {}, logins: [{ login: 'first', active: true }], repos: [] };
+  await loadAccess(false);
+  context.access.logins[0].login = 'second';
+  assert.match(ghHead(), /<b>first<\/b>/);
+  assert.equal(S.card.what_changed[0], 'my explanation');
+  assert.equal(writes.length, 0);
+  await post();
+  assert.equal(writes[0].login, 'first');
+});
+
+test('an explicit owner login without repo access cannot fall back or replace a comment', async () => {
+  const { S, setLogin, post, postBtns, cardSub, writes } = studio();
+  S.access = {
+    defaults: {}, logins: [{ login: 'first', active: true }, { login: 'second' }],
+    repos: [{ owner_repo: 'team/sample', logins: ['first'] }, { owner_repo: 'team/other', logins: ['second'] }],
+  };
+  S.conflict = { id: 901 };
+  S.postCode = 'card_edited';
+  setLogin('team', 'second');
+  assert.equal(S.curLogin, 'second');
+  assert.equal(S.conflict, null);
+  assert.match(cardSub(), /@second/);
+  assert.match(postBtns(42), /Choose login/);
+  await post();
+  await post('replace');
+  assert.equal(writes.length, 0);
+  setLogin('team', 'first');
+  assert.equal(S.card.what_changed[0], 'my explanation');
+  await post();
+  assert.equal(writes[0].login, 'first');
 });

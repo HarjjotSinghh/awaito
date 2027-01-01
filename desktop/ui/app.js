@@ -142,6 +142,16 @@ function loginFor(repo) {
   return sees(act) ? act : a.logins[0];
 }
 const shownLogin = repo => loginFor(repo) || activeLogin();
+// Reading the PR list may fall back to another login. Approval never does.
+const cardLogin = repo => S.ownerLogins[lc(repo.owner)] || shownLogin(repo);
+function loginWarning() {
+  if (!S.curLogin) return 'Check your GitHub login before approving this card.';
+  const a = accessOf(S.cur.repo);
+  if (a && (a.logins.length || noAccess(S.cur.repo)) && !a.logins.some(l => lc(l) === lc(S.curLogin))) {
+    return `@${S.curLogin} can't see ${S.cur.repo.owner_repo}. Choose another GitHub login.`;
+  }
+  return '';
+}
 function accessOf(repo) {
   if (!S.access || !repo || !repo.owner_repo) return null;
   return S.access.repos.find(a => lc(a.owner_repo) === lc(repo.owner_repo)) || null;
@@ -295,7 +305,7 @@ function loginChip(owner) {
   const opts = ownerLogins(owner), cur = shownLogin({ owner });
   /* no signed-in login sees this owner: the rows say so, a chip would only mislead */
   if (!cur || (S.access && !opts.length && !S.ownerLogins[lc(owner)])) return '';
-  if (opts.length < 2) return `<span class="lg">${av(cur, 'xs')}@${esc(cur)}</span>`;
+  if (!opts.length || (opts.length === 1 && lc(opts[0]) === lc(cur))) return `<span class="lg">${av(cur, 'xs')}@${esc(cur)}</span>`;
   const open = S.lmenu && lc(S.lmenu) === lc(owner);
   return `<button class="cyc sm" data-act="login" data-owner="${esc(owner)}" aria-haspopup="menu" aria-expanded="${!!open}" aria-label="GitHub login for ${esc(owner)}: @${esc(cur)}">${av(cur, 'xs')}@${esc(cur)}${ic('chev', 'sm')}</button>`;
 }
@@ -337,13 +347,14 @@ function takeRepos(repos) {
 function toggleLoginMenu(owner, btn) {
   const m = $('#lmenu');
   if (!owner || (S.lmenu && lc(S.lmenu) === lc(owner))) { S.lmenu = null; m.hidden = true; return syncLoginChips(); }
-  const opts = ownerLogins(owner); if (opts.length < 2) return;
+  const opts = ownerLogins(owner); if (!opts.length) return;
   const cur = lc(shownLogin({ owner }));
   S.lmenu = owner;
   m.innerHTML = `<p class="mlab">Post as</p>` + opts.map(l => `<div class="mrow" aria-current="${lc(l) === cur}"><button class="mi" role="menuitemradio" aria-checked="${lc(l) === cur}" data-act="pick-login" data-owner="${esc(owner)}" data-login="${esc(l)}"><span class="ck">${lc(l) === cur ? ic('check', 'sm') : ''}</span>${av(l)}<span class="t1">@${esc(l)}</span></button></div>`).join('');
   m.hidden = false;
   const r = btn.getBoundingClientRect(), w = $('#win').getBoundingClientRect();
-  m.style.top = `${Math.round(r.bottom - w.top + 6)}px`;
+  const top = r.bottom + 6 + m.offsetHeight <= w.bottom ? r.bottom + 6 : r.top - m.offsetHeight - 6;
+  m.style.top = `${Math.max(6, Math.round(top - w.top))}px`;
   m.style.right = `${Math.round(w.right - r.right)}px`;
   syncLoginChips();
   const first = m.querySelector('[aria-checked="true"]') || m.querySelector('button'); if (first) first.focus();
@@ -351,18 +362,18 @@ function toggleLoginMenu(owner, btn) {
 function syncLoginChips() { $$('[data-act="login"]').forEach(b => b.setAttribute('aria-expanded', String(!!S.lmenu && lc(S.lmenu) === lc(b.dataset.owner)))); }
 function setLogin(owner, next) {
   toggleLoginMenu(null);
-  if (!next || lc(next) === lc(shownLogin({ owner }))) return;
+  if (!next) return;
   S.ownerLogins[lc(owner)] = next;
   paintMenu();
   if (S.screen === 'sessions') { render(false); loadView(); }
   const c = S.cur;
-  if (S.screen === 'card' && c && lc(c.repo.owner) === lc(owner) && shownLogin(c.repo) !== S.curLogin) {
+  if (S.screen === 'card' && c && lc(c.repo.owner) === lc(owner) && lc(next) !== lc(S.curLogin)) {
     // Keep the exact draft. The previous login's comment and replacement consent
     // do not belong to the new account. A write already in flight keeps its login.
     const row = { ...c, card: null, pr: { ...c.pr, card: null } };
     if (S.phase === 'edit') {
       ++seq;
-      S.cur = row; S.curLogin = shownLogin(c.repo);
+      S.cur = row; S.curLogin = next;
       resetPost();
       render(false);
     } else if (S.phase === 'loading' || S.phase === 'error') openCard(row, S.refreshed);
@@ -396,7 +407,16 @@ async function loadAccess(force) {
   accessAt = Date.now(); clearTimeout(accessTimer);
   try {
     const a = await invoke('repo_access', { force: !!force });
+    const previous = S.screen === 'card' && S.cur ? loginWarning() : '';
     S.access = a; S.accessFailed = !!(a.error && !a.logins.length);
+    if (S.screen === 'card' && S.cur && (S.phase === 'edit' || S.phase === 'loading')) {
+      if (!S.curLogin && cardLogin(S.cur.repo)) {
+        S.curLogin = cardLogin(S.cur.repo);
+        // The PR read without an account cannot authorize a replacement.
+        S.cur = { ...S.cur, card: null };
+      }
+      if (S.phase === 'edit' && previous !== loginWarning()) render(false);
+    }
     if (a.busy) accessTimer = setTimeout(() => loadAccess(false), 400);
   } catch (e) { S.accessFailed = true; }
   if (S.menu) paintMenu();
@@ -817,7 +837,7 @@ function pvInner() {
   return S.viewMode === 'markdown' ? `<pre>${esc(S.rv.markdown)}</pre>` : `<div class="ghm">${S.rv.html}</div>`;
 }
 function ghHead() {
-  const gh = (S.cur && (S.curLogin || activeLogin())) || '', login = gh || 'you';
+  const gh = S.curLogin || '', login = gh || 'you';
   const gone = S.postCode === 'card_deleted' || S.postCode === 'post_absent';
   const edited = !gone && (S.conflict || (S.cur && S.cur.card));
   const ed = edited ? `<i class="sep"></i><span class="ghc-ed">edited${ic('chev')}</span>${edited.url ? `<button class="lnk ghc-open" data-act="open-url" data-url="${esc(edited.url)}" aria-label="Open the posted comment on GitHub"><span>Open</span>${ic('ext', 'sm')}</button>` : ''}` : '';
@@ -836,7 +856,7 @@ function cardSub() {
   const base = S.refreshed ? `Refreshed from the same ${esc(s.agent_name)} session. Approve again to&nbsp;post.`
     : `${esc(s.agent_name)} on ${esc(s.branch || 'this branch')}, for ${esc(r.repo.name)} PR&nbsp;#${r.pr.number}.`;
   /* a warning takes the subtitle's line, so the preview keeps its room */
-  const warn = S.checking ? '' : S.postErr || S.warnings[0] || '';
+  const warn = S.checking ? '' : loginWarning() || S.postErr || S.warnings[0] || '';
   if (S.checking) return '<p class="sub" role="status">Checking GitHub for the&nbsp;card.</p>';
   return warn ? `<p class="sub warn"${S.postErr ? ' role="alert"' : ''}>${esc(nb(warn))}</p>` : `<p class="sub">${base}</p>`;
 }
@@ -855,6 +875,8 @@ const NEXT = {
 };
 function postBtns(n) {
   if (S.checking) return '<button class="btn fill" disabled>Checking GitHub</button>';
+  if (!S.curLogin || (loginWarning() && !ownerLogins(S.cur.repo.owner).length)) return '<button class="btn fill" data-act="check-login">Check login</button>';
+  if (loginWarning()) return `<button class="btn fill" data-act="login" data-owner="${esc(S.cur.repo.owner)}" aria-haspopup="menu">Choose login</button>`;
   const x = NEXT[S.postCode];
   if (!x) return `<button class="btn acc" data-act="post">${S.cur.card ? `Approve and update PR #${n}` : `Approve and post to PR #${n}`} ${CMD}${RET}</button>`;
   const pr = S.cur.pr, url = (S.conflict && S.conflict.url) || (S.cur.card && S.cur.card.url) || pr.url || '';
@@ -1082,7 +1104,7 @@ function takeDraft(d) {
 /* Bind the draft to the displayed login until the person explicitly switches it. */
 async function openCard(r, refreshed) {
   const my = ++seq;
-  S.screen = 'card'; S.cur = r; S.curLogin = shownLogin(r.repo); S.phase = 'loading'; S.viewMode = 'preview'; S.refreshed = !!refreshed; S.card = null; S.rv = null; resetPost();
+  S.screen = 'card'; S.cur = r; S.curLogin = cardLogin(r.repo); S.phase = 'loading'; S.viewMode = 'preview'; S.refreshed = !!refreshed; S.card = null; S.rv = null; resetPost();
   render();
   try {
     const d = await invoke('draft', { root: r.repo.root, login: S.curLogin, agent: r.s.agent, sessionPath: r.s.path, pr: r.pr.number });
@@ -1116,7 +1138,7 @@ async function rerender() {
 /* intent: approve, replace or repost. The last two come only from their own buttons, never from a shortcut. */
 const postArgs = r => ({ root: r.repo.root, login: S.curLogin, prNumber: r.pr.number, ownerRepo: r.pr.owner_repo || r.repo.owner_repo || null, card: S.card });
 async function post(intent = 'approve') {
-  if (S.screen !== 'card' || S.phase !== 'edit' || S.checking || !S.rv) return;
+  if (S.screen !== 'card' || S.phase !== 'edit' || S.checking || !S.rv || loginWarning()) return;
   if (intent === 'approve' ? NEXT[S.postCode] : !NEXT[S.postCode] || !NEXT[S.postCode].includes(intent === 'repost' ? 'repost' : 'replace-post')) return;
   // The row holds the revision shown when this draft opened. Another
   // session can finish a check and replace the shared PR cache meanwhile.
@@ -1189,7 +1211,7 @@ function scrPost() {
     const rc = `<div class="list rcpt">
       <div class="kv"><span class="k">Comment</span><span class="v"><button class="lnk mono" data-act="open-url" data-url="${esc(p.result.url)}" title="${esc(p.result.url)}">#issuecomment-${esc(p.result.id)}</button></span><span class="bt2"><button class="btn sm" data-act="copy" data-copy="url" aria-label="Copy the comment link">${ic('copy', 'sm')}<span>Copy</span></button><button class="btn sm" data-act="open-url" data-url="${esc(p.result.url)}" aria-label="Open the comment on GitHub"><span>Open</span>${ic('ext', 'sm')}</button></span></div>
       <div class="kv"><span class="k">Commit</span><span class="v">${ic('commit', 'sm')}<code>${esc(short(p.sha))}</code><span class="dim">${esc(p.subject || '')}</span></span></div>
-      <div class="kv"><span class="k">Posted</span><span class="v">${S.updated ? 'Updated today' : 'Today'} at ${now}${(p.login || S.curLogin || activeLogin()) ? ` as @${esc(p.login || S.curLogin || activeLogin())}` : ''}</span></div>
+      <div class="kv"><span class="k">Posted</span><span class="v">${S.updated ? 'Updated today' : 'Today'} at ${now}${(p.login || S.curLogin) ? ` as @${esc(p.login || S.curLogin)}` : ''}</span></div>
       <div class="kv"><span class="k">Secrets</span><span class="v">${p.secrets_removed ? 'Removed before posting' : 'None found in the text'}</span></div>
       <div class="kv top"><span class="k">Checks</span><span class="v ck">${ev.length ? ev.map(e => `<span class="ckl"><span class="dot ${e.k}"></span><span>${esc(e.n)}</span><span class="dim">${e.s}</span></span>`).join('') : '<span class="dim">None seen</span>'}</span></div>
     </div>`;
@@ -1330,7 +1352,7 @@ async function refreshCard() {
   /* the newest session on the branch: rows come newest first. Only its session is taken; the PR and the card
      stay this row's, since the newer row's PR read can have failed (pr: null) */
   const newest = repoRows(r.repo).find(x => x.s.branch === r.s.branch && !x.older) || r;
-  const login = shownLogin(r.repo);
+  const login = cardLogin(r.repo);
   try {
     const d = await invoke('draft', { root: r.repo.root, login, agent: newest.s.agent, sessionPath: newest.s.path, pr: r.pr.number });
     if (my !== seq) return;
@@ -1471,6 +1493,12 @@ document.addEventListener('click', e => {
   if (a === 'menu') return toggleMenu();
   if (a === 'view') return setView(b.dataset.to);
   if (a === 'clear-find') return clearFind();
+  if (a === 'check-login') {
+    b.disabled = true;
+    return loadAccess(true).then(() => {
+      if (b.isConnected && !S.curLogin && !S.access?.busy) toast('No GitHub login found', 'Run gh auth login in a terminal, then check again.');
+    }).finally(() => { b.disabled = false; });
+  }
   if (a === 'login') return toggleLoginMenu(b.dataset.owner, b);
   if (a === 'pick-login') return setLogin(b.dataset.owner, b.dataset.login);
   if (a === 'win-min') return winCall('minimize');
