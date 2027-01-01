@@ -152,6 +152,11 @@ function loginWarning() {
   }
   return '';
 }
+function loginAction() {
+  if (!S.curLogin) return 'check-login';
+  if (!loginWarning()) return '';
+  return ownerLogins(S.cur.repo.owner).length ? 'login' : 'check-login';
+}
 function accessOf(repo) {
   if (!S.access || !repo || !repo.owner_repo) return null;
   return S.access.repos.find(a => lc(a.owner_repo) === lc(repo.owner_repo)) || null;
@@ -415,7 +420,9 @@ async function loadAccess(force) {
   accessAt = Date.now(); clearTimeout(accessTimer);
   try {
     const a = await invoke('repo_access', { force: !!force });
-    const previous = S.screen === 'card' && S.cur ? loginWarning() : '';
+    const editing = S.screen === 'card' && S.cur && S.phase === 'edit';
+    const previous = editing && loginWarning();
+    const action = editing && loginAction();
     S.access = a; S.accessFailed = !!(a.error && !a.logins.length);
     if (S.screen === 'card' && S.cur && (S.phase === 'edit' || S.phase === 'loading')) {
       if (!S.curLogin && cardLogin(S.cur.repo)) {
@@ -423,7 +430,7 @@ async function loadAccess(force) {
         // The PR read without an account cannot authorize a replacement.
         S.cur = { ...S.cur, card: null };
       }
-      if (S.phase === 'edit' && previous !== loginWarning()) render(false);
+      if (editing && (previous !== loginWarning() || action !== loginAction())) render(false);
     }
     if (a.busy) accessTimer = setTimeout(() => loadAccess(false), 400);
   } catch (e) { S.accessFailed = true; }
@@ -883,8 +890,9 @@ const NEXT = {
 };
 function postBtns(n) {
   if (S.checking) return '<button class="btn fill" disabled>Checking GitHub</button>';
-  if (!S.curLogin || (loginWarning() && !ownerLogins(S.cur.repo.owner).length)) return '<button class="btn fill" data-act="check-login">Check login</button>';
-  if (loginWarning()) return `<button class="btn fill" data-act="login" data-owner="${esc(S.cur.repo.owner)}" aria-haspopup="menu">Choose login</button>`;
+  const action = loginAction();
+  if (action === 'check-login') return '<button class="btn fill" data-act="check-login">Check login</button>';
+  if (action === 'login') return `<button class="btn fill" data-act="login" data-owner="${esc(S.cur.repo.owner)}" aria-haspopup="menu">Choose login</button>`;
   const x = NEXT[S.postCode];
   if (!x) return `<button class="btn acc" data-act="post">${S.cur.card ? `Approve and update PR #${n}` : `Approve and post to PR #${n}`} ${CMD}${RET}</button>`;
   const pr = S.cur.pr, url = (S.conflict && S.conflict.url) || (S.cur.card && S.cur.card.url) || pr.url || '';

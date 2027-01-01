@@ -23,7 +23,10 @@ function studio() {
   const boot = script.indexOf('/* ---------- Window:');
   assert.ok(boot > 0);
   runInNewContext(script.slice(0, boot) + `
-    render = paintMenu = toggleLoginMenu = () => {};
+    paintMenu = toggleLoginMenu = () => {};
+    render = () => {
+      if (S.screen === 'card' && S.phase === 'edit') globalThis.buttons = postBtns(S.cur.pr.number);
+    };
     toast = title => { globalThis.notice = title; };
     openRow = () => { S.screen = 'card'; };
     invoke = async (cmd, args) => {
@@ -209,3 +212,23 @@ for (const login of ['first', 'second']) {
     assert.equal(row.pr.card, card);
   });
 }
+
+test('access for another login repaints the action even when the warning stays the same', async () => {
+  const { context, loadAccess, S, writes } = studio();
+  const access = logins => ({
+    defaults: {}, logins: [{ login: 'first', active: true }, { login: 'second' }],
+    repos: [{ owner_repo: 'team/sample', logins }],
+  });
+  context.access = access([]);
+  await loadAccess(true);
+  assert.match(context.buttons, /Check login/);
+  context.access = access(['second']);
+  await loadAccess(true);
+  assert.match(context.buttons, /Choose login/);
+  context.access = access([]);
+  await loadAccess(true);
+  assert.match(context.buttons, /Check login/);
+  assert.equal(S.curLogin, 'first');
+  assert.equal(S.card.what_changed[0], 'my explanation');
+  assert.equal(writes.length, 0);
+});
