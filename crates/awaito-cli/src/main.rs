@@ -533,10 +533,13 @@ fn cmd_card(a: &Args) -> u8 {
     let result = post_card_as_login(&request).or_else(|e| {
         let Some(conflict) = e.conflict.as_ref() else { return Err(e) };
         err(&e.message);
+        if !conflict.url.is_empty() {
+            err(&conflict.url);
+        }
         eprint!("Replace comment #{} on {repo} PR #{}? Type replace to confirm: ", conflict.id, pr.number);
         let mut line = String::new();
         if std::io::stdin().read_line(&mut line).is_err() || line.trim() != "replace" {
-            return Err(api::ApiError::new("cancelled", "Cancelled. Nothing was posted."));
+            return Err(api::ApiError::new("cancelled", "Replacement cancelled. Check the comment on GitHub."));
         }
         post_card_as_login(&PostRequest { intent: PostIntent::Replace, conflict: Some(conflict), ..request })
     });
