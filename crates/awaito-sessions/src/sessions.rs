@@ -432,14 +432,6 @@ fn edit_path(inp: &Value) -> Option<String> {
     as_str(or_chain(&[get(inp, "file_path"), get(inp, "notebook_path"), get(inp, "path")])).map(String::from)
 }
 
-struct ToolCall {
-    name: Value,
-    input: Value,
-    ts: Option<String>,
-    /// The shell's folder when the call ran (Claude Code keeps a `cd` across calls).
-    cwd: Option<String>,
-}
-
 /// `cmd` as run from `at`: prefixed with `cd <at> &&` when that is not the session's own folder, so a check
 /// run in a subfolder or another checkout is told apart from one run at the session's root.
 fn in_dir(cmd: &str, at: Option<&str>, session: Option<&str>) -> String {
@@ -451,30 +443,155 @@ fn in_dir(cmd: &str, at: Option<&str>, session: Option<&str>) -> String {
     }
 }
 
-struct ToolResult {
-    block: Value,
-    tur: Value,
-    text: String,
-    ts: Option<String>,
+// Project only the routing fields of large events. Use the JSON decoder even for discarded
+// values: searching for a type/id substring can match nested messages or count malformed JSON.
+// deserialize_any validates numbers, surrogate pairs and nesting depth just like Value.
+#[derive(Clone, Copy)]
+enum Projection {
+    Event,
+    Message,
+    Content,
+    Block,
+    Field,
+    Skip,
 }
 
-/// Parse a Claude Code transcript (`<config>/projects/<slug>/<session>.jsonl`). Errors only when the file
-/// cannot be opened; bad lines are skipped.
-pub fn parse_claude_session(path: impl AsRef<Path>) -> io::Result<SessionRecord> {
-    let path = path.as_ref();
-    let stem = file_stem(path);
-    let mut rec = SessionRecord::new("claude", stem.clone(), path.to_string_lossy());
-    let mut pending: HashMap<String, ToolCall> = HashMap::new();
-    let mut order: Vec<String> = Vec::new();
-    let mut results: HashMap<String, ToolResult> = HashMap::new();
-    let mut texts: Vec<(String, Option<String>)> = Vec::new();
-    let mut todos: Option<Vec<TodoItem>> = None;
-    let mut side_order: Vec<String> = Vec::new();
-    let mut side_edits: HashMap<String, ToolCall> = HashMap::new();
-    let mut side_results: HashMap<String, (Value, Option<String>)> = HashMap::new();
-    let mut count: u64 = 0;
-    for_each_jsonl(path, |e| {
-        count += 1;
+impl<'de> serde::de::DeserializeSeed<'de> for Projection {
+    type Value = Value;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for Projection {
+    type Value = Value;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Value, M::Error> {
+        use Projection::*;
+        let mut fields = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let projection = match (self, key.as_str()) {
+                (Event, "message") => Message,
+                (Event, "type" | "timestamp" | "sessionId" | "cwd" | "gitBranch" | "isSidechain" | "isMeta")
+                | (Block, "type" | "tool_use_id") => Field,
+                (Message, "content") => Content,
+                _ => Skip,
+            };
+            let value = map.next_value_seed(projection)?;
+            if !matches!(projection, Skip) {
+                fields.insert(key, value);
+            }
+        }
+        Ok(if matches!(self, Event | Message | Block) { Value::Object(fields) } else { Value::Null })
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        if matches!(self, Self::Content) {
+            let mut blocks = Vec::new();
+            while let Some(block) = seq.next_element_seed(Self::Block)? {
+                blocks.push(block);
+            }
+            return Ok(Value::Array(blocks));
+        }
+        while seq.next_element_seed(Self::Skip)?.is_some() {}
+        Ok(Value::Null)
+    }
+
+    fn visit_str<E>(self, s: &str) -> Result<Value, E> {
+        Ok(match self {
+            Self::Field => Value::String(s.to_owned()),
+            Self::Content => Value::String(String::new()), // is_user_prompt needs only the type
+            _ => Value::Null,
+        })
+    }
+    fn visit_bool<E>(self, b: bool) -> Result<Value, E> {
+        Ok(Value::Bool(b))
+    }
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+}
+
+#[derive(Clone)]
+enum ClaudeCall {
+    Command { run: CommandRun, cwd: Option<String> },
+    Edit { edit: FileEdit, failed: bool, original_kind: &'static str, started: Option<String> },
+}
+
+#[derive(Clone)]
+struct ClaudeState {
+    rec: SessionRecord,
+    stem: String,
+    pending: HashMap<String, ClaudeCall>,
+    order: Vec<String>,
+    side_edits: HashMap<String, ClaudeCall>,
+    side_order: Vec<String>,
+    texts: Vec<(String, Option<String>)>,
+}
+
+impl ClaudeState {
+    fn new(path: &Path) -> Self {
+        let stem = file_stem(path);
+        Self {
+            rec: SessionRecord::new("claude", stem.clone(), path.to_string_lossy()),
+            stem,
+            pending: HashMap::new(),
+            order: Vec::new(),
+            side_edits: HashMap::new(),
+            side_order: Vec::new(),
+            texts: Vec::new(),
+        }
+    }
+
+    fn line(&mut self, bytes: &[u8]) {
+        use serde::de::DeserializeSeed;
+        // The slice decoder borrows unescaped strings. Avoid a separate UTF-8 pass over large
+        // blobs. Fall back to the original lossy/trimmed decoding on nonstandard input.
+        if bytes.len() >= 4096 {
+            let mut decoder = serde_json::Deserializer::from_slice(bytes);
+            if let Ok(e @ Value::Object(_)) = Projection::Event.deserialize(&mut decoder)
+                && decoder.end().is_ok()
+                && !self.needs_payload(&e)
+            {
+                self.event(e);
+                return;
+            }
+        }
+        let line = String::from_utf8_lossy(bytes);
+        if let Ok(e @ Value::Object(_)) = serde_json::from_str(line.trim()) {
+            self.event(e);
+        }
+    }
+
+    fn needs_payload(&self, e: &Value) -> bool {
+        match get(e, "type").as_str() {
+            Some("assistant") => true,
+            Some("user") => {
+                let calls = if is_true(get(e, "isSidechain")) { &self.side_edits } else { &self.pending };
+                get(get(e, "message"), "content").as_array().into_iter().flatten().any(|b| {
+                    get(b, "type") == "tool_result"
+                        && get(b, "tool_use_id").as_str().is_some_and(|id| calls.contains_key(id))
+                })
+            }
+            _ => false,
+        }
+    }
+
+    fn event(&mut self, e: Value) {
+        let rec = &mut self.rec;
+        rec.raw_event_count += 1;
         let ts = str_ts(&e, "timestamp");
         let typ = get(&e, "type").as_str().unwrap_or("");
         if present(&ts) && matches!(typ, "user" | "assistant" | "system" | "attachment") {
@@ -482,171 +599,268 @@ pub fn parse_claude_session(path: impl AsRef<Path>) -> io::Result<SessionRecord>
             rec.updated_at = later(rec.updated_at.take(), ts.clone());
         }
         if let Some(sid) = non_empty_str(get(&e, "sessionId"))
-            && rec.session_id == stem {
-                rec.session_id = sid.to_string();
-            }
-        if let Some(cwd) = non_empty_str(get(&e, "cwd"))
-            && rec.cwd.is_none() {
-                rec.cwd = Some(cwd.to_string());
-            }
+            && rec.session_id == self.stem
+        {
+            rec.session_id = sid.to_string();
+        }
+        let cwd = non_empty_str(get(&e, "cwd"));
+        if rec.cwd.is_none() {
+            rec.cwd = cwd.map(String::from);
+        }
         if let Some(b) = non_empty_str(get(&e, "gitBranch")) {
             rec.branch = Some(b.to_string());
         }
-        let msg = get(&e, "message");
-        let content = if msg.is_object() { get(msg, "content") } else { &NULL };
+        let content = get(get(&e, "message"), "content");
         let blocks = content.as_array();
-        if is_true(get(&e, "isSidechain")) {
-            // Subagent turns: their commands and claims are not this session's evidence, but a file the
-            // subagent edited still changes the code under any check that ran before it.
-            if typ == "assistant" {
-                for b in blocks.into_iter().flatten() {
+        let side = is_true(get(&e, "isSidechain"));
+        let (calls, order) =
+            if side { (&mut self.side_edits, &mut self.side_order) } else { (&mut self.pending, &mut self.order) };
+        if typ == "user" && !side && is_user_prompt(&e, blocks, content) {
+            self.texts.push((TURN_MARK.to_string(), ts.clone()));
+        }
+        for b in blocks.into_iter().flatten() {
+            match (typ, get(b, "type").as_str()) {
+                ("assistant", Some("text")) if !side => {
+                    if let Some(t) = get(b, "text").as_str() {
+                        self.texts.push((t.to_string(), ts.clone()));
+                    }
+                }
+                ("assistant", Some("tool_use")) => {
+                    let Some(id) = get(b, "id").as_str() else { continue };
                     let name = get(b, "name").as_str().unwrap_or("");
-                    if get(b, "type").as_str() == Some("tool_use") && claude_edit_kind(name).is_some()
-                        && let Some(id) = get(b, "id").as_str() {
-                            if !side_edits.contains_key(id) {
-                                side_order.push(id.to_string());
+                    let inp = get(b, "input");
+                    let call = if let Some(kind) = claude_edit_kind(name) {
+                        let Some(path) = edit_path(inp) else { continue };
+                        let source = if side { "claude:sidechain" } else { "claude:transcript" };
+                        ClaudeCall::Edit {
+                            edit: FileEdit { path, kind: kind.into(), timestamp: ts.clone(), source: source.into() },
+                            failed: false,
+                            original_kind: kind,
+                            started: ts.clone(),
+                        }
+                    } else if !side && CLAUDE_COMMAND_TOOLS.contains(&name) {
+                        let Some(cmd) = get(inp, "command").as_str() else { continue };
+                        ClaudeCall::Command {
+                            cwd: cwd.map(String::from),
+                            run: CommandRun {
+                                command: cmd.to_string(),
+                                exit_code: None,
+                                status: CommandStatus::Unknown,
+                                started_at: ts.clone(),
+                                ended_at: None,
+                                output_excerpt: String::new(),
+                                source: "claude:transcript".into(),
+                                tool_id: Some(id.into()),
+                                head: None,
+                            },
+                        }
+                    } else {
+                        if !side
+                            && name == "TodoWrite"
+                            && let Some(items) = get(inp, "todos").as_array()
+                        {
+                            rec.todos = items
+                                .iter()
+                                .filter(|t| t.is_object())
+                                .map(|t| TodoItem {
+                                    text: py_str_or_empty(or(get(t, "content"), get(t, "text"))),
+                                    status: py_str_or_empty(get(t, "status")),
+                                })
+                                .collect();
+                        }
+                        continue;
+                    };
+                    if !side || !calls.contains_key(id) {
+                        order.push(id.into());
+                    }
+                    calls.insert(id.into(), call);
+                }
+                ("user", Some("tool_result")) => {
+                    let Some(id) = get(b, "tool_use_id").as_str() else { continue };
+                    let Some(call) = calls.get_mut(id) else { continue };
+                    let tur = get(&e, "toolUseResult");
+                    match call {
+                        ClaudeCall::Command { run, .. } => {
+                            let text = text_of(get(b, "content"));
+                            let (code, status, note) = claude_exit(b, tur, &text);
+                            let mut out = excerpt(&claude_output(tur, &text));
+                            if !note.is_empty() && status != CommandStatus::Passed {
+                                out = if out.is_empty() { format!("[{note}]") } else { format!("[{note}] {out}") };
                             }
-                            let input = or(get(b, "input"), &Value::Null).clone();
-                            side_edits.insert(id.to_string(), ToolCall { name: get(b, "name").clone(), input, ts: ts.clone(), cwd: None });
+                            run.exit_code = code;
+                            run.status = status;
+                            run.output_excerpt = out;
+                            run.ended_at = ts.clone();
                         }
-                }
-            } else if typ == "user" {
-                for b in blocks.into_iter().flatten() {
-                    if get(b, "type").as_str() == Some("tool_result")
-                        && let Some(id) = get(b, "tool_use_id").as_str() {
-                            side_results.insert(id.to_string(), (b.clone(), ts.clone()));
+                        ClaudeCall::Edit { edit, failed, started, original_kind } => {
+                            *failed = is_true(get(b, "is_error"));
+                            edit.timestamp = if present(&ts) { ts.clone() } else { started.clone() };
+                            edit.kind = match get(tur, "type").as_str() {
+                                Some(t @ ("create" | "update")) if !side => t.into(),
+                                _ => (*original_kind).into(),
+                            };
                         }
+                    }
                 }
-            }
-            return true;
-        }
-        if typ == "assistant" {
-            for b in blocks.into_iter().flatten() {
-                if !b.is_object() {
-                    continue;
-                }
-                let btype = get(b, "type").as_str();
-                if btype == Some("tool_use") {
-                    if let Some(id) = get(b, "id").as_str() {
-                        let input = or(get(b, "input"), &Value::Null).clone();
-                        pending.insert(id.to_string(), ToolCall { name: get(b, "name").clone(), input, ts: ts.clone(), cwd: non_empty_str(get(&e, "cwd")).map(String::from) });
-                        order.push(id.to_string());
-                    }
-                } else if btype == Some("text")
-                    && let Some(t) = get(b, "text").as_str() {
-                        texts.push((t.to_string(), ts.clone()));
-                    }
-            }
-        } else if typ == "user" {
-            if is_user_prompt(&e, blocks, content) {
-                texts.push((TURN_MARK.to_string(), ts.clone()));
-            }
-            for b in blocks.into_iter().flatten() {
-                if get(b, "type").as_str() == Some("tool_result")
-                    && let Some(id) = get(b, "tool_use_id").as_str() {
-                        let r = ToolResult {
-                            block: b.clone(),
-                            tur: get(&e, "toolUseResult").clone(),
-                            text: text_of(get(b, "content")),
-                            ts: ts.clone(),
-                        };
-                        results.insert(id.to_string(), r);
-                    }
+                _ => {}
             }
         }
-        true
-    })?;
-    rec.raw_event_count = count;
+    }
 
-    for tid in &order {
-        let call = &pending[tid];
-        let inp = if call.input.is_object() { &call.input } else { &NULL };
-        let t0 = call.ts.clone();
-        let res = results.get(tid);
-        let name = call.name.as_str().unwrap_or("");
-        if CLAUDE_COMMAND_TOOLS.contains(&name) {
-            let Some(cmd) = get(inp, "command").as_str() else { continue };
-            let cmd = in_dir(cmd, call.cwd.as_deref(), rec.cwd.as_deref());
-            let cmd = cmd.as_str();
-            let Some(res) = res else {
-                rec.commands.push(CommandRun {
-                    command: cmd.to_string(),
-                    exit_code: None,
-                    status: CommandStatus::Unknown,
-                    started_at: t0,
-                    ended_at: None,
-                    output_excerpt: String::new(),
-                    source: "claude:transcript".into(),
-                    tool_id: Some(tid.clone()),
-                    head: None,
-                });
-                continue;
-            };
-            let (code, status, note) = claude_exit(&res.block, &res.tur, &res.text);
-            let mut out = excerpt(&claude_output(&res.tur, &res.text));
-            if !note.is_empty() && status != CommandStatus::Passed {
-                out = if out.is_empty() { format!("[{note}]") } else { format!("[{note}] {out}") };
+    fn record(&self) -> SessionRecord {
+        let mut rec = self.rec.clone();
+        for call in
+            self.order.iter().map(|id| &self.pending[id]).chain(self.side_order.iter().map(|id| &self.side_edits[id]))
+        {
+            match call {
+                ClaudeCall::Command { run, cwd } => {
+                    let mut cmd = run.clone();
+                    cmd.command = in_dir(&run.command, cwd.as_deref(), rec.cwd.as_deref());
+                    rec.commands.push(cmd);
+                }
+                ClaudeCall::Edit { edit, failed: false, .. } => rec.edits.push(edit.clone()),
+                _ => {}
             }
-            rec.commands.push(CommandRun {
-                command: cmd.to_string(),
-                exit_code: code,
-                status,
-                started_at: t0,
-                ended_at: res.ts.clone(),
-                output_excerpt: out,
-                source: "claude:transcript".into(),
-                tool_id: Some(tid.clone()),
-                head: None,
-            });
-        } else if let Some(kind) = claude_edit_kind(name) {
-            let Some(p) = edit_path(inp) else { continue };
-            if res.is_some_and(|r| is_true(get(&r.block, "is_error"))) {
-                continue; // edit failed: file unchanged
-            }
-            let mut kind = kind.to_string();
-            if let Some(r) = res
-                && let Some(t @ ("create" | "update")) = get(&r.tur, "type").as_str()
-                    && r.tur.is_object() {
-                        kind = t.to_string();
-                    }
-            let when = match res {
-                Some(r) if present(&r.ts) => r.ts.clone(),
-                _ => t0,
-            };
-            rec.edits.push(FileEdit { path: p, kind, timestamp: when, source: "claude:transcript".into() });
-        } else if name == "TodoWrite"
-            && let Some(items) = get(inp, "todos").as_array() {
-                todos = Some(
-                    items
-                        .iter()
-                        .filter(|t| t.is_object())
-                        .map(|t| TodoItem {
-                            text: py_str_or_empty(or(get(t, "content"), get(t, "text"))),
-                            status: py_str_or_empty(get(t, "status")),
-                        })
-                        .collect(),
-                );
-            }
-    }
-    for tid in &side_order {
-        let call = &side_edits[tid];
-        let inp = if call.input.is_object() { &call.input } else { &NULL };
-        let Some(p) = edit_path(inp) else { continue };
-        let res = side_results.get(tid);
-        if res.is_some_and(|(b, _)| is_true(get(b, "is_error"))) {
-            continue; // edit failed: file unchanged
         }
-        let when = match res {
-            Some((_, ts)) if present(ts) => ts.clone(),
-            _ => call.ts.clone(),
-        };
-        let kind = claude_edit_kind(call.name.as_str().unwrap_or("")).unwrap_or("edit");
-        rec.edits.push(FileEdit { path: p, kind: kind.into(), timestamp: when, source: "claude:sidechain".into() });
+        rec.claims = claims_of(&self.texts);
+        finish(&mut rec);
+        rec
     }
-    rec.todos = todos.unwrap_or_default();
-    rec.claims = claims_of(&texts);
-    finish(&mut rec);
-    Ok(rec)
+}
+
+#[cfg(unix)]
+type ClaudeKey = (u64, u64);
+#[cfg(not(unix))]
+type ClaudeKey = PathBuf;
+
+struct CachedClaudeParse {
+    state: ClaudeState,
+    record: SessionRecord,
+    offset: u64,
+    len: u64,
+    modified: std::time::SystemTime,
+    created: Option<std::time::SystemTime>,
+    boundary: u64,
+    used: std::time::Instant,
+}
+
+static CLAUDE_CACHE: LazyLock<std::sync::Mutex<HashMap<ClaudeKey, CachedClaudeParse>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+// Catch a truncate-and-regrow between refreshes without rereading the transcript.
+fn boundary(file: &mut std::fs::File, len: u64) -> io::Result<u64> {
+    use std::hash::{DefaultHasher, Hasher};
+    use std::io::{Read, Seek, SeekFrom};
+    let mut data = vec![0; len.min(256) as usize];
+    file.seek(SeekFrom::Start(len - data.len() as u64))?;
+    file.read_exact(&mut data)?;
+    let mut hash = DefaultHasher::new();
+    hash.write(&data);
+    Ok(hash.finish())
+}
+
+fn cache_claude(key: ClaudeKey, entry: CachedClaudeParse) {
+    let mut cache = CLAUDE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= 64
+        && let Some(oldest) = cache.iter().min_by_key(|(_, v)| v.used).map(|(k, _)| k.to_owned())
+    {
+        cache.remove(&oldest);
+    }
+    cache.insert(key, entry);
+}
+
+/// Parse a Claude Code transcript. Only complete lines enter the incremental state. A valid
+/// unterminated final event is still visible in this snapshot, as it was in for_each_jsonl.
+pub fn parse_claude_session(path: impl AsRef<Path>) -> io::Result<SessionRecord> {
+    use std::io::{BufRead, Read, Seek, SeekFrom};
+    let path = path.as_ref();
+    let mut file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    #[cfg(unix)]
+    let key = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let key = path.to_owned();
+    let len = meta.len();
+    let modified = meta.modified()?;
+    let created = meta.created().ok();
+    // Check out the state so a cold read never holds the global lock.
+    let cached = CLAUDE_CACHE.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+    let (mut state, mut offset) = match cached {
+        Some(mut old)
+            if old.state.rec.path == path.to_string_lossy()
+                && old.created == created
+                && len >= old.len
+                && modified >= old.modified
+                && (len != old.len || modified == old.modified)
+                && boundary(&mut file, old.len).is_ok_and(|b| b == old.boundary) =>
+        {
+            if len == old.len {
+                let record = old.record.clone();
+                old.used = std::time::Instant::now();
+                cache_claude(key, old);
+                return Ok(record);
+            }
+            (old.state, old.offset)
+        }
+        _ => (ClaudeState::new(path), 0),
+    };
+    file.seek(SeekFrom::Start(offset))?;
+    let remaining = len - offset;
+    let mut reader = io::BufReader::with_capacity(remaining.min(1024 * 1024) as usize, (&file).take(remaining));
+    let mut partial = Vec::new();
+    loop {
+        let Ok(chunk) = reader.fill_buf() else { return Ok(state.record()) };
+        if chunk.is_empty() {
+            break;
+        }
+        let n = chunk.len();
+        let mut rest = chunk;
+        while !rest.is_empty() {
+            let start = rest;
+            let size = rest.skip_until(b'\n')?;
+            let line = &start[..size];
+            if !line.ends_with(b"\n") {
+                partial.extend_from_slice(line);
+            } else if partial.is_empty() {
+                state.line(line);
+                offset += size as u64;
+            } else {
+                partial.extend_from_slice(line);
+                state.line(&partial);
+                offset += partial.len() as u64;
+                partial.clear();
+            }
+        }
+        reader.consume(n);
+    }
+    let record = if partial.is_empty() {
+        state.record()
+    } else {
+        let mut snapshot = state.clone();
+        snapshot.line(&partial);
+        snapshot.record()
+    };
+    if let Ok(end) = file.metadata()
+        && end.len() == len
+        && end.modified().ok() == Some(modified)
+        && let Ok(boundary) = boundary(&mut file, len)
+    {
+        let entry = CachedClaudeParse {
+            state,
+            record: record.clone(),
+            offset,
+            len,
+            modified,
+            created,
+            boundary,
+            used: std::time::Instant::now(),
+        };
+        cache_claude(key, entry);
+    }
+    Ok(record)
 }
 
 /// Sort edits by time (stable; unknown times first) and set `last_edit_at`.
@@ -1722,4 +1936,115 @@ pub fn parse_tool_events<P: AsRef<Path>>(paths: &[P], agent: &str) -> io::Result
     rec.claims = claims_of(&texts);
     finish(&mut rec);
     Ok(rec)
+}
+
+#[cfg(test)]
+mod claude_refresh_tests {
+    use super::*;
+    use std::fs;
+    use std::io::Write;
+
+    // Bypass both the incremental state and the large-line projection.
+    fn check(path: &Path) -> SessionRecord {
+        let mut full = ClaudeState::new(path);
+        for_each_jsonl(path, |e| {
+            full.event(e);
+            true
+        })
+        .unwrap();
+        let expected = full.record();
+        assert_eq!(parse_claude_session(path).unwrap(), expected);
+        assert_eq!(parse_claude_session(path).unwrap(), expected);
+        expected
+    }
+
+    #[test]
+    fn appended_results_prompts_and_partial_lines() {
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        writeln!(f, r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"x","name":"PowerShell","input":{{"command":"cargo test"}}}},{{"type":"text","text":"I ran cargo test."}}]}}}}"#).unwrap();
+        let first = check(f.path());
+        assert_eq!(first.commands[0].status, CommandStatus::Unknown);
+        write!(f, r#"{{"type":"user","message":"#).unwrap();
+        assert_eq!(check(f.path()), first);
+        write!(f, r#"{{"content":[{{"type":"tool_result","tool_use_id":"x","content":"{}","is_error":false}}]}},"toolUseResult":{{"exitCode":7,"stdout":"failed"}}}}"#, "X".repeat(10000)).unwrap();
+        let tail = check(f.path());
+        assert_eq!(tail.commands[0].exit_code, Some(7));
+        assert_eq!(tail.commands[0].output_excerpt, "failed");
+        writeln!(f, "invalid suffix").unwrap();
+        assert_eq!(check(f.path()), first);
+        writeln!(f, r#"{{"type":"user","message":{{"content":"{}"}}}}"#, "a".repeat(8192)).unwrap();
+        writeln!(f, r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"I fixed the tests."}},{{"type":"tool_use","name":"TodoWrite","id":"t","input":{{"todos":[{{"content":"verify","status":"pending"}}]}}}}]}}}}"#).unwrap();
+        let after = check(f.path());
+        assert_eq!(after.todos[0].text, "verify");
+        assert_eq!(after.raw_event_count, 3);
+        assert!(after.claims.iter().all(|c| !c.text.contains("cargo test")));
+    }
+
+    #[test]
+    fn projection_keeps_metadata_and_only_matched_evidence() {
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        let blob = "Z".repeat(65536);
+        for event in [
+            serde_json::json!({"type":"progress","cwd":"/repo","sessionId":"s","data":{"type":"assistant","gitBranch":"bad","data":blob}}),
+            serde_json::json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"r","name":"Read","input":{}},{"type":"tool_use","id":"e","name":"Edit","input":{"file_path":"main.rs","new_string":blob}}]}}),
+            serde_json::json!({"type":"user","timestamp":"2026-01-04T00:00:00Z","message":{"content":[{"type":"tool_result","tool_use_id":"r","content":blob}]},"toolUseResult":{"file":blob}}),
+            serde_json::json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"r","content":blob},{"type":"tool_result","tool_use_id":"e"}]},"toolUseResult":{"type":"update"}}),
+            serde_json::json!({"type":"attachment","timestamp":"2026-01-01T00:00:00Z","gitBranch":"feat","attachment":{"image":blob}}),
+        ] {
+            writeln!(f, "{event}").unwrap();
+        }
+        writeln!(f, "[]\nnull\nbad\n\n{{\"bad\":\"{blob}\",\"n\":1e9999}}").unwrap();
+        let r = check(f.path());
+        assert_eq!(r.raw_event_count, 5);
+        assert_eq!(r.session_id, "s");
+        assert_eq!(r.cwd.as_deref(), Some("/repo"));
+        assert_eq!(r.branch.as_deref(), Some("feat"));
+        assert_eq!(r.started_at.as_deref(), Some("2026-01-01T00:00:00Z"));
+        assert_eq!(r.updated_at.as_deref(), Some("2026-01-04T00:00:00Z"));
+        assert_eq!(r.edits[0].kind, "update");
+        let mut state = ClaudeState::new(f.path());
+        for line in fs::read(f.path()).unwrap().split(|b| *b == b'\n') {
+            state.line(line);
+        }
+        assert_eq!(state.pending.len(), 1);
+        assert!(!state.pending.contains_key("r"));
+    }
+
+    #[test]
+    fn sidechain_edits_remain_separate_and_can_fail_after_refresh() {
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        for side in [false, true] {
+            let event = serde_json::json!({"type":"assistant","isSidechain":side,"message":{"content":[
+                {"type":"tool_use","name":"Write","id":"same","input":{"file_path":if side {"sub"} else {"main"}}},
+                {"type":"tool_use","name":"Bash","id":"cmd","input":{"command":"test"}}]}});
+            writeln!(f, "{event}").unwrap();
+        }
+        let r = check(f.path());
+        assert_eq!(r.commands.len(), 1);
+        assert_eq!(r.edits.len(), 2);
+        assert_eq!(r.edits[1].source, "claude:sidechain");
+        writeln!(f, r#"{{"type":"user","isSidechain":true,"message":{{"content":[{{"type":"tool_result","tool_use_id":"same","is_error":true,"content":"{}"}}]}}}}"#, "x".repeat(9000)).unwrap();
+        let r = check(f.path());
+        assert_eq!(r.edits.len(), 1);
+        assert_eq!(r.edits[0].path, "main");
+    }
+
+    #[test]
+    fn truncate_regrow_replace_and_clock_regression() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("session.jsonl");
+        for data in ["{\"cwd\":\"long folder\"}\n", "{}\n", "{\"cwd\":\"new folder\"}\n", "{\"cwd\":\"alt folder\"}\n"]
+        {
+            fs::write(&path, data).unwrap();
+            check(&path);
+        }
+        let mut f = fs::File::create(&path).unwrap();
+        writeln!(f, r#"{{"cwd":"after regression","type":"assistant"}}"#).unwrap();
+        f.set_modified(std::time::UNIX_EPOCH).unwrap();
+        check(&path);
+        let replacement = d.path().join("other");
+        fs::write(&replacement, "{\"cwd\":\"replacement\"}\n").unwrap();
+        fs::rename(replacement, &path).unwrap();
+        assert_eq!(check(&path).cwd.as_deref(), Some("replacement"));
+    }
 }
