@@ -354,15 +354,23 @@ pub fn git(args: &[&str], cwd: &str) -> (i32, String) {
     }
     let Ok(mut child) = cmd.spawn() else { return (127, String::new()) };
     let mut stdout = child.stdout.take();
-    let reader = std::thread::spawn(move || {
+    // EOF normally arrives at process exit. Wake immediately rather than rounding every
+    // successful git invocation up to the next exponential polling interval.
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let deadline = Instant::now() + GIT_TIMEOUT;
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(s) = stdout.as_mut() {
             let _ = s.read_to_end(&mut buf);
         }
-        buf
+        let _ = tx.send(buf);
     });
-    let deadline = Instant::now() + GIT_TIMEOUT;
-    let mut wait = Duration::from_millis(1);
+    let Ok(out) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return (127, String::new());
+    };
+    let mut wait = Duration::from_micros(100);
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
@@ -377,7 +385,6 @@ pub fn git(args: &[&str], cwd: &str) -> (i32, String) {
             }
         }
     };
-    let out = reader.join().unwrap_or_default();
     match status {
         Some(st) => (st.code().unwrap_or(127), String::from_utf8_lossy(&out).into_owned()),
         None => (127, String::new()),
@@ -418,70 +425,196 @@ pub fn parse_porcelain_z(out: &str) -> Vec<String> {
     files
 }
 
+#[derive(Default)]
+struct GitRefs {
+    // When available, ahead-behind compares the candidate to HEAD (in that order).
+    branches: HashMap<String, Option<(u64, i64)>>,
+    tags: HashSet<String>,
+    default: Option<String>,
+}
+
+const BASES: [&str; 4] = ["main", "master", "trunk", "develop"];
+
+impl GitRefs {
+    fn read(cwd: &str, pr_base: Option<&str>) -> Self {
+        // Restrict the graph walk to plausible bases even in a repo with thousands of refs.
+        let mut patterns = vec!["refs/remotes/origin/HEAD".to_string()];
+        for name in pr_base.into_iter().chain(BASES) {
+            if name.is_empty() || name.contains(['*', '?', '[']) {
+                continue;
+            }
+            for prefix in ["heads", "remotes/origin", "tags", "heads/origin", "tags/origin", "remotes"] {
+                patterns.push(format!("refs/{prefix}/{name}"));
+            }
+        }
+        let query = |format: &str| {
+            let mut args = vec!["for-each-ref", format];
+            args.extend(patterns.iter().map(String::as_str));
+            git(&args, cwd)
+        };
+        let (code, mut out) = query("--format=%(refname)%00%(symref)%00%(ahead-behind:HEAD)");
+        if code != 0 {
+            // Older Git versions lack ahead-behind. Unborn HEAD also has no commit to compare.
+            out = query("--format=%(refname)%00%(symref)%00").1;
+        }
+        let mut refs = Self::default();
+        for line in out.lines() {
+            let mut fields = line.split('\0');
+            let (Some(name), Some(target), Some(counts)) = (fields.next(), fields.next(), fields.next()) else {
+                continue;
+            };
+            let counts = counts.split_once(' ').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)));
+            if name == "refs/remotes/origin/HEAD" {
+                refs.default = target.strip_prefix("refs/remotes/origin/").map(str::to_owned);
+                if !target.is_empty() {
+                    refs.branches.insert(target.into(), counts);
+                }
+            } else if let Some(tag) = name.strip_prefix("refs/tags/") {
+                refs.tags.insert(tag.into());
+            } else {
+                refs.branches.insert(name.into(), counts);
+            }
+        }
+        refs
+    }
+
+    fn branch(&self, r: &str) -> Option<&Option<(u64, i64)>> {
+        self.branches.get(&format!("refs/heads/{r}")).or_else(|| self.branches.get(&format!("refs/remotes/{r}")))
+    }
+
+    fn base(&self, root: &str, pr_base: Option<&str>) -> (Option<String>, Option<String>) {
+        let pr = pr_base.filter(|b| !b.is_empty());
+        for name in pr.into_iter().chain(self.default.as_deref()).chain(BASES) {
+            for r in [format!("origin/{name}"), name.to_string()] {
+                let branch = self.branch(&r).is_some();
+                // Keep Git's commit peeling for tags and explicit revision expressions.
+                let special = self.tags.contains(&r) || (Some(name) == pr && r == name && !branch);
+                if (branch && !special)
+                    || (special
+                        && git_out_nonempty(
+                            &["rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{r}^{{commit}}")],
+                            root,
+                        )
+                        .is_some())
+                {
+                    return (Some(name.into()), Some(r));
+                }
+            }
+        }
+        (None, None)
+    }
+}
+
 /// (base branch name, ref to diff against). Prefers the PR base, then origin's default branch.
 pub fn detect_base(root: &str, pr_base: Option<&str>) -> (Option<String>, Option<String>) {
-    let mut candidates: Vec<String> = Vec::new();
-    if let Some(b) = pr_base.filter(|b| !b.is_empty()) {
-        candidates.push(b.to_string());
-    }
-    if let Some(head) = git_out_nonempty(&["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], root)
-        && let Some((_, rest)) = head.split_once('/')
-    {
-        candidates.push(rest.to_string());
-    }
-    candidates.extend(["main", "master", "trunk", "develop"].map(String::from));
-    for name in candidates {
-        for r in [format!("origin/{name}"), name.clone()] {
-            let spec = format!("{r}^{{commit}}");
-            if git_out_nonempty(&["rev-parse", "--verify", "--quiet", &spec], root).is_some() {
-                return (Some(name), Some(r));
+    GitRefs::read(root, pr_base).base(root, pr_base)
+}
+
+// In -z mode the destination is first and a rename/copy's source is a separate
+// NUL record. Split only the fixed metadata so whitespace in a path survives.
+fn read_status(out: &str) -> GitInfo {
+    let mut info = GitInfo::default();
+    let mut records = out.split('\0');
+    while let Some(entry) = records.next() {
+        if let Some(sha) = entry.strip_prefix("# branch.oid ") {
+            if sha != "(initial)" {
+                info.head_sha = Some(sha.into());
+                info.short_sha = Some(first_chars(sha, 7));
+            }
+        } else if let Some(name) = entry.strip_prefix("# branch.head ") {
+            if name != "(detached)" && name != "HEAD" {
+                info.branch = Some(name.into());
+            }
+        } else if let Some(upstream) = entry.strip_prefix("# branch.upstream ") {
+            info.upstream = Some(upstream.into());
+        } else if let Some(counts) = entry.strip_prefix("# branch.ab +") {
+            info.ahead_of_upstream = counts.split_whitespace().next().and_then(|n| n.parse().ok());
+        } else {
+            let path = match entry.as_bytes().first() {
+                Some(b'1') => entry.splitn(9, ' ').nth(8),
+                Some(b'2') => {
+                    records.next();
+                    entry.splitn(10, ' ').nth(9)
+                }
+                Some(b'u') => entry.splitn(11, ' ').nth(10),
+                _ => entry.strip_prefix("? "),
+            };
+            if let Some(path) = path {
+                info.dirty_files.push(path.into());
             }
         }
     }
-    (None, None)
-}
-
-fn digits(s: Option<String>) -> Option<i64> {
-    s.filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())).and_then(|n| n.parse().ok())
+    if info.head_sha.is_none() {
+        info.branch = None;
+    }
+    // A configured but deleted upstream still has a branch.upstream header.
+    if info.ahead_of_upstream.is_none() {
+        info.upstream = None;
+    }
+    info
 }
 
 /// Branch, HEAD, upstream, base, commits since base, dirty files and the newest dirty-file mtime.
 pub fn collect_git_info(cwd: &str, pr_base: Option<&str>) -> GitInfo {
-    let mut info = GitInfo::default();
-    let Some(root) = git_out_nonempty(&["rev-parse", "--show-toplevel"], cwd) else { return info };
+    let (root, (code, out), refs) = std::thread::scope(|s| {
+        let refs = s.spawn(|| GitRefs::read(cwd, pr_base));
+        let root = s.spawn(|| git_out_nonempty(&["rev-parse", "--show-toplevel"], cwd));
+        let status =
+            git(&["status", "--porcelain=v2", "--branch", "--ahead-behind", "-z", "--untracked-files=all"], cwd);
+        (root.join().unwrap(), status, refs.join().unwrap())
+    });
+    let mut info = if code == 0 { read_status(&out) } else { GitInfo::default() };
+    let Some(root) = root else { return GitInfo::default() };
     info.is_repo = true;
     info.repo_root = Some(root.clone());
-    let branch = git_out(&["rev-parse", "--abbrev-ref", "HEAD"], &root);
-    info.branch = branch.filter(|b| b != "HEAD");
-    info.head_sha = git_out_nonempty(&["rev-parse", "HEAD"], &root);
-    info.short_sha = info.head_sha.as_deref().map(|h| first_chars(h, 7));
-    info.upstream = git_out_nonempty(&["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], &root);
-    if info.upstream.is_some() {
-        info.ahead_of_upstream = digits(git_out(&["rev-list", "--count", "@{u}..HEAD"], &root));
+    if code != 0 {
+        // A status failure (e.g. an unreadable index) does not make HEAD disappear.
+        info.branch = git_out(&["rev-parse", "--abbrev-ref", "HEAD"], &root).filter(|b| b != "HEAD");
+        info.head_sha = git_out_nonempty(&["rev-parse", "HEAD"], &root);
+        info.short_sha = info.head_sha.as_deref().map(|h| first_chars(h, 7));
+        info.upstream = git_out_nonempty(&["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], &root);
+        if info.upstream.is_some() {
+            info.ahead_of_upstream =
+                git_out(&["rev-list", "--count", "@{u}..HEAD"], &root).and_then(|n| n.parse().ok());
+        }
     }
-    (info.base_branch, info.base_ref) = detect_base(&root, pr_base);
+    (info.base_branch, info.base_ref) = refs.base(&root, pr_base);
 
     // On the base branch itself, "since base" means commits not pushed yet.
-    let mut since_ref = info.base_ref.clone();
-    if info.branch.is_some() && info.base_branch.is_some() && info.branch == info.base_branch {
-        since_ref = info.upstream.clone();
+    let since = if info.branch.is_some() && info.branch == info.base_branch {
+        info.upstream.as_deref()
+    } else {
+        info.base_ref.as_deref()
+    };
+    let mut committed = Vec::new();
+    if let (Some(since), Some(head)) = (since, info.head_sha.as_deref()) {
+        let counts = refs.branch(since).copied().flatten().filter(|_| !refs.tags.contains(since));
+        let (mb, known_count) = match counts {
+            // HEAD is already an ancestor, or the base is a direct ancestor. Neither
+            // case needs a separate merge-base query.
+            Some((_, 0)) => (None, None),
+            Some((0, n)) if !since.starts_with('-') => (Some(since.to_owned()), Some(n)),
+            _ if Some(since) == info.upstream.as_deref() && info.ahead_of_upstream == Some(0) => (None, None),
+            _ => (git_out_nonempty(&["merge-base", "--", since, head], &root), None),
+        };
+        if let Some(mb) = mb
+            && mb != head
+        {
+            let range = format!("{mb}..{head}");
+            let (files, subjects, count) = std::thread::scope(|s| {
+                let files = s.spawn(|| git_out(&["diff", "--name-only", &range, "--"], &root).unwrap_or_default());
+                let subjects =
+                    s.spawn(|| git_out(&["log", "--format=%s", "-n", "10", &range, "--"], &root).unwrap_or_default());
+                let count = known_count
+                    .or_else(|| git_out(&["rev-list", "--count", &range, "--"], &root).and_then(|n| n.parse().ok()));
+                (files.join().unwrap(), subjects.join().unwrap(), count)
+            });
+            committed = py_splitlines(&files).into_iter().filter(|l| !l.trim().is_empty()).map(String::from).collect();
+            info.commit_subjects =
+                py_splitlines(&subjects).into_iter().filter(|s| !s.trim().is_empty()).map(String::from).collect();
+            info.commits_since_base = count.unwrap_or(info.commit_subjects.len() as i64);
+        }
     }
-    let mut committed: Vec<String> = Vec::new();
-    if let (Some(since), Some(_)) = (since_ref.as_deref(), info.head_sha.as_deref())
-        && let Some(mb) = git_out_nonempty(&["merge-base", since, "HEAD"], &root)
-    {
-        let range = format!("{mb}..HEAD");
-        let out = git_out(&["diff", "--name-only", &range], &root).unwrap_or_default();
-        committed = py_splitlines(&out).into_iter().filter(|l| !l.trim().is_empty()).map(String::from).collect();
-        let subj = git_out(&["log", "--format=%s", "-n", "10", &range], &root).unwrap_or_default();
-        info.commit_subjects =
-            py_splitlines(&subj).into_iter().filter(|s| !s.trim().is_empty()).map(String::from).collect();
-        info.commits_since_base = digits(git_out(&["rev-list", "--count", &range], &root))
-            .unwrap_or(info.commit_subjects.len() as i64);
-    }
-
-    let (code, out) = git(&["status", "--porcelain=v1", "-z", "--untracked-files=all"], &root);
-    info.dirty_files = if code == 0 { parse_porcelain_z(&out) } else { Vec::new() };
     let mut seen = HashSet::new();
     for f in committed.iter().chain(info.dirty_files.iter()) {
         if seen.insert(f.clone()) {
@@ -2697,3 +2830,21 @@ re!(
     )
 );
 re!(FILE_REDIRECT, r#"(?:^|[^0-9&>])>>?\s*("[^"]+"|'[^']+'|[^\s&|;)]+)"#);
+
+#[cfg(test)]
+mod git_status_tests {
+    use super::*;
+
+    #[test]
+    fn copy_conflict_and_missing_upstream() {
+        let info = read_status(concat!(
+            "# branch.oid abcdef123456\0# branch.head topic\0# branch.upstream origin/gone\0",
+            "2 C. N... 100644 100644 100644 a b C100 copy here\0? source\0",
+            "u UU N... 100644 100644 100644 100644 a b c conflict path\0",
+            "! ignored\0?  leading space\0"
+        ));
+        assert_eq!(info.dirty_files, ["copy here", "conflict path", " leading space"]);
+        assert_eq!(info.upstream, None);
+        assert_eq!(info.ahead_of_upstream, None);
+    }
+}

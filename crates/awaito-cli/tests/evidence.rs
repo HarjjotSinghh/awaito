@@ -488,3 +488,96 @@ fn not_a_repo_is_graceful() {
     assert!(!info.is_repo);
     assert_eq!(info.head_sha, None);
 }
+
+// Reference the original individual Git queries, including their failure behavior.
+fn reference_git_info(dir: &std::path::Path, base: Option<(&str, &str)>) -> awaito_cli::evidence::GitInfo {
+    use awaito_cli::evidence::{GitInfo, iso_from_epoch, parse_porcelain_z};
+    let run = |args: &[&str]| {
+        let out = Command::new("git").args(args).current_dir(dir).output().unwrap();
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let query = |args: &[&str]| run(args).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let head_sha = query(&["rev-parse", "HEAD"]);
+    let mut info = GitInfo {
+        is_repo: true,
+        repo_root: query(&["rev-parse", "--show-toplevel"]),
+        branch: query(&["rev-parse", "--abbrev-ref", "HEAD"]).filter(|v| v != "HEAD"),
+        short_sha: head_sha.as_ref().map(|v| v[..7].into()),
+        head_sha,
+        upstream: query(&["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]),
+        ahead_of_upstream: query(&["rev-list", "--count", "@{u}..HEAD"]).and_then(|n| n.parse().ok()),
+        base_branch: base.map(|b| b.0.into()),
+        base_ref: base.map(|b| b.1.into()),
+        dirty_files: parse_porcelain_z(&run(&["status", "--porcelain=v1", "-z", "--untracked-files=all"]).unwrap()),
+        ..Default::default()
+    };
+    let since = if info.branch == info.base_branch { &info.upstream } else { &info.base_ref };
+    if let Some(r) = since
+        && let Some(mb) = query(&["merge-base", r, "HEAD"])
+    {
+        let range = format!("{mb}..HEAD");
+        info.changed_files =
+            query(&["diff", "--name-only", &range]).unwrap_or_default().lines().map(String::from).collect();
+        info.commit_subjects =
+            query(&["log", "--format=%s", "-n", "10", &range]).unwrap_or_default().lines().map(String::from).collect();
+        info.commits_since_base = query(&["rev-list", "--count", &range]).unwrap().parse().unwrap();
+    }
+    let mut latest = None;
+    for f in &info.dirty_files {
+        if !info.changed_files.contains(f) {
+            info.changed_files.push(f.clone());
+        }
+        if let Ok(m) = dir.join(f).metadata() {
+            let t = m.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+            if latest.is_none_or(|l| t > l) {
+                latest = Some(t);
+                info.latest_dirty_mtime_iso = Some(iso_from_epoch(t));
+                info.latest_dirty_file = Some(f.clone());
+            }
+        }
+    }
+    info
+}
+
+#[test]
+fn git_info_matches_individual_queries_across_branch_states() {
+    if !git_available() {
+        return;
+    }
+    let tmp = git_repo();
+    let d = tmp.path();
+    let subdir = d.join("sub");
+    std::fs::create_dir(&subdir).unwrap();
+    let check =
+        |pr, base| assert_eq!(collect_git_info(subdir.to_str().unwrap(), pr), reference_git_info(d, Some(base)));
+    check(None, ("main", "main"));
+    g(d, &["branch", "--set-upstream-to=main"]);
+    check(None, ("main", "main"));
+    check(Some("feat/x"), ("feat/x", "feat/x"));
+    g(d, &["branch", "release/x", "HEAD"]);
+    check(Some("release/x"), ("release/x", "release/x"));
+    g(d, &["update-ref", "refs/remotes/origin/release/x", "main"]);
+    g(d, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/release/x"]);
+    check(None, ("release/x", "origin/release/x"));
+    check(Some("main"), ("main", "main"));
+    g(d, &["checkout", "--detach", "-q"]);
+    check(None, ("release/x", "origin/release/x"));
+    g(d, &["mv", "a.txt", "renamed file.rs"]);
+    write(d, "b.txt", "modified");
+    write(d, "sub/ untracked\nfile.rs", "new");
+    write(d, ".git/info/exclude", "ignored.rs\n");
+    write(d, "ignored.rs", "ignored");
+    check(None, ("release/x", "origin/release/x"));
+}
+
+#[test]
+fn git_info_matches_unborn_repository() {
+    if !git_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    g(d, &["init", "-q", "-b", "main"]);
+    write(d, "new.rs", "new");
+    assert_eq!(collect_git_info(d.to_str().unwrap(), None), reference_git_info(d, None));
+}
